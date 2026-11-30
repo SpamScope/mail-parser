@@ -1,0 +1,23 @@
+From: sender@example.com
+To: victim@example.com
+Subject: attached container whose sub-part refuses its charset
+Date: Mon, 30 Nov 2026 19:00:00 +0100
+Message-ID: <container-refuses@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="outer"
+
+--outer
+Content-Type: text/plain
+
+hi
+--outer
+Content-Type: multipart/mixed; boundary="inner"
+Content-Disposition: attachment; filename="forwarded.eml"
+
+--inner
+Content-Type: text/plain; charset=utf-16
+Content-Transfer-Encoding: 8bit
+
+café
+--inner--
+--outer--

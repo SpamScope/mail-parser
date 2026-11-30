@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from email.errors import HeaderParseError
 from email.header import decode_header
 
+from mailparser.const import _BASE64_PAYLOAD_RE
 from mailparser.const import _ENCODED_WORD_RE as _ENCODED_WORD
 
 _FOLD = re.compile(r"\r?\n[ \t]+")
@@ -238,10 +240,41 @@ def _name(value: str) -> str:
     return _escape_surrogates("".join(result).strip(" \t\r\n"))
 
 
+def has_invalid_encoded_text(word: re.Match[str]) -> bool:
+    """Report an encoded word whose encoded-text cannot stand for text.
+
+    RFC 2047 section 2 defines encoded-text as one or more printable
+    characters, so an empty payload, or a ``B`` payload of padding only,
+    is no encoded word; it would decode to nothing and let
+    ``Pay=?utf-8?b?==?=Pal`` read as ``PayPal``. ``base64.b64decode``
+    also discards characters outside the RFC 2045 section 6.8 alphabet
+    and misplaced padding, so such a ``B`` word decodes to less text
+    than it holds, and a payload that leaves one data character after
+    whole quanta cannot be decoded at all. RFC 2047 section 6.2 lets a
+    reader show every such word as text instead.
+
+    Args:
+        word: a match of the encoded-word expression.
+
+    Returns:
+        True when the word must stay literal.
+    """
+    payload = word[3]
+    if word[2] not in "bB":
+        return not payload
+    data = payload.rstrip("=")
+    return (
+        not data
+        or not _BASE64_PAYLOAD_RE.fullmatch(payload)
+        or len(data) % 4 == 1
+    )
+
+
 def _decoded_word(
     value: str, start: int, comment: bool, problems: set[str]
 ) -> tuple[str, int] | None:
-    """Recover one lexical word, reporting RFC 2047's length violation.
+    """Recover one lexical word, reporting RFC 2047 length and decoding
+    violations.
 
     Each regex component stops at whitespace or a question mark. Attempts
     only start at word boundaries, so even a failed match scans its token
@@ -255,6 +288,9 @@ def _decoded_word(
         return None
     if end - start > 75:
         problems.add("overlong-encoded-word")
+    if has_invalid_encoded_text(match):
+        problems.add("invalid-encoded-word")
+        return None
     try:
         pieces = []
         for data, charset in decode_header(match.group()):
@@ -270,7 +306,12 @@ def _decoded_word(
             if any(ord(ch) < 32 and ch != "\t" for ch in data):
                 return None
             pieces.append(data)
-    except (LookupError, UnicodeError, ValueError):
+    except (HeaderParseError, LookupError, UnicodeError, ValueError):
+        # RFC 2047 section 6.2: an encoded-word that cannot be decoded is
+        # displayed as the text it is. ``decode_header`` raises
+        # ``HeaderParseError`` for malformed base64, which the first
+        # three classes do not cover.
+        problems.add("invalid-encoded-word")
         return None
     return "".join(pieces), end
 

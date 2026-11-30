@@ -333,7 +333,12 @@ preserves forensic identity rather than silently equating different inputs.
 Malformed UTF-8 does not become a different valid address by dropping bytes.
 It produces `invalid-utf8` evidence; undecodable bytes appear in diagnostic
 `raw` as escaped surrogate code points (for example `\udcff` represents
-byte `FF`). Valid neighbouring mailboxes remain available.
+byte `FF`). A lone surrogate that stands for no byte, which a `str` given to
+`parse_from_string()` can carry in any header or in the body, is evidence
+rather than a failure of the parse: `invalid-utf8` in an address header, a
+`HeaderDecodeDefect` or `MimeHeaderDefect` in other headers, a
+`CharsetDecodeDefect` in the body, on every supported Python. Valid
+neighbouring mailboxes remain available.
 
 `address_header_defects` exposes recovery and ambiguity evidence. Each entry
 contains `header`, zero-based `occurrence`, the original `raw` list item,
@@ -360,7 +365,20 @@ permits them. For example, an unquoted `=?utf-8?Q?Alice?=` becomes `Alice`,
 whereas the same text inside a quoted display name remains literal. Decoded
 punctuation cannot introduce another mailbox, and decoding happens only once.
 Recoverable encoded words longer than 75 characters remain readable and
-produce an `overlong-encoded-word` address diagnostic.
+produce an `overlong-encoded-word` address diagnostic. An encoded word that
+cannot be decoded, because its base64 is malformed, its charset is unknown
+or its octets are not valid in that charset, stays literal in the display
+name and produces an `invalid-encoded-word` diagnostic, as RFC 2047 section
+6.2 requires; the mailbox and its neighbours are unaffected. A `B` encoded
+word whose payload holds characters outside the base64 alphabet (RFC 2045
+section 6.8), has padding anywhere but at the end, or leaves a single data
+character is not decoded either: `base64.b64decode` would silently drop the
+offending characters, so the word stays literal in display names, comments
+and unstructured headers such as `Subject`, and is reported as
+`invalid-encoded-word` in `address_header_defects` or
+`header_decoding_defects`. An empty encoded-text (`=?utf-8?b?==?=`, `=?utf-8?q??=`)
+is no encoded word either (RFC 2047 section 2): `Pay=?utf-8?b?==?=Pal` stays
+literal and is reported, instead of reading as `PayPal`.
 
 ### Trace recovery
 
@@ -420,6 +438,21 @@ If UTF-8 also fails, the text view uses replacement characters and reports that
 loss; the original bytes remain available in the MIME part and any attachment.
 Recovery sets `has_defects` even when the recovered text is readable.
 
+Surrogates are not UTF-8 (RFC 3629 section 3). A `str` given to
+`parse_from_string()` can hold them, and a message parsed from bytes carries
+every octet that is not UTF-8 as a surrogate escape. When one reaches an
+attachment payload, `payload` is made encodable and the part reports
+`PayloadEncodingDefect` (part index, number of surrogates, original bytes
+remain in the MIME part). A base64 payload gets U+FFFD, which is outside the
+base64 alphabet, so decoding `payload` gives the same bytes
+`write_attachments()` writes. An attached container whose flattened text holds
+octets that are not UTF-8 is published as a binary attachment, the base64 of
+those octets (`binary` true, `content_transfer_encoding` `base64`), so the file
+`write_attachments()` writes is byte for byte what the recipient received. Only
+a surrogate that stands for no octet, which a `str` can carry, is shown as
+`\uXXXX` escape text. The original octets remain in `mail.message` and
+`mail.message_as_string`.
+
 Raw UTF-8 filenames and MIME metadata remain readable without changing the
 original headers or payload. Invalid metadata bytes produce `MimeHeaderDefect`
 with escaped raw evidence, the header occurrence and MIME part index. A charset
@@ -447,6 +480,16 @@ value of only white space) is still read with the delimiters `--` and `----`,
 and its header is kept as received. RFC 2046 section 5.1.1 requires a boundary
 of 1 to 70 characters, so the part reports the `MimeHeaderDefect`
 `invalid-boundary-parameter: empty` with the raw parameter value.
+
+A boundary outside the grammar of that section (characters other than
+`bchars`, that is digits, letters, `'()+_,-./:=?` and space; more than 70
+characters; a trailing space) is reported the same way, as one
+`invalid-boundary-parameter` defect that names every violated rule, in that
+order, and quotes the declared value once in `raw=`, on both
+`parse_from_string` and `parse_from_bytes`. The two entry points still split
+such a message differently: the string path finds the parts, the bytes path
+keeps the body whole and reports `StartBoundaryNotFoundDefect`. A message with
+this defect must not be assumed to show the same attachments in every parser.
 
 Header decoding is strict. An unknown charset, invalid byte sequence or
 non-Unicode scalar leaves the complete original header value literal instead
@@ -635,7 +678,8 @@ are examined, including repeated headers, while address properties and `mail.dat
 retain first-occurrence semantics. `recovered=True` means a value was recovered,
 not that the original input was valid; ambiguous address candidates remain
 evidence rather than selected mailboxes, and valid neighbours remain available.
-`CharsetDecodeDefect`, `MimeHeaderDefect` and collected standard-library defects
+`CharsetDecodeDefect`, `MimeHeaderDefect`, `PayloadEncodingDefect` and collected
+standard-library defects
 have textual entries in `mail.defects`, without dedicated structured properties;
 the standard-library categories are described in
 [Python's defect reference](https://docs.python.org/3/library/email.errors.html),
@@ -959,6 +1003,15 @@ interpretation the sender intended. For byte-level forensic evidence, inspect th
 `message` and its `raw_items()`; undecodable header octets use Python's
 surrogateescape representation. The string API accepts text already decoded
 by its caller.
+
+`MailParser(message)` also accepts a message the caller parsed with the
+`email` package, under any policy, and reads it without changing it. One
+limit lies in the `email` package itself: with the default `compat32` policy,
+`email.message_from_string()` raises `UnicodeEncodeError` before mail-parser
+is involved when a `Content-Type` or `Content-Transfer-Encoding` header holds
+a lone surrogate (its feed parser calls `str()` on the header). Pass the text
+to `parse_from_string()` instead, which parses under a policy that reads such
+a value as text.
 
 ## Accessing Parsed Components
 

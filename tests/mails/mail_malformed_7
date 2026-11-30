@@ -1,0 +1,19 @@
+From: sender@example.com
+To: victim@example.com
+Subject: non-ASCII multipart boundary (RFC 2046 section 5.1.1)
+Date: Mon, 30 Nov 2026 19:00:00 +0100
+Message-ID: <boundary-bchars@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="Bé"
+
+--Bé
+Content-Type: text/plain; charset=utf-8
+
+Visible text.
+--Bé
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename="hidden.bin"
+Content-Transfer-Encoding: base64
+
+aGlkZGVuIHBheWxvYWQ=
+--Bé--

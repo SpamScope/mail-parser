@@ -193,3 +193,71 @@ def test_unicode_text_after_angle_address_is_not_discarded_as_cfws():
     assert defect["raw"] == value
     assert defect["reason"] == "ambiguous-angle-address"
     assert defect["candidates"][0]["address"] == "josé@example.com"
+
+
+_ADDRESS_ATTRIBUTES = {
+    "From": "from_",
+    "To": "to",
+    "Cc": "cc",
+    "Bcc": "bcc",
+    "Reply-To": "reply_to",
+    "Delivered-To": "delivered_to",
+}
+
+
+@pytest.mark.parametrize("header", sorted(_ADDRESS_ATTRIBUTES))
+@pytest.mark.parametrize("name", ["\ud800", "Café\udcff", "\udfff Team"])
+def test_lone_surrogate_in_address_header_is_evidence(header, name):
+    """A str address header with a lone surrogate must not crash the parse.
+
+    GHSA-62rp-xp3j-hv8g: ``parse_from_string`` hands the email package a
+    str, and a surrogate that stands for no octet, or a non-ASCII character
+    next to an escaped octet, makes the ``unknown-8bit`` Header it builds
+    refuse to encode. RFC 6532 section 3.2 requires valid UTF-8, so the
+    display name is ``invalid-utf8`` evidence and the angle-addr (RFC 5322
+    section 3.4) is the mailbox.
+    """
+    value = f"{name} <attacker@example.com>"
+    mail = mailparser.parse_from_string(f"{header}: {value}\r\n\r\nbody\r\n")
+    escaped = value.encode("utf-8", "backslashreplace").decode("utf-8")
+    addresses = getattr(mail, _ADDRESS_ATTRIBUTES[header])
+    assert [address for _, address in addresses] == ["attacker@example.com"]
+    assert addresses[0][0] == escaped.split(" <")[0]
+    assert mail.has_defects
+    assert "AddressHeaderDefect" in mail.defects_categories
+    assert mail.address_header_defects == [
+        {
+            "reason": "invalid-utf8",
+            "raw": escaped,
+            "recovered": True,
+            "candidates": [
+                {
+                    "display_name": escaped.split(" <")[0],
+                    "address": "attacker@example.com",
+                }
+            ],
+            "header": header.lower(),
+            "occurrence": 0,
+        }
+    ]
+    mail.mail_json.encode("utf-8")
+
+
+def test_lone_surrogate_keeps_neighbours_and_occurrence_context():
+    raw = (
+        "From: ok@example.com\r\n"
+        "From: \ud800 <x@y.example>\r\n"
+        "To: \ud800 <a@b.example>, bob@example.com\r\n"
+        "\r\n"
+    )
+    mail = mailparser.parse_from_string(raw)
+    assert mail.from_ == [("", "ok@example.com")]
+    assert mail.to == [("\\ud800", "a@b.example"), ("", "bob@example.com")]
+    assert [
+        (d["header"], d["occurrence"], d["reason"], d["raw"])
+        for d in mail.address_header_defects
+    ] == [
+        ("from", 1, "invalid-utf8", "\\ud800 <x@y.example>"),
+        ("to", 0, "invalid-utf8", "\\ud800 <a@b.example>"),
+    ]
+    mail.mail_json.encode("utf-8")

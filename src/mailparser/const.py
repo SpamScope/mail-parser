@@ -21,6 +21,13 @@ import re
 # Each component stops at a question mark, keeping token scans bounded.
 _ENCODED_WORD_RE = re.compile(r"=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=")
 
+# A character that RFC 2046 section 5.1.1 does not allow in a boundary:
+# anything but DIGIT, ALPHA and ' ( ) + _ , - . / : = ? and space.
+BOUNDARY_NOT_BCHARS_RE = re.compile(r"[^0-9A-Za-z'()+_,\-./:=? ]")
+# RFC 2045 section 6.8 alphabet, with padding only at the end. A single
+# class followed by one bounded run cannot backtrack.
+_BASE64_PAYLOAD_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+
 # IPv4 pattern - validates octet range (0-255) per RFC 791
 REGXIP = re.compile(
     r"(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}"

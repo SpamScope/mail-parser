@@ -2541,7 +2541,16 @@ def _charset_defect(part):
             "before A\n--- mail_boundary ---\nbefore B\n"
             "--- mail_boundary ---\n\ufffd\ufffd text\n"
             "--- mail_boundary ---\nafter A",
-            [{"text/plain": [_charset_defect(4)]}],
+            [
+                {
+                    "mime-headers": [
+                        "MimeHeaderDefect: part 2, "
+                        "invalid-boundary-parameter: characters outside "
+                        "RFC 2046 bchars; raw='\xe9'"
+                    ]
+                },
+                {"text/plain": [_charset_defect(4)]},
+            ],
             [
                 ("multipart/mixed", None),
                 ("text/plain", 0),
@@ -2742,9 +2751,11 @@ def test_parse_keeps_an_attachment_with_a_lone_surrogate_header():
     [attachment] = mail.attachments
     assert attachment["filename"] == "a.bin"
     assert attachment["mail_content_type"] == "multipart/mixed"
+    # The surrogate is shown as an escape: the payload encodes as UTF-8.
     assert attachment["payload"] == (
-        "Content-Type: text/plain\nX-H: \ud800\nX-B: kept\n\ninner"
+        "Content-Type: text/plain\nX-H: \\ud800\nX-B: kept\n\ninner"
     )
+    assert "PayloadEncodingDefect" in mail.defects_categories
     assert mail.text_plain == ["body", "inner"]
     assert "\nX-H: \ud800\nX-B: kept\n\ninner" in mail.message_as_string
 

@@ -158,17 +158,22 @@ parse. `Message.get_all()` is a linear scan, so the one call per distinct name p
 `_make_mail()` cost O(distinct × total) on attacker-chosen names. Look up via the index inside any
 loop over header names.
 
-**Forensic address parsing**: `addresses.py` scans structural delimiters in a
-single pass, respecting quotes, escapes, nested comments and domain literals.
-`utils.get_addresses()` adapts input and delegates to it. Complete angle-addrs
-have precedence over display text; incomplete/ambiguous items are evidence,
-not selected mailboxes. Never search display names/comments for bare addresses
-or reintroduce the old overlapping fallback regex (ReDoS). Parsing a malformed
-list member must not change the interpretation of its neighbours. `core.py`
-caches address results and recovery diagnostics once per parse, examining every
-header occurrence while retaining first-occurrence semantics for address
-properties. `address_header_defects` is reserved computed metadata; literal
-wire headers with that name remain accessible through `headers`/`message`.
+**Forensic address parsing**: `addresses.py` scans structural delimiters in a single pass,
+respecting quotes, escapes, nested comments and domain literals. `utils.get_addresses()` adapts
+input and delegates to it. Complete angle-addrs have precedence over display text;
+incomplete/ambiguous items are evidence, not selected mailboxes. Never search display names/comments
+for bare addresses or reintroduce the old overlapping fallback regex (ReDoS). Parsing a malformed
+list member must not change the interpretation of its neighbours. `core.py` caches address results
+and recovery diagnostics once per parse, examining every header occurrence while retaining
+first-occurrence semantics for address properties. `address_header_defects` is reserved computed
+metadata; literal wire headers with that name remain accessible through `headers`/`message`. An
+encoded word is decoded only when `addresses.has_invalid_encoded_text()` is false, in the address
+path (`_decoded_word`) and in the unstructured path (`utils._header_text_chunks`):
+`base64.b64decode` silently drops characters outside the alphabet, so a word like `=?utf-8?b?!!!!?=`
+would vanish with no defect, and an empty encoded-text (`=?utf-8?b?==?=`, `=?utf-8?q??=`) is no
+encoded word (RFC 2047 section 2): `Pay=?utf-8?b?==?=Pal` must not read as `PayPal`. Keep one check
+for both paths, built on the linear `const._BASE64_PAYLOAD_RE`;
+`binascii.a2b_base64(strict_mode=True)` is not available on Python 3.9 and 3.10.
 
 **MIME tree and drawing**: `mime_tree` is a flat list; entry `i` is the `part N` of defect
 messages and names its `parent` (ADR 0002). `parse()` keeps one small `_PartRecord` per part
@@ -183,6 +188,19 @@ every value taken from the message reaches the output only through `_visible()`,
 control, ANSI, bidirectional and zero-width characters and stops at a column limit; never format
 message text into the drawing directly. A warning mark means a recorded defect, never a heuristic.
 
+Every attachment `payload` must encode as UTF-8, whether the message was parsed from a str or
+from bytes. `MailParser._utf8_payload()` makes the one check, a single `encode("utf-8")` that
+does more only when it fails, and records `PayloadEncodingDefect`. Base64 text gets U+FFFD, never
+`\uXXXX`: `u`, `d` and the hex digits are base64 characters and would change the decoded octets.
+A container whose text holds surrogate escapes only becomes a binary attachment, the base64 of
+`payload.encode("utf-8", "surrogateescape")`, so `write_attachments()` writes the wire octets and
+the hash of the file is the hash of the wire; `literal_text()` (`\uXXXX`) is used only for a
+surrogate that stands for no octet, which only a str input can hold. The original octets stay in
+`mail.message` and `message_as_string`; never rewrite the message. Header values read from a
+message of the caller go through `utils.fetch_header()`, shared by `_build_header_index()` and
+`get_header()`; it falls back to `RECOVERING_POLICY` on any exception of the caller's policy, the
+header registry included (`From: "` raises `IndexError` from the stdlib).
+
 **Parameter recovery**: every message the parser builds is a `utils.RecoveringMessage`, never a
 plain `Message`: `from_string()`, `from_bytes()`, `from_file()` (Outlook included), the epilogue
 recovery and `mime_header_view()`. The email package uses parameters on its own, where no caller
@@ -193,10 +211,25 @@ next to `name*1`, before 3.13.18, 3.14.10 and 3.15.2), a section number longer t
 converts, and the `(charset, language, value)` tuple of an RFC 2231 charset where a codec name
 is expected. The class overrides `get_boundary()`, `get_payload()`, `set_payload()` and
 `_get_params_preserve()`; the last is private, but it is the one method every parameter accessor
-reads through, and a test fails if a Python release changes that. A well formed value is read
+reads through, and a test fails if a Python release changes that. `get_payload()` also covers
+Python 3.9 and 3.10, where a str body holding a surrogate that stands for no octet, or a
+non-ASCII character next to an escape, makes `Message.get_payload()` raise `UnicodeEncodeError`:
+with `decode=True` the body is read through a `_reading_copy()` whose payload carries the
+`raw-unicode-escape` octets later releases fall back to, and without it the text is returned as
+it is, so every supported Python returns the same value. A well formed value is read
 as `Message` reads it, a malformed one as `Message` of 3.13.18, 3.14.10 and 3.15.2 reads it.
 `set_payload()` raises `LookupError` when the tuple names no codec, so that `as_string_safe()`
 falls back to bytes instead of writing a lossy body under an empty transfer encoding.
+
+Every message the parser builds also carries `utils.RECOVERING_POLICY`, a `Compat32` whose
+`header_fetch_parse()` returns a Header whose `str()` is the text for a str value that
+`Header.encode()` refuses: a surrogate outside U+DC80..U+DCFF, or a non-ASCII character next to
+one, which only `parse_from_string()` input can hold. The email package calls `str()` on fetched
+values itself, in `get_content_type()` while parsing and in `get_payload()` and `get_params()`
+while reading, where no caller can catch it. Pass the policy to every `message_from_string()`,
+`message_from_bytes()` and feed parser: the parts of one message must share one policy object,
+which `_refusing_parts()` compares by identity, and `isinstance(policy, Compat32)` decides the
+line-length rule there.
 
 A parameter is malformed, on every Python, when its RFC 2231 sections come with and without a
 number, repeat a number, or come more than once without one: releases differ in what they
@@ -224,11 +257,19 @@ Read a filename, charset or boundary through `mime_filename()`, `mime_charset()`
 `mime_boundary()`: `get_filename()` and `get_content_charset()` still raise on an undecodable
 value, which is how the helpers detect it. The helpers accept a plain `Message` from
 `MailParser(message)` and read it through `RecoveringMessage.reading()`; the caller's parts are
-not replaced. Reading or flattening the payload of such a part therefore still runs the plain
-accessors, which raise `TypeError` for an RFC 2231 charset on an 8-bit body and, before
-3.13.18, for sections with and without a number. `raw_payload()` catches it and returns the
-bytes. `as_string_safe()` must not: its raw-bytes fallback is not text, and a charset that
-could have been applied must never reach it.
+not replaced. `parse()` and its helpers never call the email package's accessors on a part of
+the caller either: `_PartRecord.view` is `RecoveringMessage.reading(part)`, the part itself when
+the parser built it, otherwise a header-only copy under `RECOVERING_POLICY` with the
+Content-Type, Content-Disposition, Content-ID and Content-Transfer-Encoding headers, the default
+type and a reference to the payload. The caller's part is never changed and its policy is never
+replaced. `_build_header_index()` fetches each value through the policy of the message and,
+when that raises `UnicodeEncodeError` (also in the `str()` of the value, which compat32 defers),
+through `RECOVERING_POLICY`; `get_server_ipaddress()` and `received_raw` read the index, never
+`get_all()`. `raw_payload()` reads through `RecoveringMessage.reading()` too, whose
+`get_payload()` handles the `TypeError` the plain accessor raises for an RFC 2231 charset on an
+8-bit body. `as_string_safe()` still runs the generator on the caller's parts and must not use
+the raw-bytes fallback for a charset error: that fallback is not text, and a charset that could
+have been applied must never reach it.
 
 **Flattening fallback**: when a part refuses its charset, `as_string_safe()` writes the containers
 around it by hand and flattens their sub-parts one by one. A pass that fails must not be repeated
@@ -263,7 +304,13 @@ plain `""`. Do not save and restore headers around a pass instead (finding the p
 of the subtree at every call, and the text holds a random boundary); a plain `Message` of the
 caller has no such accessor and is still rewritten. Keeping the empty boundary is recovery, not
 compliance: `mime_boundary()` reports it as `invalid-boundary-parameter: empty` on that part
-(RFC 2046 section 5.1.1), and only for a `multipart/*` part.
+(RFC 2046 section 5.1.1), and only for a `multipart/*` part. It also reports a non-empty
+boundary outside that grammar (`_boundary_violations()`: characters outside bchars, more than 70
+characters, trailing space; one defect per part that names every violated rule in that order and
+quotes `raw=` once, so an attacker-sized boundary is not repeated per rule; checked on the
+declared value before `get_boundary()` strips trailing whitespace, a value its charset cannot
+decode on the Latin-1 fallback). It never changes how a part is split: the str and bytes entry points disagree there,
+and only the report makes the disagreement visible.
 
 **Received header parsing**: `utils.receiveds_parsing()` uses the shared scanner in
 `received.py` for RFC 5321 clause keywords and the timestamp separator. Delimiters
