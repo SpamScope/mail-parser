@@ -61,11 +61,11 @@ def _multipart(boundary, subtype="mixed", declared=None):
     )
 
 
-def _defect(boundary, reason, part=0):
-    """The text of the defect of a boundary that breaks one rule."""
+def _defect(boundary, *reasons, part=0):
+    """The text of the one defect of a boundary, naming each rule broken."""
     return (
         f"MimeHeaderDefect: part {part}, invalid-boundary-parameter: "
-        f"{reason}; raw={boundary!r}"
+        f"{', '.join(reasons)}; raw={boundary!r}"
     )
 
 
@@ -128,6 +128,11 @@ def test_fixture_is_reported_by_the_str_entry_point():
         pytest.param("a" * 70 + " ", [_TRAILING], id="70 and a space"),
         pytest.param("é" * 71, [_OUTSIDE, _TOO_LONG], id="two violations"),
         pytest.param(
+            "é" * 71 + " ",
+            [_OUTSIDE, _TOO_LONG, _TRAILING],
+            id="three violations",
+        ),
+        pytest.param(
             "é" * 70 + " ",
             [_OUTSIDE, _TRAILING],
             id="outside and trailing space",
@@ -135,14 +140,12 @@ def test_fixture_is_reported_by_the_str_entry_point():
     ],
 )
 def test_each_violation_is_a_defect_of_the_root(boundary, reasons, factory):
-    """One defect per violated rule, with the declared value as raw."""
+    """One defect names every violated rule, with the value as raw once."""
     mail = _parse(_multipart(boundary), factory)
 
     assert mail.has_defects is True
     assert "MimeHeaderDefect" in mail.defects_categories
-    assert _grammar_defects(mail) == [
-        _defect(boundary, reason) for reason in reasons
-    ]
+    assert _grammar_defects(mail) == [_defect(boundary, *reasons)]
     assert "MimeHeaderDefect" in mail.mime_tree[0]["defects"]
     for text in (
         mail.mail_json,
@@ -316,6 +319,23 @@ def test_check_is_one_pass_over_the_boundary():
     utils.mime_boundary(view, defects=defects)
 
     assert [text.split(";")[0] for text in defects] == [
-        "invalid-boundary-parameter: characters outside RFC 2046 bchars",
-        "invalid-boundary-parameter: longer than 70 characters",
+        "invalid-boundary-parameter: characters outside RFC 2046 bchars, "
+        "longer than 70 characters"
     ]
+
+
+@_FACTORIES
+def test_declared_value_is_quoted_once_for_every_rule(factory):
+    """Three broken rules are one defect: the output does not triple."""
+    big = "é" * 10**6 + " "
+    mail = _parse(
+        _multipart("b", declared=f"boundary={_quoted(big)}"), factory
+    )
+
+    assert [
+        detail
+        for detail in _grammar_defects(mail)
+        if "invalid-boundary-parameter" in detail
+    ] == [_defect(big, _OUTSIDE, _TOO_LONG, _TRAILING)]
+    # The header once, the defect once, a little structure: not 4 MB.
+    assert len(mail.mail_json) < 2 * len(big) + 10**4

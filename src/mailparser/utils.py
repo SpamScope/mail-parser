@@ -888,10 +888,14 @@ def mime_boundary(part, *, defects=None):
         defects.append(f"invalid-boundary-parameter: empty; raw={raw!r}")
     elif boundary and defects is not None:
         declared = _declared_boundary(part, boundary)
-        defects.extend(
-            f"invalid-boundary-parameter: {violation}; raw={declared!r}"
-            for violation in _boundary_violations(declared)
-        )
+        violations = _boundary_violations(declared)
+        if violations:
+            # One defect that names every rule: the declared value is
+            # attacker-sized and is quoted once, not once per rule.
+            defects.append(
+                "invalid-boundary-parameter: "
+                f"{', '.join(violations)}; raw={declared!r}"
+            )
     if boundary is None or boundary.isascii():
         return boundary
     escaped = boundary.encode("utf-8", "backslashreplace").decode("utf-8")
