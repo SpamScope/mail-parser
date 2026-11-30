@@ -1,6 +1,7 @@
 """RFC 2047 display words retain their RFC 5322 lexical context."""
 
 import json
+from pathlib import Path
 
 import pytest
 from work_budget import bounded_address_work, bounded_encoded_word_work
@@ -298,5 +299,150 @@ def test_undecodable_encoded_word_next_to_a_decodable_one():
         "From: =?utf-8?q?Alice?= =?utf-8?b?A?= <a@example.com>\r\n\r\n"
     )
     assert mail.from_ == [("Alice =?utf-8?b?A?=", "a@example.com")]
+    assert mail.address_header_defects[0]["reason"] == "invalid-encoded-word"
+    assert mail.address_header_defects[0]["recovered"] is True
+
+
+def _parse(raw, factory):
+    """Parse ``raw`` text through one of the two in-memory factories."""
+    if factory == "bytes":
+        return mailparser.parse_from_bytes(raw.encode())
+    return mailparser.parse_from_string(raw)
+
+
+def _defect(header, raw, name):
+    """Return the expected recovered ``invalid-encoded-word`` entry."""
+    return {
+        "reason": "invalid-encoded-word",
+        "raw": raw,
+        "recovered": True,
+        "candidates": [{"display_name": name, "address": "a@example.com"}],
+        "header": header,
+        "occurrence": 0,
+    }
+
+
+@pytest.mark.parametrize("factory", ["string", "bytes"])
+@pytest.mark.parametrize("comment", [False, True])
+@pytest.mark.parametrize(
+    "word",
+    [
+        "=?utf-8?b?!!!!?=",
+        "=?utf-8?B?##?=",
+        "=?utf-8?b?QU!JD?=",
+        "=?utf-8?b?QU=JD?=",
+        "=?utf-8?b?A?=",
+        "=?utf-8?b?QUJDD?=",
+    ],
+)
+def test_base64_word_outside_alphabet_stays_literal(word, comment, factory):
+    """RFC 2045 6.8 / RFC 2047 6.2: text is shown, never decoded away."""
+    field = f"a@example.com ({word})" if comment else f"{word} <a@example.com>"
+    mail = _parse(f"From: {field}\r\nTo: b@example.com\r\n\r\n", factory)
+    assert mail.from_ == [(word, "a@example.com")]
+    assert mail.to == [("", "b@example.com")]
+    assert mail.has_defects is True
+    # A comment is no candidate display name: the raw item keeps it.
+    name = "" if comment else word
+    assert mail.address_header_defects == [_defect("from", field, name)]
+    assert mail.mail_json.encode("utf-8")
+
+
+@pytest.mark.parametrize("factory", ["string", "bytes"])
+def test_base64_violation_keeps_neighbouring_members(factory):
+    """A bad word leaves valid words of the same list intact."""
+    value = (
+        "=?utf-8?b?!!!!?= <a@example.com>, =?utf-8?b?QUJD?= <b@example.com>"
+    )
+    mail = _parse(f"From: {value}\r\n\r\n", factory)
+    assert mail.from_ == [
+        ("=?utf-8?b?!!!!?=", "a@example.com"),
+        ("ABC", "b@example.com"),
+    ]
+    assert [d["raw"] for d in mail.address_header_defects] == [
+        "=?utf-8?b?!!!!?= <a@example.com>"
+    ]
+
+
+@pytest.mark.parametrize("factory", ["string", "bytes"])
+@pytest.mark.parametrize(
+    "word, expected",
+    [
+        ("=?utf-8?b?QUJD?=", "ABC"),
+        ("=?utf-8?b?QUI=?=", "AB"),
+        ("=?utf-8?b?QUJ?=", "AB"),
+        ("=?utf-8?B?w6k=?=", "\u00e9"),
+        ("=?utf-8?q?=ZZ?=", "=ZZ"),
+    ],
+)
+def test_valid_words_have_no_defect(word, expected, factory):
+    """Unpadded base64 words and Q words decode as before."""
+    mail = _parse(f"From: {word} <a@example.com>\r\n\r\n", factory)
+    assert mail.from_ == [(expected, "a@example.com")]
+    assert mail.has_defects is False
+    assert mail.address_header_defects == []
+
+
+@pytest.mark.parametrize("factory", ["string", "bytes"])
+def test_folded_base64_payload_is_no_encoded_word(factory):
+    """Whitespace inside a payload ends the token: the text stays as is."""
+    mail = _parse("From: =?utf-8?b?QU JD?= <a@example.com>\r\n\r\n", factory)
+    assert mail.from_ == [("=?utf-8?b?QU JD?=", "a@example.com")]
+    assert mail.address_header_defects == []
+
+
+@pytest.mark.parametrize("factory", ["string", "bytes"])
+def test_malformed_fixture_keeps_base64_words(factory):
+    """The fixture shows From and Subject as text, with their defects."""
+    path = Path(__file__).parent / "mails" / "mail_malformed_10"
+    word = "=?utf-8?b?!!!!?="
+    if factory == "bytes":
+        mail = mailparser.parse_from_bytes(path.read_bytes())
+    else:
+        mail = mailparser.parse_from_string(path.read_bytes().decode())
+    assert mail.from_ == [(word, "sender@example.com")]
+    assert mail.subject == word
+    # "##??=" holds a question mark: RFC 2047 section 2 gives no word.
+    assert mail.to == [("=?utf-8?b?##??=", "victim@example.com")]
+    assert mail.has_defects is True
+    assert mail.address_header_defects == [
+        {
+            "reason": "invalid-encoded-word",
+            "raw": f"{word} <sender@example.com>",
+            "recovered": True,
+            "candidates": [
+                {"display_name": word, "address": "sender@example.com"}
+            ],
+            "header": "from",
+            "occurrence": 0,
+        }
+    ]
+    assert mail.header_decoding_defects == [
+        {
+            "reason": "invalid-encoded-word",
+            "raw": word,
+            "header": "subject",
+            "occurrence": 0,
+            "part": 0,
+            "recovered": True,
+        }
+    ]
+
+
+@pytest.mark.parametrize("factory", ["string", "bytes"])
+@pytest.mark.parametrize(
+    "word", ["=?utf-8?b??=", "=?utf-8?b?=?=", "=?utf-8?b?==?=", "=?utf-8?q??="]
+)
+def test_empty_encoded_text_is_no_encoded_word(word, factory):
+    """RFC 2047 section 2: encoded-text is one or more characters.
+
+    An empty payload, or a ``B`` payload of padding only, decoded to
+    nothing, so ``Pay=?utf-8?b?==?=Pal`` read as ``PayPal`` with no
+    defect. The word stays literal and is reported.
+    """
+    raw = f"From: {word} <a@example.com>\r\nSubject: x\r\n\r\n"
+    mail = _parse(raw, factory)
+    assert mail.from_ == [(word, "a@example.com")]
+    assert mail.has_defects
     assert mail.address_header_defects[0]["reason"] == "invalid-encoded-word"
     assert mail.address_header_defects[0]["recovered"] is True

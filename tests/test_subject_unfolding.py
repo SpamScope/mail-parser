@@ -111,3 +111,69 @@ def test_subject_unfolding_from_cli_stdin(newline):
     assert parsed["subject"] == "Re: Réunion demain matin"
     assert parsed["to"] == [["", "d@e.f"]]
     assert parsed["body"] == "body"
+
+
+@pytest.mark.parametrize("factory", ["string", "bytes"])
+@pytest.mark.parametrize(
+    "word",
+    [
+        "=?utf-8?b?!!!!?=",
+        "=?utf-8?B?QU!JD?=",
+        "=?utf-8?b?QU=JD?=",
+        "=?utf-8?b?A?=",
+    ],
+)
+def test_subject_base64_word_outside_alphabet_stays_literal(word, factory):
+    """RFC 2047 6.2: an invalid B word is shown as text with a defect."""
+    raw = f"Subject: {word}\r\n\r\nbody\r\n"
+    parsed = (
+        mailparser.parse_from_bytes(raw.encode())
+        if factory == "bytes"
+        else mailparser.parse_from_string(raw)
+    )
+    assert parsed.subject == word
+    assert parsed.has_defects
+    assert parsed.header_decoding_defects == [
+        {
+            "reason": "invalid-encoded-word",
+            "raw": word,
+            "header": "subject",
+            "occurrence": 0,
+            "part": 0,
+            "recovered": True,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "word, expected",
+    [
+        ("=?utf-8?b?QUJD?=", "ABC"),
+        ("=?utf-8?b?QUJ?=", "AB"),
+        ("=?utf-8?b?QU JD?=", "=?utf-8?b?QU JD?="),
+        ("=?utf-8?q?=ZZ?=", "=ZZ"),
+        ("=?utf-8?q?a b?=", "=?utf-8?q?a b?="),
+    ],
+)
+def test_subject_valid_or_unmatched_words_have_no_defect(word, expected):
+    """Empty, unpadded and spaced payloads decode or stay as before."""
+    parsed = mailparser.parse_from_string(f"Subject: {word}\r\n\r\nb\r\n")
+    assert parsed.subject == expected
+    assert not parsed.has_defects
+    assert parsed.header_decoding_defects == []
+
+
+@pytest.mark.parametrize("factory", ["string", "bytes"])
+@pytest.mark.parametrize(
+    "word", ["=?utf-8?b??=", "=?utf-8?b?=?=", "=?utf-8?b?==?=", "=?utf-8?q??="]
+)
+def test_subject_empty_encoded_text_stays_literal(word, factory):
+    """An empty encoded-text is no encoded word (RFC 2047 section 2)."""
+    raw = f"Subject: Pay{word}Pal invoice\r\n\r\nbody\r\n"
+    if factory == "bytes":
+        mail = mailparser.parse_from_bytes(raw.encode("utf-8"))
+    else:
+        mail = mailparser.parse_from_string(raw)
+    assert mail.subject == f"Pay{word}Pal invoice"
+    assert mail.has_defects
+    assert mail.header_decoding_defects[0]["reason"] == "invalid-encoded-word"

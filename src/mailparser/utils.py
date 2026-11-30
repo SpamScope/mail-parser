@@ -49,7 +49,10 @@ from email.policy import Compat32
 from typing import Any
 from unicodedata import normalize
 
-from mailparser.addresses import parse_address_header
+from mailparser.addresses import (
+    has_invalid_encoded_text,
+    parse_address_header,
+)
 from mailparser.const import (
     _ENCODED_WORD_RE,
     ADDRESSES_HEADERS,
@@ -312,6 +315,8 @@ def _header_text_chunks(source):
         # Only ASCII folding whitespace between encoded words disappears.
         if not position or literal.strip(" \t\r\n"):
             yield literal
+        if has_invalid_encoded_text(match):
+            raise ValueError("invalid base64 payload in encoded word")
         for data, charset in decode_header(match.group()):
             if isinstance(data, bytes):
                 # RFC 2231 language metadata is not part of the codec name.
