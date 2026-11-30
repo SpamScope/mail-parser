@@ -193,7 +193,12 @@ next to `name*1`, before 3.13.18, 3.14.10 and 3.15.2), a section number longer t
 converts, and the `(charset, language, value)` tuple of an RFC 2231 charset where a codec name
 is expected. The class overrides `get_boundary()`, `get_payload()`, `set_payload()` and
 `_get_params_preserve()`; the last is private, but it is the one method every parameter accessor
-reads through, and a test fails if a Python release changes that. A well formed value is read
+reads through, and a test fails if a Python release changes that. `get_payload()` also covers
+Python 3.9 and 3.10, where a str body holding a surrogate that stands for no octet, or a
+non-ASCII character next to an escape, makes `Message.get_payload()` raise `UnicodeEncodeError`:
+with `decode=True` the body is read through a `_reading_copy()` whose payload carries the
+`raw-unicode-escape` octets later releases fall back to, and without it the text is returned as
+it is, so every supported Python returns the same value. A well formed value is read
 as `Message` reads it, a malformed one as `Message` of 3.13.18, 3.14.10 and 3.15.2 reads it.
 `set_payload()` raises `LookupError` when the tuple names no codec, so that `as_string_safe()`
 falls back to bytes instead of writing a lossy body under an empty transfer encoding.
@@ -234,11 +239,19 @@ Read a filename, charset or boundary through `mime_filename()`, `mime_charset()`
 `mime_boundary()`: `get_filename()` and `get_content_charset()` still raise on an undecodable
 value, which is how the helpers detect it. The helpers accept a plain `Message` from
 `MailParser(message)` and read it through `RecoveringMessage.reading()`; the caller's parts are
-not replaced. Reading or flattening the payload of such a part therefore still runs the plain
-accessors, which raise `TypeError` for an RFC 2231 charset on an 8-bit body and, before
-3.13.18, for sections with and without a number. `raw_payload()` catches it and returns the
-bytes. `as_string_safe()` must not: its raw-bytes fallback is not text, and a charset that
-could have been applied must never reach it.
+not replaced. `parse()` and its helpers never call the email package's accessors on a part of
+the caller either: `_PartRecord.view` is `RecoveringMessage.reading(part)`, the part itself when
+the parser built it, otherwise a header-only copy under `RECOVERING_POLICY` with the
+Content-Type, Content-Disposition, Content-ID and Content-Transfer-Encoding headers, the default
+type and a reference to the payload. The caller's part is never changed and its policy is never
+replaced. `_build_header_index()` fetches each value through the policy of the message and,
+when that raises `UnicodeEncodeError` (also in the `str()` of the value, which compat32 defers),
+through `RECOVERING_POLICY`; `get_server_ipaddress()` and `received_raw` read the index, never
+`get_all()`. `raw_payload()` reads through `RecoveringMessage.reading()` too, whose
+`get_payload()` handles the `TypeError` the plain accessor raises for an RFC 2231 charset on an
+8-bit body. `as_string_safe()` still runs the generator on the caller's parts and must not use
+the raw-bytes fallback for a charset error: that fallback is not text, and a charset that could
+have been applied must never reach it.
 
 **Flattening fallback**: when a part refuses its charset, `as_string_safe()` writes the containers
 around it by hand and flattens their sub-parts one by one. A pass that fails must not be repeated
@@ -273,7 +286,12 @@ plain `""`. Do not save and restore headers around a pass instead (finding the p
 of the subtree at every call, and the text holds a random boundary); a plain `Message` of the
 caller has no such accessor and is still rewritten. Keeping the empty boundary is recovery, not
 compliance: `mime_boundary()` reports it as `invalid-boundary-parameter: empty` on that part
-(RFC 2046 section 5.1.1), and only for a `multipart/*` part.
+(RFC 2046 section 5.1.1), and only for a `multipart/*` part. It also reports a non-empty
+boundary outside that grammar (`_boundary_violations()`: characters outside bchars, more than 70
+characters, trailing space; one defect per rule, checked on the declared value before
+`get_boundary()` strips trailing whitespace, a value its charset cannot decode on the Latin-1
+fallback). It never changes how a part is split: the str and bytes entry points disagree there,
+and only the report makes the disagreement visible.
 
 **Received header parsing**: `utils.receiveds_parsing()` uses the shared scanner in
 `received.py` for RFC 5321 clause keywords and the timestamp separator. Delimiters

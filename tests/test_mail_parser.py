@@ -2541,7 +2541,16 @@ def _charset_defect(part):
             "before A\n--- mail_boundary ---\nbefore B\n"
             "--- mail_boundary ---\n\ufffd\ufffd text\n"
             "--- mail_boundary ---\nafter A",
-            [{"text/plain": [_charset_defect(4)]}],
+            [
+                {
+                    "mime-headers": [
+                        "MimeHeaderDefect: part 2, "
+                        "invalid-boundary-parameter: characters outside "
+                        "RFC 2046 bchars; raw='\xe9'"
+                    ]
+                },
+                {"text/plain": [_charset_defect(4)]},
+            ],
             [
                 ("multipart/mixed", None),
                 ("text/plain", 0),

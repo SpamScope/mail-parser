@@ -754,17 +754,32 @@ def test_boundary_decoded_to_a_surrogate_stays_serializable(
 
 
 def test_ordinary_boundaries_are_not_diagnosed():
-    """A quoted, a non-ASCII and an RFC 2231 boundary are all text."""
-    for declared, expected in (
-        ('boundary="simple boundary"', "simple boundary"),
-        ("boundary*=utf-8''caf%C3%A9", "caf" + chr(0xE9)),
-    ):
-        mail = mailparser.parse_from_string(
-            f"Content-Type: multipart/mixed; {declared}\r\n\r\n"
-            f"--{expected}\r\n\r\nhi\r\n--{expected}--\r\n"
-        )
-        assert mail.mime_tree[0]["boundary"] == expected
-        assert mail.has_defects is False
+    """A quoted boundary with a space and bchars only conforms."""
+    mail = mailparser.parse_from_string(
+        'Content-Type: multipart/mixed; boundary="simple boundary"\r\n\r\n'
+        "--simple boundary\r\n\r\nhi\r\n--simple boundary--\r\n"
+    )
+
+    assert mail.mime_tree[0]["boundary"] == "simple boundary"
+    assert mail.has_defects is False
+
+
+def test_non_ascii_boundaries_are_text_and_diagnosed():
+    """An RFC 2231 boundary is text, and outside RFC 2046 bchars."""
+    mail = mailparser.parse_from_string(
+        "Content-Type: multipart/mixed; boundary*=utf-8''caf%C3%A9\r\n\r\n"
+        "--caf\xe9\r\n\r\nhi\r\n--caf\xe9--\r\n"
+    )
+
+    assert mail.mime_tree[0]["boundary"] == "caf\xe9"
+    assert mail.defects == [
+        {
+            "mime-headers": [
+                "MimeHeaderDefect: part 0, invalid-boundary-parameter: "
+                "characters outside RFC 2046 bchars; raw='caf\xe9'"
+            ]
+        }
+    ]
 
 
 @pytest.mark.parametrize(

@@ -46,12 +46,14 @@ from email.generator import Generator
 from email.header import decode_header
 from email.message import Message
 from email.policy import Compat32
+from typing import Any
 from unicodedata import normalize
 
 from mailparser.addresses import parse_address_header
 from mailparser.const import (
     _ENCODED_WORD_RE,
     ADDRESSES_HEADERS,
+    BOUNDARY_NOT_BCHARS_RE,
     OTHERS_PARTS,
 )
 from mailparser.dates import date_diagnostics, parse_mail_date
@@ -93,6 +95,10 @@ _FLATTEN_CODE = Generator.flatten.__code__
 
 # The headers whose parameters the parser reads.
 _PARAMETER_HEADERS = ("content-type", "content-disposition")
+
+# Headers the email package reads to classify a part and decode its
+# payload.
+_READING_HEADERS = (*_PARAMETER_HEADERS, "content-transfer-encoding")
 
 # Header values whose decoded parameters are kept while a message is
 # parsed.  A part is asked for the same two values by several accessors
@@ -592,21 +598,35 @@ class RecoveringMessage(Message):
 
     @classmethod
     def reading(cls, part):
-        """Return a message of this class with the parameters of a part.
+        """Return a message of this class that reads like a part.
+
+        The email package calls ``str()`` on the value of a header it
+        reads. A policy of the caller can make that raise for a lone
+        surrogate, so a part of the caller is read through a copy that
+        carries ``RECOVERING_POLICY``, never through the part.
 
         Args:
             part (email.message.Message): a part of any message class.
 
         Returns:
             RecoveringMessage: the part itself, or for a plain message
-            of the caller a copy of its headers that carry parameters
+            of the caller a copy of the headers that carry parameters
+            or the transfer encoding, with its default type and a
+            reference to its payload. The part is not changed.
         """
         if isinstance(part, cls):
             return part
-        copy = cls()
+        return cls._reading_copy(part)
+
+    @classmethod
+    def _reading_copy(cls, part):
+        """Return a copy of the headers a reader needs, sharing the payload."""
+        copy = cls(policy=RECOVERING_POLICY)
+        copy.set_default_type(part.get_default_type())
         for name, value in part.raw_items():
-            if name.lower() in _PARAMETER_HEADERS:
+            if name.lower() in _READING_HEADERS:
                 copy[name] = value
+        copy._payload = part._payload  # type: ignore[attr-defined]
         return copy
 
     def _get_params_preserve(self, failobj, header):
@@ -636,12 +656,21 @@ class RecoveringMessage(Message):
             return _DeclaredEmptyBoundary()
         return boundary
 
-    def get_payload(self, i=None, decode=False):  # type: ignore[override]
-        """Return the payload, also for an RFC 2231 charset.
+    def get_payload(  # type: ignore[override]
+        self, i=None, decode=False
+    ) -> Any:
+        """Return the payload, also for an RFC 2231 charset or a surrogate.
 
         Up to Python 3.11 the text of an 8-bit payload is decoded with
         what ``get_param()`` returns, a tuple for an RFC 2231 charset:
         ``TypeError``.  Later versions use ``get_content_charset()``.
+
+        Up to Python 3.10 a str payload is encoded with
+        ``surrogateescape``, which raises ``UnicodeEncodeError`` on a
+        surrogate that stands for no octet, or on a non-ASCII character
+        next to one; only a str given to ``parse_from_string()`` can
+        hold either.  Later versions fall back to ``raw-unicode-escape``,
+        and the body is read here as they read it.
 
         Args:
             i: index of a sub-part.
@@ -652,6 +681,20 @@ class RecoveringMessage(Message):
         """
         try:
             return super().get_payload(i, decode)
+        except UnicodeEncodeError:  # pragma: no cover - Python 3.9, 3.10
+            payload = self._payload  # type: ignore[attr-defined]
+            if i is not None or not isinstance(payload, str):
+                raise
+            if not decode:
+                # Later releases return the text as it is.
+                return payload
+            copy = self._reading_copy(self)
+            copy._payload = (  # type: ignore[attr-defined]
+                payload.encode("raw-unicode-escape").decode(
+                    "ascii", "surrogateescape"
+                )
+            )
+            return copy.get_payload(i, decode)
         except TypeError:
             if i is not None or decode:
                 raise
@@ -770,17 +813,67 @@ def mime_filename(part, *, defects=None):
         return value
 
 
+_BOUNDARY_MAX_LENGTH = 70
+
+
+def _boundary_violations(declared):
+    """Name how a boundary breaks the ``boundary`` grammar of RFC 2046.
+
+    Section 5.1.1 allows 1 to 70 ``bchars`` (DIGIT, ALPHA, ``'()+_,-./:=?``
+    and space) and forbids a trailing space.  Parameter syntax (RFC 2045
+    section 5.1, RFC 2231) is not checked here: the value is the one
+    the sender declared, quoting and encoding removed.  One linear pass.
+
+    Args:
+        declared: boundary text with its trailing whitespace, which
+            ``Message.get_boundary()`` strips.
+
+    Returns:
+        The violated rules, in a fixed order; empty when it conforms.
+    """
+    violations = []
+    if BOUNDARY_NOT_BCHARS_RE.search(declared):
+        violations.append("characters outside RFC 2046 bchars")
+    if len(declared.rstrip()) > _BOUNDARY_MAX_LENGTH:
+        violations.append("longer than 70 characters")
+    if declared.endswith(" "):
+        violations.append("trailing space")
+    return violations
+
+
+def _declared_boundary(part, boundary):
+    """Return the boundary text as declared, trailing whitespace kept.
+
+    Args:
+        part: MIME part or metadata view.
+        boundary: what ``_decoded_boundary()`` read, the value for a
+            charset that refuses the octets.
+
+    Returns:
+        The decoded parameter, or boundary when it cannot be decoded.
+    """
+    declared = part.get_param("boundary")
+    if not isinstance(declared, tuple):
+        return declared
+    try:
+        return email.utils.collapse_rfc2231_value(declared)
+    except _CHARSET_ERRORS:
+        return boundary
+
+
 def mime_boundary(part, *, defects=None):
     """Read a multipart boundary as text that is safe to serialize.
 
     An RFC 2231 boundary is decoded with the charset the sender names, and
     some codecs (``utf-7``, ``unicode_escape``) produce lone surrogates:
     a value that is not Unicode text and breaks UTF-8 JSON and CLI sinks.
-    An empty boundary is returned as it is and reported as a defect.
+    An empty boundary is returned as it is and reported as a defect, and
+    so is one outside the grammar of RFC 2046 section 5.1.1, which the
+    str and bytes entry points split differently.
 
     Args:
         part: MIME part or metadata view.
-        defects: optional destination for the diagnostic.
+        defects: optional destination for the diagnostics.
 
     Returns:
         The boundary, with any surrogate shown as a ``\\udXXX`` escape,
@@ -793,6 +886,12 @@ def mime_boundary(part, *, defects=None):
         # RFC 2046 section 5.1.1: a boundary is 1 to 70 characters.
         raw = part.get_param("boundary")
         defects.append(f"invalid-boundary-parameter: empty; raw={raw!r}")
+    elif boundary and defects is not None:
+        declared = _declared_boundary(part, boundary)
+        defects.extend(
+            f"invalid-boundary-parameter: {violation}; raw={declared!r}"
+            for violation in _boundary_violations(declared)
+        )
     if boundary is None or boundary.isascii():
         return boundary
     escaped = boundary.encode("utf-8", "backslashreplace").decode("utf-8")
@@ -1489,11 +1588,11 @@ def raw_payload(part):
     outright: ``charset="undefined"`` raises a bare ``UnicodeError``, which
     would abort the parse of the whole message.
 
-    ``TypeError`` is caught for a plain ``Message`` of the caller only;
-    a ``RecoveringMessage`` does not raise it.  Up to Python 3.11 the
-    charset comes from ``get_param()``, a tuple for an RFC 2231 value,
-    and before 3.13.18, 3.14.10 and 3.15.2 reading the parameters at all
-    raises it for sections with and without a number.
+    A part of the caller is read through ``RecoveringMessage.reading()``:
+    its own accessors raise ``TypeError`` for an RFC 2231 charset (up to
+    Python 3.11) or for parameter sections with and without a number
+    (before 3.13.18, 3.14.10 and 3.15.2), and ``UnicodeEncodeError`` when
+    its policy fetches a transfer encoding holding a lone surrogate.
 
     Args:
         part (email.message.Message): part to read
@@ -1502,9 +1601,10 @@ def raw_payload(part):
         the payload as the email package returns it, or the undecoded bytes
         when the declared charset cannot be applied
     """
+    part = RecoveringMessage.reading(part)
     try:
         return part.get_payload(decode=False)
-    except (*_CHARSET_ERRORS, TypeError):
+    except _CHARSET_ERRORS:
         log.warning("Cannot apply the declared charset, reading raw bytes")
         return part.get_payload(decode=True)
 

@@ -1,0 +1,19 @@
+From: sender@example.com
+To: victim@example.com
+Subject: í € lone surrogate in a caller-built message (U+D800 as CESU-8)
+Date: Mon, 30 Nov 2026 19:00:00 +0100
+Message-ID: <caller-policy-lone@example.com>
+MIME-Version: 1.0
+X-Evidence: í €
+Content-Type: multipart/mixed; boundary="part"
+
+--part
+Content-Type: text/plain; charset=utf-8
+
+Body text.
+--part
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename="í €.txt"
+
+payload
+--part--

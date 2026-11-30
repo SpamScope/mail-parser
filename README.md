@@ -334,10 +334,11 @@ Malformed UTF-8 does not become a different valid address by dropping bytes.
 It produces `invalid-utf8` evidence; undecodable bytes appear in diagnostic
 `raw` as escaped surrogate code points (for example `\udcff` represents
 byte `FF`). A lone surrogate that stands for no byte, which a `str` given to
-`parse_from_string()` can carry in any header, is evidence rather than a
-failure of the parse: `invalid-utf8` in an address header, a
-`HeaderDecodeDefect` or `MimeHeaderDefect` elsewhere. Valid neighbouring
-mailboxes remain available.
+`parse_from_string()` can carry in any header or in the body, is evidence
+rather than a failure of the parse: `invalid-utf8` in an address header, a
+`HeaderDecodeDefect` or `MimeHeaderDefect` in other headers, a
+`CharsetDecodeDefect` in the body, on every supported Python. Valid
+neighbouring mailboxes remain available.
 
 `address_header_defects` exposes recovery and ambiguity evidence. Each entry
 contains `header`, zero-based `occurrence`, the original `raw` list item,
@@ -455,6 +456,15 @@ value of only white space) is still read with the delimiters `--` and `----`,
 and its header is kept as received. RFC 2046 section 5.1.1 requires a boundary
 of 1 to 70 characters, so the part reports the `MimeHeaderDefect`
 `invalid-boundary-parameter: empty` with the raw parameter value.
+
+A boundary outside the grammar of that section (characters other than
+`bchars`, that is digits, letters, `'()+_,-./:=?` and space; more than 70
+characters; a trailing space) is reported the same way, one
+`invalid-boundary-parameter` defect per violated rule, on both
+`parse_from_string` and `parse_from_bytes`. The two entry points still split
+such a message differently: the string path finds the parts, the bytes path
+keeps the body whole and reports `StartBoundaryNotFoundDefect`. A message with
+this defect must not be assumed to show the same attachments in every parser.
 
 Header decoding is strict. An unknown charset, invalid byte sequence or
 non-Unicode scalar leaves the complete original header value literal instead
