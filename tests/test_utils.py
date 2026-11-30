@@ -859,6 +859,47 @@ class TestUtilsEdgeCases(unittest.TestCase):
         result = get_addresses(header_obj)
         self.assertEqual(result, [("Álpám Longsom", "recipient@example.com")])
 
+    def test_get_addresses_header_object_with_lone_surrogate(self):
+        """
+        GHSA-62rp-xp3j-hv8g: the unknown-8bit Header the email package
+        builds for a str value holding a lone surrogate refuses to encode.
+        The text it holds is read instead and the surrogate stays evidence.
+        """
+        import email
+        from email.header import Header
+
+        message = email.message_from_string(
+            "From: \ud800 <a@b.example>\r\n\r\n"
+        )
+        header_obj = message["From"]
+        self.assertIsInstance(header_obj, Header)
+        with self.assertRaises(UnicodeEncodeError):
+            str(header_obj)
+
+        defects = []
+        result = get_addresses(header_obj, defects=defects)
+        self.assertEqual(result, [("\\ud800", "a@b.example")])
+        self.assertEqual(defects[0]["reason"], "invalid-utf8")
+        self.assertEqual(defects[0]["raw"], "\\ud800 <a@b.example>")
+
+    def test_get_addresses_reads_surrogateescaped_octets(self):
+        """
+        A raw value from BytesParser carries valid UTF-8 as escaped octets;
+        they decode, while an octet that is not UTF-8 stays visible.
+        """
+        defects = []
+        result = get_addresses(
+            "Caf\udcc3\udca9 <a@b.example>, Bad\udcff <c@d.example>",
+            defects=defects,
+        )
+        self.assertEqual(
+            result, [("Café", "a@b.example"), ("Bad\\udcff", "c@d.example")]
+        )
+        self.assertEqual(
+            [(d["reason"], d["raw"]) for d in defects],
+            [("invalid-utf8", " Bad\\udcff <c@d.example>")],
+        )
+
     def test_get_addresses_handles_none(self):
         """
         Test that get_addresses returns an empty list when given None,

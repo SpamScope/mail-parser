@@ -22,6 +22,7 @@ import base64
 import contextlib
 import contextvars
 import email
+import email.charset
 import email.errors
 import email.header
 import email.message
@@ -130,6 +131,62 @@ def _getaddresses(fieldvalues: list[str]) -> list[tuple[str, str]]:
     return email.utils.getaddresses(fieldvalues)
 
 
+def raw_header_text(value: str) -> str:
+    """Return the text a raw header value carries.
+
+    ``BytesParser`` stores every header as ASCII and keeps the original
+    octets as surrogate escapes, valid UTF-8 included. Reading the octets
+    back turns ``Caf\\udcc3\\udca9`` into ``Café``, while an octet that is
+    not UTF-8 stays a visible ``\\udcXX`` surrogate for the scanners to
+    report. A value parsed from a ``str`` can hold a surrogate that stands
+    for no octet, such as ``\\ud800``, or a non-ASCII character next to an
+    escape; ``surrogateescape`` refuses both, and the text is returned as
+    the caller wrote it. RFC 6532 section 3.2 requires valid UTF-8, so
+    the surrogate remains evidence either way.
+
+    Args:
+        value: raw header value, as ``Message.raw_items()`` returns it.
+
+    Returns:
+        str: the header text with its valid UTF-8 octets decoded.
+    """
+    try:
+        octets = value.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return value
+    return octets.decode("utf-8", "surrogateescape")
+
+
+def _header_text(header: email.header.Header) -> str:
+    """Return the text of a ``Header`` with invalid octets kept visible.
+
+    Address identity must not pass through ported_string's NFC
+    normalization, decode errors="ignore", or Unicode whitespace
+    stripping. Keep invalid octets as surrogates for the scanner to
+    flag, rather than joining their neighbours into a new mailbox.
+    """
+    try:
+        encoded = header.encode()
+    except UnicodeEncodeError:
+        # ``Header.encode()`` reads every surrogate as an escaped octet.
+        # The ``unknown-8bit`` Header the email package builds for a str
+        # holding a surrogate outside U+DC80..U+DCFF, or a non-ASCII
+        # character next to one, therefore refuses to encode, as does
+        # ``str()`` on it: read the text the Header holds instead.
+        chunks = header._chunks  # type: ignore[attr-defined]
+        return raw_header_text("".join(text for text, _ in chunks))
+    chunks = []
+    for data, charset in decode_header(encoded):
+        if isinstance(data, bytes):
+            charset = charset if charset != "unknown-8bit" else "utf-8"
+            try:
+                data = data.decode(charset or "utf-8", "surrogateescape")
+            except (LookupError, UnicodeError):
+                data = data.decode("utf-8", "surrogateescape")
+        chunks.append(data)
+    return "".join(chunks)
+
+
 def get_addresses(
     raw_header: str | email.header.Header | None,
     *,
@@ -156,22 +213,9 @@ def get_addresses(
     if raw_header is None:
         return []
     if isinstance(raw_header, email.header.Header):
-        # Address identity must not pass through ported_string's NFC
-        # normalization, decode errors="ignore", or Unicode whitespace
-        # stripping. Keep invalid octets as surrogates for the scanner to
-        # flag, rather than joining their neighbours into a new mailbox.
-        chunks = []
-        for data, charset in decode_header(raw_header.encode()):
-            if isinstance(data, bytes):
-                charset = charset if charset != "unknown-8bit" else "utf-8"
-                try:
-                    data = data.decode(charset or "utf-8", "surrogateescape")
-                except (LookupError, UnicodeError):
-                    data = data.decode("utf-8", "surrogateescape")
-            chunks.append(data)
-        raw_header = "".join(chunks)
-    elif not isinstance(raw_header, str):
-        raw_header = str(raw_header)
+        raw_header = _header_text(raw_header)
+    else:
+        raw_header = raw_header_text(str(raw_header))
     if not raw_header.strip(" \t\r\n"):
         return _getaddresses([raw_header])
     parsed, diagnostics = parse_address_header(
@@ -481,6 +525,55 @@ def _keeping_empty_boundaries():
         yield
     finally:
         _FLATTENING.reset(token)
+
+
+class _TextHeader(email.header.Header):
+    """``unknown-8bit`` Header whose ``str()`` is the text it was built from.
+
+    ``Header.__str__()`` reads every surrogate of such a Header as an
+    escaped octet and raises ``UnicodeEncodeError`` on one that is none.
+    """
+
+    def __init__(self, text: str, name: str):
+        super().__init__(
+            text, charset=email.charset.UNKNOWN8BIT, header_name=name
+        )
+        self._text = text
+
+    def __str__(self):
+        return self._text
+
+
+class RecoveringPolicy(Compat32):
+    """``compat32`` whose fetched headers never refuse a lone surrogate.
+
+    ``Compat32.header_fetch_parse()`` wraps a str value holding surrogates
+    in an ``unknown-8bit`` ``Header``, whose ``str()`` and ``encode()``
+    read every surrogate as an escaped octet and raise
+    ``UnicodeEncodeError`` on a surrogate outside U+DC80..U+DCFF, or on a
+    non-ASCII character next to one.  Only a str given to
+    ``parse_from_string()`` can hold either.  The email package calls
+    ``str()`` on the fetched value itself, in ``get_content_type()``
+    while it parses and in ``get_payload()`` and ``get_params()`` while
+    it reads, where no caller can catch it.  Such a value is fetched as a
+    Header whose ``str()`` is the text, so the surrogate stays visible
+    evidence; its ``encode()`` still raises, which the flattening
+    fallback of ``as_string_safe()`` handles as before.  Every message
+    the parser builds carries ``RECOVERING_POLICY``, so that the parts of
+    one message share the policy object ``_refusing_parts()`` compares.
+    """
+
+    def header_fetch_parse(self, name, value):
+        header = super().header_fetch_parse(name, value)
+        if isinstance(header, email.header.Header) and isinstance(value, str):
+            try:
+                value.encode("ascii", "surrogateescape")
+            except UnicodeEncodeError:
+                return _TextHeader(value, name)
+        return header
+
+
+RECOVERING_POLICY = RecoveringPolicy()
 
 
 class RecoveringMessage(Message):
@@ -1451,7 +1544,7 @@ def _refusing_parts(error, root):
     ]
     if not passes:
         return set()
-    any_length = type(root.policy) is Compat32
+    any_length = isinstance(root.policy, Compat32)
     root_length = passes[0][1]
     return {
         part

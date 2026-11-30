@@ -26,8 +26,6 @@ from mailparser.utils import get_addresses
         ("=?utf-8?Q?A=2CB=3Cfake=40example.com=3E?=", "A,B<fake@example.com>"),
         ("=?utf-8?Q?=3D=3Futf-8=3FQ=3FAlice=3F=3D?=", "=?utf-8?Q?Alice?="),
         ('"A\\" =?utf-8?Q?Jos=C3=A9?="', 'A" =?utf-8?Q?Jos=C3=A9?='),
-        ("=?no-such-charset?Q?=FF?=", "=?no-such-charset?Q?=FF?="),
-        ("=?utf-8?Q?=FF?=", "=?utf-8?Q?=FF?="),
         ("José", "José"),
     ],
 )
@@ -240,3 +238,65 @@ def test_encoded_word_surrogate_is_evidence_not_output(charset, comment):
     assert parsed.address_header_defects[0]["reason"] == "invalid-encoded-word"
     assert parsed.address_header_defects[0]["recovered"] is True
     assert parsed.address_header_defects[0]["raw"] == field
+
+
+@pytest.mark.parametrize("factory", ["bytes", "string"])
+@pytest.mark.parametrize(
+    "word",
+    [
+        # One base64 character: decode_header raises HeaderParseError.
+        "=?utf-8?b?A?=",
+        # Five base64 characters: no padding makes it a whole number.
+        "=?utf-8?b?QUJDR?=",
+        # Unsupported charset (RFC 2047 section 6.2): LookupError.
+        "=?x-no-such-charset?q?Alice?=",
+        # An octet that is not UTF-8: UnicodeDecodeError.
+        "=?utf-8?q?=FF?=",
+    ],
+)
+@pytest.mark.parametrize("comment", [False, True])
+def test_undecodable_encoded_word_stays_literal(factory, word, comment):
+    """An encoded word that cannot be decoded is kept as the text it is.
+
+    GHSA-8wfc-rvjf-7xc3: ``decode_header`` raises ``HeaderParseError`` on
+    malformed base64, which escaped the address decoder. RFC 2047 section
+    6.2 requires the word to be displayed as ordinary text; the mailbox,
+    its neighbours and the rest of the message are unaffected.
+    """
+    field = f"a@example.com ({word})" if comment else f"{word} <a@example.com>"
+    raw = (
+        f"From: {field}, Bob <bob@example.com>\r\n"
+        "To: neighbor@example.com\r\n\r\nbody\r\n"
+    )
+    if factory == "bytes":
+        mail = mailparser.parse_from_bytes(raw.encode("utf-8"))
+    else:
+        mail = mailparser.parse_from_string(raw)
+    assert mail.from_ == [(word, "a@example.com"), ("Bob", "bob@example.com")]
+    assert mail.to == [("", "neighbor@example.com")]
+    assert mail.has_defects
+    assert mail.address_header_defects == [
+        {
+            "reason": "invalid-encoded-word",
+            "raw": field,
+            "recovered": True,
+            "candidates": [
+                {
+                    "display_name": "" if comment else word,
+                    "address": "a@example.com",
+                }
+            ],
+            "header": "from",
+            "occurrence": 0,
+        }
+    ]
+    mail.mail_json.encode("utf-8")
+
+
+def test_undecodable_encoded_word_next_to_a_decodable_one():
+    mail = mailparser.parse_from_string(
+        "From: =?utf-8?q?Alice?= =?utf-8?b?A?= <a@example.com>\r\n\r\n"
+    )
+    assert mail.from_ == [("Alice =?utf-8?b?A?=", "a@example.com")]
+    assert mail.address_header_defects[0]["reason"] == "invalid-encoded-word"
+    assert mail.address_header_defects[0]["recovered"] is True

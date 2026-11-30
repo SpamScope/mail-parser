@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from email.errors import HeaderParseError
 from email.header import decode_header
 
 from mailparser.const import _ENCODED_WORD_RE as _ENCODED_WORD
@@ -241,7 +242,8 @@ def _name(value: str) -> str:
 def _decoded_word(
     value: str, start: int, comment: bool, problems: set[str]
 ) -> tuple[str, int] | None:
-    """Recover one lexical word, reporting RFC 2047's length violation.
+    """Recover one lexical word, reporting RFC 2047 length and decoding
+    violations.
 
     Each regex component stops at whitespace or a question mark. Attempts
     only start at word boundaries, so even a failed match scans its token
@@ -270,7 +272,12 @@ def _decoded_word(
             if any(ord(ch) < 32 and ch != "\t" for ch in data):
                 return None
             pieces.append(data)
-    except (LookupError, UnicodeError, ValueError):
+    except (HeaderParseError, LookupError, UnicodeError, ValueError):
+        # RFC 2047 section 6.2: an encoded-word that cannot be decoded is
+        # displayed as the text it is. ``decode_header`` raises
+        # ``HeaderParseError`` for malformed base64, which the first
+        # three classes do not cover.
+        problems.add("invalid-encoded-word")
         return None
     return "".join(pieces), end
 

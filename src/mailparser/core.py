@@ -45,6 +45,7 @@ from mailparser.serialization import (
 )
 from mailparser.utils import (
     _CHARSET_ERRORS,
+    RECOVERING_POLICY,
     RecoveringMessage,
     _read_params,
     _safe_attachment_filename,
@@ -354,7 +355,9 @@ class MailParser:
                 # BytesParser.parse() would still translate CR/LF through
                 # its text wrapper. Feed bytes directly in bounded chunks.
                 with open(fp, "rb") as f:
-                    parser = BytesFeedParser(_factory=RecoveringMessage)
+                    parser = BytesFeedParser(
+                        _factory=RecoveringMessage, policy=RECOVERING_POLICY
+                    )
                     while chunk := f.read(8192):
                         parser.feed(chunk)
                     return parser.close()
@@ -422,7 +425,9 @@ class MailParser:
 
         log.debug("Parsing email from string")
         return cls._parse_guarded(
-            lambda: email.message_from_string(s, _class=RecoveringMessage)
+            lambda: email.message_from_string(
+                s, _class=RecoveringMessage, policy=RECOVERING_POLICY
+            )
         )
 
     @classmethod
@@ -438,7 +443,9 @@ class MailParser:
         """
         log.debug("Parsing email from bytes")
         return cls._parse_guarded(
-            lambda: email.message_from_bytes(bt, _class=RecoveringMessage)
+            lambda: email.message_from_bytes(
+                bt, _class=RecoveringMessage, policy=RECOVERING_POLICY
+            )
         )
 
     def _reset(self):
@@ -466,10 +473,18 @@ class MailParser:
         self._header_index = self._build_header_index()
         self._address_header_defects = []
         self._address_headers = {}
+        # The header index holds what ``Message.items()`` returns, and a
+        # value with surrogates comes back as an ``unknown-8bit`` Header
+        # that refuses to encode a lone surrogate parsed from a str. Read
+        # address headers from the raw values, as the Date and Received
+        # loops below do; ``get_addresses()`` decodes the octets itself.
+        raw_values = {}
+        for name, raw in self.message.raw_items() if self.message else []:
+            header = name.lower()
+            if header in ADDRESSES_HEADERS:
+                raw_values.setdefault(header, []).append(raw)
         for header in sorted(ADDRESSES_HEADERS):
-            for occurrence, value in enumerate(
-                self._header_index.get(header, [])
-            ):
+            for occurrence, value in enumerate(raw_values.get(header, [])):
                 diagnostics = []
                 addresses = get_addresses(
                     value, defects=diagnostics, decode_names=True
@@ -1007,6 +1022,7 @@ class MailParser:
                     p = email.message_from_string(
                         epilogue,
                         _class=RecoveringMessage,
+                        policy=RECOVERING_POLICY,
                     )
                     # Recovered epilogues lack reliable nesting context;
                     # retain their existing extraction behavior.

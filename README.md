@@ -333,7 +333,11 @@ preserves forensic identity rather than silently equating different inputs.
 Malformed UTF-8 does not become a different valid address by dropping bytes.
 It produces `invalid-utf8` evidence; undecodable bytes appear in diagnostic
 `raw` as escaped surrogate code points (for example `\udcff` represents
-byte `FF`). Valid neighbouring mailboxes remain available.
+byte `FF`). A lone surrogate that stands for no byte, which a `str` given to
+`parse_from_string()` can carry in any header, is evidence rather than a
+failure of the parse: `invalid-utf8` in an address header, a
+`HeaderDecodeDefect` or `MimeHeaderDefect` elsewhere. Valid neighbouring
+mailboxes remain available.
 
 `address_header_defects` exposes recovery and ambiguity evidence. Each entry
 contains `header`, zero-based `occurrence`, the original `raw` list item,
@@ -360,7 +364,11 @@ permits them. For example, an unquoted `=?utf-8?Q?Alice?=` becomes `Alice`,
 whereas the same text inside a quoted display name remains literal. Decoded
 punctuation cannot introduce another mailbox, and decoding happens only once.
 Recoverable encoded words longer than 75 characters remain readable and
-produce an `overlong-encoded-word` address diagnostic.
+produce an `overlong-encoded-word` address diagnostic. An encoded word that
+cannot be decoded, because its base64 is malformed, its charset is unknown
+or its octets are not valid in that charset, stays literal in the display
+name and produces an `invalid-encoded-word` diagnostic, as RFC 2047 section
+6.2 requires; the mailbox and its neighbours are unaffected.
 
 ### Trace recovery
 

@@ -198,6 +198,16 @@ as `Message` reads it, a malformed one as `Message` of 3.13.18, 3.14.10 and 3.15
 `set_payload()` raises `LookupError` when the tuple names no codec, so that `as_string_safe()`
 falls back to bytes instead of writing a lossy body under an empty transfer encoding.
 
+Every message the parser builds also carries `utils.RECOVERING_POLICY`, a `Compat32` whose
+`header_fetch_parse()` returns a Header whose `str()` is the text for a str value that
+`Header.encode()` refuses: a surrogate outside U+DC80..U+DCFF, or a non-ASCII character next to
+one, which only `parse_from_string()` input can hold. The email package calls `str()` on fetched
+values itself, in `get_content_type()` while parsing and in `get_payload()` and `get_params()`
+while reading, where no caller can catch it. Pass the policy to every `message_from_string()`,
+`message_from_bytes()` and feed parser: the parts of one message must share one policy object,
+which `_refusing_parts()` compares by identity, and `isinstance(policy, Compat32)` decides the
+line-length rule there.
+
 A parameter is malformed, on every Python, when its RFC 2231 sections come with and without a
 number, repeat a number, or come more than once without one: releases differ in what they
 raise and in how they order equal numbers. `_renumbered()` orders the sections as the fixed
