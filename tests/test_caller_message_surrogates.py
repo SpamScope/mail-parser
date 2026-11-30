@@ -26,6 +26,7 @@ import pathlib
 import pytest
 
 import mailparser
+from mailparser import utils
 from mailparser.exceptions import MailParserError
 from mailparser.utils import (
     RECOVERING_POLICY,
@@ -298,3 +299,23 @@ def test_raw_payload_of_a_multipart_part_of_the_caller_is_its_parts():
         "--b\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--\r\n"
     )
     assert raw_payload(message) is message.get_payload()
+
+
+@pytest.mark.parametrize("policy", ["default", "SMTP"])
+def test_header_registry_error_falls_back_to_recovering_policy(policy):
+    """``From: "`` makes the header registry raise ``IndexError``.
+
+    The policy is the caller's code: whatever it raises, the value is
+    fetched through ``RECOVERING_POLICY`` instead of escaping.
+    """
+    raw = b'From: "\r\nSubject: x\r\n\r\nbody\r\n'
+    message = email.message_from_bytes(
+        raw, policy=getattr(email.policy, policy)
+    )
+    mail = mailparser.MailParser(message)
+    control = mailparser.parse_from_bytes(raw)
+    assert mail.from_ == control.from_
+    assert mail.subject == "x"
+    assert mail.has_defects is control.has_defects
+    # Python 3.15 fixed the registry: it then answers for itself.
+    assert isinstance(utils.get_header(message, "from"), str)

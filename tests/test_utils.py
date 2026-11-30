@@ -402,6 +402,63 @@ class TestUtilsEdgeCases(unittest.TestCase):
         self.assertIsInstance(result, list)
         self.assertEqual(len(result), 2)
 
+    def test_get_header_matches_header_name_case_insensitively(self):
+        """get_header reads every occurrence whatever the name's case"""
+        import email
+
+        from mailparser.utils import get_header
+
+        msg = email.message_from_string(
+            "Subject: one\r\nSUBJECT: two\r\n\r\nbody"
+        )
+        self.assertEqual(get_header(msg, "subject"), ["one", "two"])
+        self.assertEqual(get_header(msg, "SuBjEcT"), ["one", "two"])
+        self.assertEqual(get_header(msg, "x-none"), "")
+
+    def test_get_header_reads_lone_surrogates_of_a_caller_message(self):
+        """A message of the caller whose policy refuses a surrogate is read
+
+        ``email.policy.default`` raises when the header is fetched,
+        ``compat32`` when the fetched value becomes text.
+        """
+        import email
+        import email.policy
+
+        from mailparser.utils import get_header
+
+        expected = {
+            "\ud800 x": "\\ud800 x",
+            "Caf\u00e9\udcff": None,
+        }
+        for policy in (email.policy.default, email.policy.compat32):
+            for surrogate, escaped in expected.items():
+                with self.subTest(
+                    policy=type(policy).__name__, surrogate=ascii(surrogate)
+                ):
+                    msg = email.message_from_string(
+                        f"Subject: {surrogate}\r\n\r\nbody", policy=policy
+                    )
+                    result = get_header(msg, "subject")
+                    assert isinstance(result, str)
+                    result.encode("utf-8")
+                    if escaped is not None:
+                        self.assertEqual(result, escaped)
+                    else:
+                        self.assertTrue(result.startswith("Caf\u00e9"))
+
+    def test_fetch_header_returns_what_the_policy_fetches(self):
+        """fetch_header does not touch a value its policy accepts"""
+        import email.policy
+
+        from mailparser.utils import fetch_header
+
+        for policy in (email.policy.default, email.policy.compat32):
+            with self.subTest(policy=type(policy).__name__):
+                self.assertEqual(
+                    str(fetch_header(policy, "Subject", "caf\u00e9")),
+                    "caf\u00e9",
+                )
+
     def test_get_mail_keys_complete_true(self):
         """Test get_mail_keys with complete=True"""
         from email.message import Message

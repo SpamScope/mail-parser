@@ -587,6 +587,35 @@ class RecoveringPolicy(Compat32):
 RECOVERING_POLICY = RecoveringPolicy()
 
 
+def fetch_header(policy, name, raw):
+    """Fetch one header value through ``policy`` without raising.
+
+    Only a message of the caller can hold a value that its policy
+    refuses: a lone surrogate, either when the value is fetched
+    (``email.policy.default``) or in the ``str()`` of the fetched value
+    (``compat32``, which defers the error to the reader), or a header
+    the header registry cannot parse (``From: "`` raises ``IndexError``
+    from the stdlib).  The policy is the caller's code, so whatever it
+    raises, the value is fetched through ``RECOVERING_POLICY`` instead:
+    the text stays visible and no reader of the value raises.
+
+    Args:
+        policy (email.policy.Policy): policy of the message
+        name (string): header name
+        raw (string): raw header value as stored in the message
+
+    Returns:
+        the value as ``policy`` fetches it, or as ``RECOVERING_POLICY``
+        fetches it when ``policy`` refuses it
+    """
+    try:
+        value = policy.header_fetch_parse(name, raw)
+        str(value)
+    except Exception:
+        value = RECOVERING_POLICY.header_fetch_parse(name, raw)
+    return value
+
+
 class RecoveringMessage(Message):
     """Message whose parameters the email package can always use.
 
@@ -1543,7 +1572,12 @@ def get_header(message, name):
         list if there are more than one
     """
 
-    headers = message.get_all(name)
+    name = name.lower()
+    headers = [
+        fetch_header(message.policy, key, raw)
+        for key, raw in message.raw_items()
+        if key.lower() == name
+    ]
     log.debug(f"Getting header {name!r}: {headers!r}")
     return decode_headers(headers)
 

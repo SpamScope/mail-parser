@@ -53,6 +53,7 @@ from mailparser.utils import (
     as_string_safe,
     decode_header_part,
     extract_msg_convert,
+    fetch_header,
     find_between,
     get_addresses,
     get_from_clause,
@@ -73,6 +74,8 @@ from mailparser.utils import (
 )
 
 log = logging.getLogger(__name__)
+
+_SURROGATES = re.compile("[\ud800-\udfff]")
 
 
 class _PartRecord:
@@ -578,9 +581,9 @@ class MailParser:
 
         A value is fetched through the policy of the message, as
         ``Message.items()`` does.  Only a message of the caller can hold
-        a lone surrogate that its policy refuses, either when fetched or
-        in the ``str()`` of the value; such a value is fetched through
-        ``RECOVERING_POLICY``, so that no reader of the index raises.
+        a lone surrogate that its policy refuses; ``fetch_header()``
+        reads such a value through ``RECOVERING_POLICY``, so that no
+        reader of the index raises.
 
         Returns:
             dict mapping a lowercased header name to its list of raw values
@@ -589,13 +592,7 @@ class MailParser:
         if self.message:
             policy = self.message.policy
             for name, raw in self.message.raw_items():
-                try:
-                    value = policy.header_fetch_parse(name, raw)
-                    # compat32 defers the error of a lone surrogate to
-                    # the ``str()`` that the readers of the index call.
-                    str(value)
-                except UnicodeEncodeError:
-                    value = RECOVERING_POLICY.header_fetch_parse(name, raw)
+                value = fetch_header(policy, name, raw)
                 index.setdefault(name.lower(), []).append(value)
         return index
 
@@ -861,6 +858,78 @@ class MailParser:
                 }
             )
         return ported_string(text)
+
+    def _utf8_payload(self, payload, content_type, part_index, *, binary):
+        """Return an attachment payload that encodes as UTF-8.
+
+        A str given to ``parse_from_string()`` can carry surrogates that
+        stand for no octet (``\\ud800``), and bytes give surrogate
+        escapes for the octets that are not UTF-8.  They reach the
+        payload of a base64 attachment as the wire text, and of an
+        attached container through the flattening of its parts.  A
+        surrogate is no Unicode scalar value (RFC 3629 section 3), so
+        the value would break ``mail_json`` and every consumer that
+        encodes it; the original remains in ``message``.
+
+        A base64 payload gets U+FFFD for each surrogate.  It is outside
+        the base64 alphabet (RFC 2045 section 6.8), which every lenient
+        decoder skips, so a consumer decodes the same octets that
+        ``write_attachments()`` writes.  An escape such as ``\\udabc``
+        is not an option there: ``u``, ``d`` and the hex digits are
+        base64 characters and would change those octets.
+
+        The text of a container whose surrogates all stand for octets,
+        which is what a message parsed from bytes carries, becomes the
+        base64 of those octets and the attachment is published as binary:
+        ``write_attachments()`` then writes the octets the recipient
+        received, and the hash of the file is the hash of the wire.  Only
+        a surrogate that stands for no octet, from a str, is shown as
+        ``literal_text()`` shows a header: ``\\xNN`` for an escaped octet,
+        ``\\uXXXX`` otherwise.  The octets remain in ``message`` in every
+        case.
+
+        Args:
+            payload (str): payload as the attachment stores it
+            content_type (str): content type of the part
+            part_index (int): position of the part in the MIME tree
+            binary (bool): True when the payload is base64 text
+
+        Returns:
+            tuple[str, bool]: the payload, or its replacement when it is
+            not UTF-8, and whether it is base64 text
+        """
+        try:
+            payload.encode("utf-8")
+        except UnicodeEncodeError:
+            pass
+        else:
+            return payload, binary
+        count = len(_SURROGATES.findall(payload))
+        if binary:
+            payload = _SURROGATES.sub("\ufffd", payload)
+            shown = "U+FFFD, outside the base64 alphabet"
+        else:
+            try:
+                octets = payload.encode("utf-8", "surrogateescape")
+            except UnicodeEncodeError:
+                payload = literal_text(payload)
+                shown = "an escape or the UTF-8 text of their octets"
+            else:
+                payload = base64.b64encode(octets).decode("ascii")
+                binary = True
+                shown = "the base64 of their octets, as a binary attachment"
+        self._has_defects = True
+        self._record_part_category(part_index, "PayloadEncodingDefect")
+        self._defects.append(
+            {
+                content_type: [
+                    f"PayloadEncodingDefect: part {part_index}, {count} "
+                    f"surrogate code point(s) are not UTF-8; shown as "
+                    f"{shown}. Original bytes remain in the MIME part."
+                ]
+            }
+        )
+        return payload, binary
 
     @staticmethod
     def _embedded_headers(part):
@@ -1207,6 +1276,13 @@ class MailParser:
                             f"Filename {filename!r} part {i!r} is binary"
                             f" ({transfer_encoding!r} re-encoded to base64)"
                         )
+                        transfer_encoding = "base64"
+
+                    payload, encodable = self._utf8_payload(
+                        payload, mail_content_type, i, binary=binary
+                    )
+                    if encodable and not binary:
+                        binary = True
                         transfer_encoding = "base64"
 
                     try:

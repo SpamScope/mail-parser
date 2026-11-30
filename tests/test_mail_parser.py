@@ -2751,9 +2751,11 @@ def test_parse_keeps_an_attachment_with_a_lone_surrogate_header():
     [attachment] = mail.attachments
     assert attachment["filename"] == "a.bin"
     assert attachment["mail_content_type"] == "multipart/mixed"
+    # The surrogate is shown as an escape: the payload encodes as UTF-8.
     assert attachment["payload"] == (
-        "Content-Type: text/plain\nX-H: \ud800\nX-B: kept\n\ninner"
+        "Content-Type: text/plain\nX-H: \\ud800\nX-B: kept\n\ninner"
     )
+    assert "PayloadEncodingDefect" in mail.defects_categories
     assert mail.text_plain == ["body", "inner"]
     assert "\nX-H: \ud800\nX-B: kept\n\ninner" in mail.message_as_string
 
