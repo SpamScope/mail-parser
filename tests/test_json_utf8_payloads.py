@@ -61,8 +61,10 @@ OUTPUTS = [
     "text_not_managed_json",
     "body",
 ]
-# Parts whose text is flattened from sub-parts report the defect with
-# every transfer encoding; a leaf only when its payload is base64 text.
+# From a str every kind reports the defect with every transfer encoding:
+# a container is flattened, a base64 leaf keeps its wire text and any
+# other leaf is decoded by the email package, which rewrites a surrogate
+# that stands for no octet.
 CONTAINERS = ("rfc822", "rfc822_header", "container", "container_body")
 BASE64_LEAVES = ("text_attachment", "binary_attachment")
 KINDS = (*BASE64_LEAVES, "inline", *CONTAINERS)
@@ -122,12 +124,6 @@ def _mail_text(kind, encoding, surrogate):
     )
 
 
-def _replaced(kind, encoding):
-    return kind in CONTAINERS or (
-        kind in BASE64_LEAVES and encoding == "base64"
-    )
-
-
 def _assert_encodable(mail):
     for name in OUTPUTS:
         value = getattr(mail, name)
@@ -157,9 +153,10 @@ def _assert_replacement(mail, replaced):
     assert ("PayloadEncodingDefect" in mail.defects_categories) is replaced
     if replaced:
         assert mail.has_defects is True
-        (entry,) = _defect_entries(mail)
-        assert "part 2," in entry
-        assert "Original bytes remain in the MIME part." in entry
+        entries = _defect_entries(mail)
+        assert any("part 2," in entry for entry in entries)
+        for entry in entries:
+            assert "Original bytes remain in the MIME part." in entry
 
 
 @pytest.mark.parametrize("surrogate", SURROGATES)
@@ -168,7 +165,7 @@ def _assert_replacement(mail, replaced):
 def test_every_output_encodes_as_utf8(kind, encoding, surrogate):
     mail = mailparser.parse_from_string(_mail_text(kind, encoding, surrogate))
     _assert_encodable(mail)
-    _assert_replacement(mail, _replaced(kind, encoding))
+    _assert_replacement(mail, True)
 
 
 @pytest.mark.parametrize("octets", OCTET_ESCAPES)
@@ -184,7 +181,9 @@ def test_every_output_encodes_as_utf8_from_bytes(kind, encoding, octets):
     raw = _mail_text(kind, encoding, octets).encode("utf-8", "surrogateescape")
     mail = mailparser.parse_from_bytes(raw)
     _assert_encodable(mail)
-    _assert_replacement(mail, kind in ("rfc822_header", "container"))
+    replaced = kind in ("rfc822_header", "container")
+    _assert_replacement(mail, replaced)
+    assert len(_defect_entries(mail)) == int(replaced)
 
 
 @pytest.mark.parametrize("surrogate", SURROGATES)
@@ -258,7 +257,8 @@ def test_one_defect_per_replaced_payload():
         for text in texts
         if text.startswith("PayloadEncodingDefect:")
     ]
-    assert len(entries) == 2
+    # The base64 attachment, the container and the sub-part of the container.
+    assert len(entries) == 3
     assert [a["binary"] for a in mail.attachments] == [True, False]
 
 
@@ -355,3 +355,114 @@ def test_forwarded_message_with_an_undecodable_sub_part(factory, tmp_path):
 
 def test_matrix_covers_every_kind():
     assert len(list(itertools.product(KINDS, ENCODINGS, SURROGATES))) == 140
+
+
+LEAF_PARTS = ("attachment", "body")
+TEXT_ENCODINGS = ("7bit", "8bit", "quoted-printable")
+
+
+def _single_part(kind, encoding, text):
+    disposition = (
+        'Content-Disposition: attachment; filename="n.txt"\r\n'
+        if kind == "attachment"
+        else ""
+    )
+    return (
+        f"{HEADERS}Content-Type: text/plain\r\n{disposition}"
+        f"Content-Transfer-Encoding: {encoding}\r\n\r\n{text}\r\n"
+    )
+
+
+@pytest.mark.parametrize("encoding", TEXT_ENCODINGS)
+@pytest.mark.parametrize("kind", LEAF_PARTS)
+def test_text_part_rewritten_by_the_email_package_is_reported(kind, encoding):
+    """The stdlib shows ``\\ud800`` as an escape; the defect says so."""
+    raw = json.loads(json.dumps(_single_part(kind, encoding, "abc\ud800def")))
+    mail = mailparser.parse_from_string(raw)
+    assert mail.has_defects is True
+    assert mail.defects_categories == {"PayloadEncodingDefect"}
+    assert mail.mime_tree[0]["defects"] == ["PayloadEncodingDefect"]
+    (entry,) = _defect_entries(mail)
+    assert entry.startswith(
+        "PayloadEncodingDefect: part 0, 1 surrogate code point(s)"
+    )
+    assert entry.endswith("Original bytes remain in the MIME part.")
+    if kind == "attachment":
+        (attachment,) = mail.attachments
+        assert attachment["binary"] is True
+        shown = base64.b64decode(attachment["payload"])
+    else:
+        assert mail.attachments == []
+        shown = mail.text_plain[0].encode("utf-8")
+    assert shown == b"abc\\ud800def\r\n"
+    _assert_encodable(mail)
+    assert "\ud800" in mail.message_as_string
+    assert "\ud800" in _message(mail).get_payload()
+
+
+def test_written_attachment_holds_the_shown_escape(tmp_path):
+    mail = mailparser.parse_from_string(
+        _single_part("attachment", "7bit", "abc\ud800def")
+    )
+    assert _written(mail, tmp_path) == b"abc\\ud800def\r\n"
+
+
+def test_base64_body_with_a_surrogate_is_reported():
+    mail = mailparser.parse_from_string(
+        _single_part("body", "base64", "QUJD\ud800\r\nRA==")
+    )
+    assert "PayloadEncodingDefect" in mail.defects_categories
+    _assert_encodable(mail)
+
+
+@pytest.mark.parametrize("encoding", TEXT_ENCODINGS)
+def test_octet_escapes_next_to_non_ascii_text_are_reported(encoding):
+    """The email package cannot encode this text back to its octets."""
+    mail = mailparser.parse_from_string(
+        _single_part("attachment", encoding, "caf\u00e9 \udcff")
+    )
+    assert mail.defects_categories == {"PayloadEncodingDefect"}
+
+
+@pytest.mark.parametrize("encoding", TEXT_ENCODINGS)
+@pytest.mark.parametrize("kind", LEAF_PARTS)
+def test_octet_escapes_from_bytes_are_no_defect(kind, encoding):
+    raw = _single_part(kind, encoding, "abc\udcff\udc80def")
+    mail = mailparser.parse_from_bytes(raw.encode("utf-8", "surrogateescape"))
+    assert "PayloadEncodingDefect" not in mail.defects_categories
+    if kind == "attachment":
+        octets = base64.b64decode(mail.attachments[0]["payload"])
+        assert octets == b"abc\xff\x80def\r\n"
+    _assert_encodable(mail)
+
+
+def test_nested_container_reports_every_part_it_rewrites():
+    mail = mailparser.parse_from_string(_mail_text("rfc822", "7bit", "\ud800"))
+    assert "PayloadEncodingDefect" in mail.defects_categories
+    parts = {
+        tree_part["index"]
+        for tree_part in mail.mime_tree
+        if "PayloadEncodingDefect" in tree_part["defects"]
+    }
+    assert 2 in parts and len(parts) >= 2
+
+
+@pytest.mark.parametrize("from_bytes", (True, False))
+@pytest.mark.parametrize("kind", LEAF_PARTS)
+@pytest.mark.parametrize(
+    "charset, body",
+    (("utf-7", "+2AA-\udcff"), ("unicode_escape", "\\ud800\udcff")),
+)
+def test_charset_surrogates_are_no_defect(charset, body, kind, from_bytes):
+    """A charset that makes surrogates from ASCII rewrites nothing."""
+    raw = _single_part(kind, "7bit", body).replace(
+        "Content-Type: text/plain",
+        f"Content-Type: text/plain; charset={charset}",
+    )
+    if from_bytes:
+        mail = mailparser.parse_from_bytes(
+            raw.encode("utf-8", "surrogateescape")
+        )
+    else:
+        mail = mailparser.parse_from_string(raw)
+    assert "PayloadEncodingDefect" not in mail.defects_categories

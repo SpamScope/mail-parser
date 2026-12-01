@@ -916,6 +916,18 @@ class MailParser:
                 payload = base64.b64encode(octets).decode("ascii")
                 binary = True
                 shown = "the base64 of their octets, as a binary attachment"
+        self._record_payload_defect(content_type, part_index, count, shown)
+        return payload, binary
+
+    def _record_payload_defect(self, content_type, part_index, count, shown):
+        """Record a ``PayloadEncodingDefect`` on a part.
+
+        Args:
+            content_type (str): content type of the part
+            part_index (int): position of the part in the MIME tree
+            count (int): number of surrogate code points
+            shown (str): how the published value shows them
+        """
         self._has_defects = True
         self._record_part_category(part_index, "PayloadEncodingDefect")
         self._defects.append(
@@ -927,7 +939,41 @@ class MailParser:
                 ]
             }
         )
-        return payload, binary
+
+    def _check_wire_surrogates(self, view, content_type, part_index):
+        """Report a text payload the email package rewrites to decode it.
+
+        A str given to ``parse_from_string()`` can hold a surrogate that
+        stands for no octet (``\\ud800``).  ``get_payload(decode=True)``
+        cannot encode it and falls back to ``raw-unicode-escape``: the
+        surrogate becomes the six ASCII characters ``\\ud800``, in a
+        base64 attachment and in a body alike, with nothing recorded.
+        The fallback is deterministic, and ``literal_text()`` shows the
+        surrogate the same way, so the value is kept and the rewrite
+        is reported instead.  Escapes that stand for octets (what
+        bytes give) encode as they are and are no defect.  The stored
+        text is tested, as ``get_payload(decode=True)`` tests it: the
+        declared charset, which ``decode=False`` applies, can make
+        surrogates from plain ASCII (``utf-7``).  The test is a search
+        that only encodes when a surrogate is there.
+
+        Args:
+            view (email.message.Message): a part that is not a container
+            content_type (str): content type of the part
+            part_index (int): position of the part in the MIME tree
+        """
+        text = view._payload
+        if not isinstance(text, str) or not _SURROGATES.search(text):
+            return
+        try:
+            text.encode("ascii", "surrogateescape")
+        except UnicodeEncodeError:
+            self._record_payload_defect(
+                content_type,
+                part_index,
+                sum(1 for _ in _SURROGATES.finditer(text)),
+                "an escape, as the email package decodes them",
+            )
 
     @staticmethod
     def _embedded_headers(part):
@@ -1266,6 +1312,7 @@ class MailParser:
                         # binary payload), so the extracted file was neither
                         # the attachment nor the bytes on the wire, and its
                         # hash never matched what the recipient received.
+                        self._check_wire_surrogates(view, mail_content_type, i)
                         octets = view.get_payload(decode=True)
                         record.size = len(octets)
                         payload = base64.b64encode(octets).decode("ascii")
@@ -1306,6 +1353,10 @@ class MailParser:
                 # Named inline text has both a body and an attachment view.
                 if not is_attachment or is_inline_body:
                     log.debug(f"Decoding body text for email part {i!r}")
+                    if not is_attachment:
+                        self._check_wire_surrogates(
+                            view, view.get_content_type(), i
+                        )
                     octets = view.get_payload(decode=True)
                     record.size = len(octets or b"")
                     payload = self._decode_body_payload(
