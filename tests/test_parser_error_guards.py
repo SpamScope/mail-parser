@@ -24,6 +24,7 @@ from mailparser.exceptions import (
     MailParserRecursionError,
     MailParserUnexpectedError,
 )
+from mailparser.structure import render_structure
 
 MARKER = "poison"
 
@@ -288,7 +289,10 @@ class TestInnerNet:
         assert mail.text_html == ["<p>last</p>"]
         entries = mail.parser_error_defects
         assert [(d["unit"], d["part"]) for d in entries] == [("mime-part", 4)]
-        assert entries[0]["raw"] == "application/octet-stream; name=poison.bin"
+        assert entries[0]["raw"] == (
+            "application/octet-stream; name=poison.bin\n"
+            "Content-Disposition: attachment; filename=poison.bin"
+        )
         tree = mail.mime_tree
         assert tree[4]["attachment"] is None
         assert tree[4]["roles"] == []
@@ -839,6 +843,92 @@ class TestNestedEpilogueOnTheCallerRoute:
     def test_shallow_hidden_part_still_parses(self):
         mail = MailParser(email.message_from_string(self._raw(3)))
         assert mail.text_plain == ["visible"]
+
+
+class TestMimeTreeEntries:
+    """One part whose entry cannot be built keeps a minimal entry."""
+
+    RAW = (
+        "From: a@b.example\r\n"
+        "Content-Type: multipart/mixed; boundary=B\r\n\r\n"
+        "--B\r\nContent-Type: text/plain\r\n\r\nbody text\r\n"
+        "--B\r\nContent-Type: application/x-msdownload; name=boom.bin\r\n"
+        "Content-Disposition: attachment; filename=boom.bin\r\n"
+        "Content-Transfer-Encoding: base64\r\n\r\nTVqQAAMAAAAEAAAA\r\n"
+        "--B\r\nContent-Type: application/zip; name=ok.zip\r\n"
+        "Content-Disposition: attachment; filename=ok.zip\r\n"
+        "Content-Transfer-Encoding: base64\r\n\r\nUEsDBA==\r\n--B--\r\n"
+    )
+
+    @staticmethod
+    def _fail_for_boom(monkeypatch, target, name):
+        """Make a helper raise for the part named boom.bin only."""
+        original = getattr(target, name)
+
+        def wrapper(part, *args, **kwargs):
+            if "boom.bin" in str(part.get("content-type", "")):
+                raise KeyError("injected " + name)
+            return original(part, *args, **kwargs)
+
+        monkeypatch.setattr(target, name, wrapper)
+
+    @pytest.mark.parametrize("helper", ["mime_filename", "mime_header_view"])
+    def test_shared_helper_failure_keeps_the_tree(self, monkeypatch, helper):
+        self._fail_for_boom(monkeypatch, core, helper)
+        mail = mailparser.parse_from_string(self.RAW)
+        assert [a["filename"] for a in mail.attachments] == ["ok.zip"]
+        (entry,) = mail.parser_error_defects
+        assert entry["part"] == 2
+        assert entry["raw"].endswith(
+            "Content-Disposition: attachment; filename=boom.bin"
+        )
+        tree = mail.mime_tree
+        assert [e["index"] for e in tree] == [0, 1, 2, 3]
+        assert tree[2]["parent"] == 0
+        assert tree[2]["content_type"] == (
+            "application/x-msdownload; name=boom.bin"
+        )
+        assert tree[2]["defects"] == ["ParserErrorDefect"]
+        assert tree[3]["filename"] == "ok.zip"
+        json.loads(mail.mime_tree_json)
+        assert "boom.bin" in render_structure(mail)
+
+    def test_failure_only_in_the_tree_is_recorded_once(self, monkeypatch):
+        mail = mailparser.parse_from_string(self.RAW)
+        assert mail.parser_error_defects == []
+        assert mail.has_defects is False
+        original = core.decode_header_part
+
+        def wrapper(value, **kwargs):
+            if value == "boom.bin":
+                raise KeyError("injected")
+            return original(value, **kwargs)
+
+        monkeypatch.setattr(core, "decode_header_part", wrapper)
+        tree = mail.mime_tree
+        assert tree[2]["defects"] == ["ParserErrorDefect"]
+        assert tree[2]["filename"] is None
+        assert tree[3]["filename"] == "ok.zip"
+        (entry,) = mail.parser_error_defects
+        assert (entry["unit"], entry["part"]) == ("mime-part", 2)
+        assert mail.has_defects is True
+        assert mail.mime_tree is tree
+        assert len(mail.parser_error_defects) == 1
+
+    def test_failure_parse_already_reported_is_not_recorded_again(
+        self, monkeypatch
+    ):
+        self._fail_for_boom(monkeypatch, core, "mime_filename")
+        mail = mailparser.parse_from_string(self.RAW)
+        before = list(mail.parser_error_defects)
+        mail.mime_tree
+        assert mail.parser_error_defects == before
+        assert mail.mime_tree[2]["defects"].count("ParserErrorDefect") == 1
+
+    def test_cli_structure_drawing_survives(self, monkeypatch):
+        self._fail_for_boom(monkeypatch, core, "mime_header_view")
+        mail = mailparser.parse_from_string(self.RAW)
+        assert "ok.zip" in render_structure(mail)
 
 
 class TestFirstWalk:

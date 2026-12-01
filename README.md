@@ -740,13 +740,16 @@ neighbours are parsed as usual, and `ParserErrorDefect` is recorded in
 `mail.date` of `None` and a `timezone` of 0, a `Received` header, or a hop whose
 date failed, is kept as its raw text only, a header value is kept as written, a
 MIME part gives no attachment and no text but keeps its entry in
-`mail.mime_tree`, and a failed epilogue recovery adds no part (part `0`, the
+`mail.mime_tree` (when the entry itself cannot be built, a minimal one: the
+index, the parent, the Content-Type as written and the defects, and the failure
+is recorded once if `parse()` did not already report it), and a failed epilogue recovery adds no part (part `0`, the
 root, owns the epilogue). Each entry has
 `reason` (`unexpected-parser-error`), `unit` (`address-header`, `date-header`,
 `received-header`, `header-decoding`, `mime-part` or `epilogue-recovery`),
 `header`, `occurrence` and
 `part` (`None` when they do not apply), `raw` (the wire text, at most 1024
-characters, with `truncated` stating a cut), `recovered` (always `False`),
+characters, with `truncated` stating a cut; for a MIME part its Content-Type
+and its Content-Disposition, where the filename is), `recovered` (always `False`),
 `exception` (the class name) and `detail` (at most 200 characters). The traceback
 is logged. `MailParserError`, `RecursionError` and `MemoryError` are never turned
 into a defect: a hidden part nested too deep for the stack ends the parse with

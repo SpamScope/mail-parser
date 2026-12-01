@@ -419,7 +419,10 @@ recovery ends the parse as `MailParserRecursionError`, like any nesting too deep
 maps it (`_nesting_guarded`), so `MailParser(message)` and a direct `parse()` raise it too, not
 only `_parse_guarded()`. The walk of
 `_EnclosingBoundaries` (`_enter_enclosing()`) runs outside the guarded unit, so a failed container
-cannot desynchronise it. A failed unit gives
+cannot desynchronise it. Each entry of `_build_mime_tree()` is a unit too (`mime-part`, `raw` the declared
+Content-Type and Content-Disposition from `_declared_headers()`): a failure gives `_minimal_entry()`,
+and `_PartRecord.failed` (set by either walk of `parse()`) keeps the failure from being recorded a
+second time. A failure only the tree has is recorded on first read of `mime_tree`. A failed unit gives
 an absent value, a `ParserErrorDefect` and an entry in `parser_error_defects` through
 `_record_parser_error()`, always with the bounded `raw`. Never catch `MailParserError`,
 `RecursionError` or `MemoryError` in either net, and never guard a whole phase: only one unit, so

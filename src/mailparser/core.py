@@ -113,8 +113,9 @@ class _PartRecord:
         self.roles = ()
         self.attachment = None
         self.size = None
-        # True when the first walk of ``parse()`` failed on the part: it
-        # is reported there and its parsing is skipped.
+        # True when ``parse()`` failed on the part, in the first walk
+        # (its parsing is then skipped) or in the second: it is reported
+        # there.
         self.failed = False
 
 
@@ -344,6 +345,35 @@ def _declared_content_type(part):
             if name.lower() == "content-type"
         ),
         "",
+    )
+
+
+def _declared_headers(part):
+    """Return the Content-Type and Content-Disposition of a part as written.
+
+    The evidence a failed unit of a part keeps: the filename sits in
+    either header.  First occurrences, read without the policy.
+
+    Args:
+        part (email.message.Message): the part
+
+    Returns:
+        str: the Content-Type value, then a ``Content-Disposition: ...``
+        line when the part has one, each only when present
+    """
+    found = {}
+    for name, value in part.raw_items():
+        found.setdefault(name.lower(), value)
+    disposition = found.get("content-disposition")
+    return "\n".join(
+        line
+        for line in (
+            found.get("content-type"),
+            None
+            if disposition is None
+            else f"Content-Disposition: {disposition}",
+        )
+        if line is not None
     )
 
 
@@ -1311,70 +1341,148 @@ class MailParser:
         ``parse()`` keeps one small record per part; the entries are built
         from them on first use, so a caller that never reads the tree does
         not pay for it.  One pass over a flat list: no recursion, whatever
-        nesting the sender chose.
+        nesting the sender chose.  Each entry is one unit: a part whose
+        description fails keeps a minimal entry and a
+        ``ParserErrorDefect``, as it keeps its place in ``parse()``.
 
         Returns:
             list of dict: the entries of ``mime_tree``
         """
         tree = []
         for index, record in enumerate(self._tree_records):
-            part = record.part
-            metadata, _ = mime_header_view(part)
-            recovered = index >= self._structural_parts
-            is_container = part.is_multipart()
-            parent_part = (
-                None
-                if record.parent is None
-                else self._tree_records[record.parent].view
-            )
-            embedded = (
-                parent_part is not None
-                and not recovered
-                and parent_part.get_content_maintype() == "message"
-                and parent_part.get_content_subtype() != "delivery-status"
-            )
-            size = record.size
-            if size is None and not is_container:
-                # A base64 attachment is published as wire text, so
-                # parsing never decoded it.
-                size = self._decoded_size(record.view)
-            tree.append(
-                {
-                    "index": index,
-                    "parent": record.parent,
-                    "depth": 0
-                    if record.parent is None
-                    else tree[record.parent]["depth"] + 1,
-                    "content_type": ported_string(metadata.get_content_type()),
-                    "content_type_raw": metadata.get("content-type"),
-                    "content_transfer_encoding": ported_string(
-                        metadata.get("content-transfer-encoding", "")
-                    )
-                    .strip()
-                    .lower()
-                    or None,
-                    "charset": mime_charset(metadata),
-                    "content_disposition": metadata.get_content_disposition(),
-                    "filename": decode_header_part(mime_filename(metadata))
-                    or None,
-                    "content_id": ported_string(metadata.get("content-id"))
-                    or None,
-                    "boundary": mime_boundary(metadata)
-                    if record.view.get_content_maintype() == "multipart"
-                    else None,
-                    "size": size,
-                    "roles": ["container", *record.roles]
-                    if is_container
-                    else list(record.roles),
-                    "attachment": record.attachment,
-                    "defects": sorted(self._part_defects.get(index, ())),
-                    "recovered": recovered,
-                    "embedded_headers": self._embedded_headers(part)
-                    if embedded
-                    else None,
-                }
-            )
+            with UnitGuard(
+                "mime-part",
+                self._record_tree_failure(record),
+                part=index,
+                raw=_declared_headers(record.part),
+            ) as unit:
+                entry = self._mime_entry(index, record, tree)
+            if unit.failed:
+                entry = self._minimal_entry(index, record, tree)
+            tree.append(entry)
         return tree
+
+    def _record_tree_failure(self, record):
+        """Return the sink of the guard of one entry of the tree.
+
+        ``parse()`` records a part that failed there; a second
+        ``ParserErrorDefect`` for the same part would count one failing
+        phase twice.
+
+        Args:
+            record (_PartRecord): the part
+
+        Returns:
+            callable: the sink, which ignores a part ``parse()`` reported
+        """
+
+        def sink(defect):
+            if not record.failed:
+                self._record_parser_error(defect)
+
+        return sink
+
+    def _mime_entry(self, index, record, tree):
+        """Describe one MIME part.
+
+        Args:
+            index (int): position of the part in the MIME tree
+            record (_PartRecord): what ``parse()`` kept of the part
+            tree (list of dict): the entries built so far
+
+        Returns:
+            dict: the entry of ``mime_tree``
+        """
+        part = record.part
+        metadata, _ = mime_header_view(part)
+        recovered = index >= self._structural_parts
+        is_container = part.is_multipart()
+        parent_part = (
+            None
+            if record.parent is None
+            else self._tree_records[record.parent].view
+        )
+        embedded = (
+            parent_part is not None
+            and not recovered
+            and parent_part.get_content_maintype() == "message"
+            and parent_part.get_content_subtype() != "delivery-status"
+        )
+        size = record.size
+        if size is None and not is_container:
+            # A base64 attachment is published as wire text, so
+            # parsing never decoded it.
+            size = self._decoded_size(record.view)
+        return {
+            "index": index,
+            "parent": record.parent,
+            "depth": 0
+            if record.parent is None
+            else tree[record.parent]["depth"] + 1,
+            "content_type": ported_string(metadata.get_content_type()),
+            "content_type_raw": metadata.get("content-type"),
+            "content_transfer_encoding": ported_string(
+                metadata.get("content-transfer-encoding", "")
+            )
+            .strip()
+            .lower()
+            or None,
+            "charset": mime_charset(metadata),
+            "content_disposition": metadata.get_content_disposition(),
+            "filename": decode_header_part(mime_filename(metadata)) or None,
+            "content_id": ported_string(metadata.get("content-id")) or None,
+            "boundary": mime_boundary(metadata)
+            if record.view.get_content_maintype() == "multipart"
+            else None,
+            "size": size,
+            "roles": ["container", *record.roles]
+            if is_container
+            else list(record.roles),
+            "attachment": record.attachment,
+            "defects": sorted(self._part_defects.get(index, ())),
+            "recovered": recovered,
+            "embedded_headers": self._embedded_headers(part)
+            if embedded
+            else None,
+        }
+
+    def _minimal_entry(self, index, record, tree):
+        """Describe a part whose entry could not be built.
+
+        Only what needs no helper that failed: the position, the
+        enclosing part, the Content-Type as written and the defects of
+        the part, ``ParserErrorDefect`` among them.
+
+        Args:
+            index (int): position of the part in the MIME tree
+            record (_PartRecord): what ``parse()`` kept of the part
+            tree (list of dict): the entries built so far
+
+        Returns:
+            dict: the entry of ``mime_tree``, every other value empty
+        """
+        declared = literal_text(_declared_content_type(record.part)) or None
+        return {
+            "index": index,
+            "parent": record.parent,
+            "depth": 0
+            if record.parent is None
+            else tree[record.parent]["depth"] + 1,
+            "content_type": declared,
+            "content_type_raw": declared,
+            "content_transfer_encoding": None,
+            "charset": None,
+            "content_disposition": None,
+            "filename": None,
+            "content_id": None,
+            "boundary": None,
+            "size": None,
+            "roles": ["container"] if record.part.is_multipart() else [],
+            "attachment": None,
+            "defects": sorted(self._part_defects.get(index, ())),
+            "recovered": index >= self._structural_parts,
+            "embedded_headers": None,
+        }
 
     @_nesting_guarded
     @_unexpected_errors_guarded
@@ -1415,7 +1523,7 @@ class MailParser:
                 "mime-part",
                 self._record_parser_error,
                 part=index,
-                raw=_declared_content_type(p),
+                raw=_declared_headers(p),
             ) as unit:
                 self._append_defects(p, record.view.get_content_type(), index)
                 if p.is_multipart():
@@ -1494,7 +1602,7 @@ class MailParser:
                 "mime-part",
                 self._record_parser_error,
                 part=i,
-                raw=_declared_content_type(p),
+                raw=_declared_headers(p),
             ) as unit:
                 self._parse_part(i, p, inside_attachment, budget, clash)
             if unit.failed:
@@ -1503,6 +1611,7 @@ class MailParser:
                     del output[size:]
                 self._tree_records[i].attachment = None
                 self._tree_records[i].roles = ()
+                self._tree_records[i].failed = True
 
         # Parsed object mail with all parts
         self._mail = self._make_mail()
