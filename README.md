@@ -480,13 +480,14 @@ the line length is limited.
 
 A text part (7bit, 8bit or quoted-printable, attachment or body) whose `str`
 holds a non-ASCII character (`price 100€`, `café`), or a surrogate that stands
-for no octet, cannot be encoded back to octets by the email package. It decodes
-the text with `raw-unicode-escape`, which turns `€` into the six ASCII
-characters `\u20ac` and `\ud800` into the six ASCII characters `\ud800`. That
-value is kept, so it is the same on every Python version, and the part reports
-`PayloadEncodingDefect`: the number of non-ASCII characters and of surrogates
-that are not octets of the wire, and that the email package shows them as an
-escape. An attachment stays `binary` true: its `payload` is the base64 of the
+for no octet, cannot be encoded back to octets by the email package. It then
+encodes the whole text with `raw-unicode-escape`: a code point from U+0080 to
+U+00FF (`é`) becomes one Latin-1 octet, any other (`€`, `\ud800`, and an octet
+escape such as `\udce9` too) becomes the six ASCII characters of its `\uXXXX`
+escape. That value is kept, so it is the same on every Python version, and the
+part reports `PayloadEncodingDefect`: the number of code points above U+007F
+that are not octets of the wire, how many become a Latin-1 octet and how many
+become `\uXXXX` text. An attachment stays `binary` true: its `payload` is the base64 of the
 escaped text and `write_attachments()` writes that text, so its hash differs
 from the one of the same message parsed from bytes, which gives the wire octets
 and no defect. A `str` that is ASCII, or ASCII and octet escapes, is not

@@ -386,7 +386,7 @@ def test_text_part_rewritten_by_the_email_package_is_reported(kind, encoding):
     assert mail.mime_tree[0]["defects"] == ["PayloadEncodingDefect"]
     (entry,) = _defect_entries(mail)
     assert entry.startswith(
-        "PayloadEncodingDefect: part 0, 1 surrogate code point(s)"
+        "PayloadEncodingDefect: part 0, 1 non-ASCII code point(s)"
     )
     assert entry.endswith("Original bytes remain in the MIME part.")
     if kind == "attachment":
@@ -470,33 +470,54 @@ def test_charset_surrogates_are_no_defect(charset, body, kind, from_bytes):
     assert "PayloadEncodingDefect" not in mail.defects_categories
 
 
+LATIN1 = "Latin-1 octet(s) (U+0080..U+00FF)"
+ESCAPES = "\\uXXXX escape(s) (every other code point, surrogates included)"
+
+
 @pytest.mark.parametrize("encoding", TEXT_ENCODINGS)
 @pytest.mark.parametrize("kind", LEAF_PARTS)
 @pytest.mark.parametrize(
-    ("text", "escaped", "wire", "subject"),
+    ("text", "escaped", "wire", "subject", "shown"),
     (
         (
             "price 100\u20ac",
             b"price 100\\u20ac\r\n",
             b"price 100\xe2\x82\xac\r\n",
-            "1 non-ASCII character(s)",
+            "1 non-ASCII code point(s)",
+            f"1 {ESCAPES}",
         ),
         (
             "caf\u00e9",
             b"caf\xe9\r\n",
             b"caf\xc3\xa9\r\n",
-            "1 non-ASCII character(s)",
+            "1 non-ASCII code point(s)",
+            f"1 {LATIN1}",
         ),
         (
             "caf\u00e9 \ud800",
             b"caf\xe9 \\ud800\r\n",
             None,
-            "1 surrogate code point(s) and 1 non-ASCII character(s)",
+            "2 non-ASCII code point(s)",
+            f"1 {LATIN1} and 1 {ESCAPES}",
+        ),
+        (
+            "\udce9" * 5 + "\u20ac",
+            b"\\udce9" * 5 + b"\\u20ac\r\n",
+            None,
+            "6 non-ASCII code point(s)",
+            f"6 {ESCAPES}",
+        ),
+        (
+            "\u00e9\u00e9",
+            b"\xe9\xe9\r\n",
+            b"\xc3\xa9\xc3\xa9\r\n",
+            "2 non-ASCII code point(s)",
+            f"2 {LATIN1}",
         ),
     ),
 )
 def test_non_ascii_str_payload_is_reported(
-    kind, encoding, text, escaped, wire, subject
+    kind, encoding, text, escaped, wire, subject, shown
 ):
     """A str payload is rewritten as escapes, bytes give the octets."""
     raw = _single_part(kind, encoding, text)
@@ -507,7 +528,7 @@ def test_non_ascii_str_payload_is_reported(
     (entry,) = _defect_entries(mail)
     assert entry == (
         f"PayloadEncodingDefect: part 0, {subject} are not octets of the "
-        "wire; shown as an escape, as the email package decodes them. "
+        f"wire; shown as {shown}, as the email package decodes them. "
         "Original bytes remain in the MIME part."
     )
     _assert_encodable(mail)

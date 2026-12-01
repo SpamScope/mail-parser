@@ -82,9 +82,9 @@ from mailparser.utils import (
 log = logging.getLogger(__name__)
 
 _SURROGATES = re.compile("[\ud800-\udfff]")
-# What ``get_payload(decode=True)`` cannot encode back to octets: neither
-# ASCII nor an escape (U+DC80..U+DCFF) that stands for one octet.
-_NOT_OCTETS = re.compile("[^\x00-\x7f\udc80-\udcff]")
+# What ``get_payload(decode=True)`` rewrites once the text is not ASCII
+# and octet escapes: every code point above U+007F.
+_NON_ASCII = re.compile("[^\x00-\x7f]")
 
 
 class _PartRecord:
@@ -1214,22 +1214,23 @@ class MailParser:
         """Report a text payload the email package rewrites to decode it.
 
         ``get_payload(decode=True)`` encodes a str payload to ASCII with
-        ``surrogateescape`` and, when that fails, with
-        ``raw-unicode-escape``: a non-ASCII character (``\\u20ac``,
-        ``\\xe9`` from a str given to ``parse_from_string()``) or a
-        surrogate that stands for no octet (``\\ud800``) becomes the
-        ASCII text of its escape, in a base64 attachment and in a body
-        alike, with nothing recorded, and the hash differs from the one
-        of the same message parsed from bytes.  The fallback is
-        deterministic, and ``literal_text()`` shows a surrogate the
-        same way, so the value is kept and the rewrite is reported
-        instead.  Escapes that stand for octets (what bytes give) encode
-        as they are and are no defect.  The stored text is tested, as
-        ``get_payload(decode=True)`` tests it: the declared charset,
-        which ``decode=False`` applies, can make surrogates from plain
-        ASCII (``utf-7``).  One ``encode`` is the whole test of a
-        payload that is ASCII and escapes; only a failure scans the
-        text, once.
+        ``surrogateescape`` and, when that fails, the whole text with
+        ``raw-unicode-escape``: a code point from U+0080 to U+00FF
+        (``\\xe9`` from a str given to ``parse_from_string()``) becomes
+        one Latin-1 octet, any other (``\\u20ac``, a surrogate that
+        stands for no octet such as ``\\ud800``, and an octet escape
+        ``\\udce9`` as well) becomes the ASCII text of its escape, in
+        a base64 attachment and in a body alike, with nothing recorded,
+        and the hash differs from the one of the same message parsed
+        from bytes.  The fallback is deterministic, and
+        ``literal_text()`` shows a surrogate the same way, so the value
+        is kept and the rewrite is reported instead.  Text that is
+        ASCII and octet escapes encodes as it is and is no defect.  The
+        stored text is tested, as ``get_payload(decode=True)`` tests it:
+        the declared charset, which ``decode=False`` applies, can make
+        surrogates from plain ASCII (``utf-7``).  One ``encode`` is the
+        whole test of a payload that is ASCII and escapes; only a
+        failure scans the text, once.
 
         Args:
             view (email.message.Message): a part that is not a container
@@ -1242,21 +1243,26 @@ class MailParser:
         try:
             text.encode("ascii", "surrogateescape")
         except UnicodeEncodeError:
-            rewritten = _NOT_OCTETS.findall(text)
-            surrogates = sum("\ud800" <= c <= "\udfff" for c in rewritten)
-            subject = " and ".join(
+            rewritten = _NON_ASCII.findall(text)
+            octets = sum(c <= "\xff" for c in rewritten)
+            shown = " and ".join(
                 f"{count} {kind}"
                 for count, kind in (
-                    (surrogates, "surrogate code point(s)"),
-                    (len(rewritten) - surrogates, "non-ASCII character(s)"),
+                    (octets, "Latin-1 octet(s) (U+0080..U+00FF)"),
+                    (
+                        len(rewritten) - octets,
+                        "\\uXXXX escape(s) (every other code point, "
+                        "surrogates included)",
+                    ),
                 )
                 if count
             )
             self._record_payload_defect(
                 content_type,
                 part_index,
-                f"{subject} are not octets of the wire",
-                "an escape, as the email package decodes them",
+                f"{len(rewritten)} non-ASCII code point(s) are not octets "
+                "of the wire",
+                f"{shown}, as the email package decodes them",
             )
 
     @staticmethod

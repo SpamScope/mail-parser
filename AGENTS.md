@@ -210,8 +210,10 @@ character, or a surrogate with no octet) is rewritten by the email package to `r
 text, and the hash differs from the one of the same message parsed from bytes;
 `_check_wire_surrogates()` tests the stored text with that one `encode` (a str of ASCII and octet
 escapes takes no other work), scans it once only on failure and records `PayloadEncodingDefect`
-with the number of non-ASCII characters and of surrogates that are no octets, keeping the stdlib
-value. Never call it for a base64 attachment: `_utf8_payload()` reports that one. Header values read from a
+with the number of code points above U+007F, which `raw-unicode-escape` rewrites together once the
+encode fails (U+0080..U+00FF become one Latin-1 octet, the rest, octet escapes included, become
+`\uXXXX` text), keeping the stdlib value. Never call it for a base64 attachment: `_utf8_payload()`
+reports that one. Header values read from a
 message of the caller go through `utils.fetch_header()`, shared by `_build_header_index()` and
 `get_header()`; it falls back to `RECOVERING_POLICY` on any exception of the caller's policy, the
 header registry included (`From: "` raises `IndexError` from the stdlib).
