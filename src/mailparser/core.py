@@ -52,6 +52,7 @@ from mailparser.utils import (
     PARSER_ERROR_RAW_LIMIT,
     PASS_THROUGH_ERRORS,
     RECOVERING_POLICY,
+    BytesMessage,
     RecoveringMessage,
     UnitGuard,
     _read_params,
@@ -607,7 +608,7 @@ class MailParser:
                 # its text wrapper. Feed bytes directly in bounded chunks.
                 with open(fp, "rb") as f:
                     parser = BytesFeedParser(
-                        _factory=RecoveringMessage, policy=RECOVERING_POLICY
+                        _factory=BytesMessage, policy=RECOVERING_POLICY
                     )
                     while chunk := f.read(8192):
                         parser.feed(chunk)
@@ -695,7 +696,7 @@ class MailParser:
         log.debug("Parsing email from bytes")
         return cls._parse_guarded(
             lambda: email.message_from_bytes(
-                bt, _class=RecoveringMessage, policy=RECOVERING_POLICY
+                bt, _class=BytesMessage, policy=RECOVERING_POLICY
             )
         )
 
@@ -1611,7 +1612,7 @@ class MailParser:
                 ):
                     p = email.message_from_string(
                         epilogue,
-                        _class=RecoveringMessage,
+                        _class=type(root),
                         policy=RECOVERING_POLICY,
                     )
                     walked = list(p.walk())

@@ -363,10 +363,19 @@ U+FFFD for each escape, so `--` + boundary matched no line and the parts behind 
 the bytes entry point only. `RecoveringMessage.get_boundary()` reads the first Content-Type again as
 stored (`_octet_boundary()`, through `_RAW_POLICY` and the same `_decoded_boundary()`) when the fetched
 boundary holds U+FFFD and the stored value holds an escape; an ASCII boundary, or a U+FFFD the sender
-wrote, takes the path it always took. While `as_string_safe()` flattens (`_FLATTENING`) the fetched
-boundary is kept: the generator writes the body with U+FFFD, and the flattened text must stay UTF-8
-encodable. A percent-encoded RFC 2231 boundary is decoded text, which no escaped body line matches:
-only the str entry point splits it.
+wrote, takes the path it always took. A percent-encoded RFC 2231 boundary (`boundary*=iso-8859-1''%E9`)
+is decoded text, which no escaped body line matches either. Every part of a message from
+`parse_from_bytes()` / `parse_from_file()` is a `utils.BytesMessage` (a `RecoveringMessage`, so the
+policy and `_refusing_parts()` see no difference), a str message's parts stay `RecoveringMessage`; the
+epilogue recovery builds its part with `type(root)`. `BytesMessage.get_boundary()` returns the
+percent-decoded octets as `octets.decode("ascii", "surrogateescape")` (the Latin-1 text `decode_params()`
+holds, encoded back with `surrogateescape`, read from the stored header when the fetch showed U+FFFD),
+the form of the body lines and the faithful one: `%E9` is the octet E9, not the C3 A9 of the decoded `é`.
+It is used in every pass, `_FLATTENING` included, so `message_as_string` writes `--` + the wire octets
+(escapes in the text, `encode("utf-8", "surrogateescape")` gives the wire) and an attached container goes
+through `_utf8_payload()` as before. `mime_boundary()` still reports the declared value, and
+`_EnclosingBoundaries` compares the same form for every part. A plain `Message` of the caller carries no
+marker (its entry point is unknown) and keeps the decoded text.
 
 A nested boundary that `--B` or `--B--` matches against the delimiter of an enclosing multipart (the
 inner boundary equals an ancestor's, or an ancestor's plus `--`) ends that ancestor at the first

@@ -531,8 +531,9 @@ order, and quotes the declared value once in `raw=`, on both
 message in the same places, a non-ASCII boundary included: the parser reads the
 boundary as the body lines hold it. Other parsers may not, so a message with
 this defect must not be assumed to show the same attachments in every parser.
-A percent-encoded RFC 2231 boundary (`boundary*=utf-8''B%C3%A9`) is decoded
-text, which only the string path matches against the body.
+A percent-encoded RFC 2231 boundary (`boundary*=utf-8''B%C3%A9`) is split alike
+too: the bytes path matches its percent-decoded octets against the body lines,
+and `mime_tree` still reports the declared value.
 
 A nested multipart whose boundary equals the boundary of an enclosing part, or
 that part's boundary followed by `--`, reports

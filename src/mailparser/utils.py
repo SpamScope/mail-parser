@@ -1138,16 +1138,29 @@ class RecoveringMessage(Message):
             The boundary read from the stored value when that holds
             surrogate escapes, otherwise ``boundary``.
         """
+        stored = self._stored_content_type()
+        if stored is None:
+            return boundary
+        return _decoded_boundary(stored)
+
+    def _stored_content_type(self):
+        """Return the first Content-Type as stored, when it holds escapes.
+
+        Returns:
+            A message whose only header is the first Content-Type, read
+            without the fetch that turns each surrogate escape into
+            U+FFFD, or None when there is none or it holds no escape.
+        """
         for name, raw in self._headers:  # type: ignore[attr-defined]
             if name.lower() == "content-type":
                 break
         else:
-            return boundary
+            return None
         if not isinstance(raw, str) or not _ESCAPES_RE.search(raw):
-            return boundary
+            return None
         stored = RecoveringMessage(policy=_RAW_POLICY)
         stored["Content-Type"] = raw
-        return _decoded_boundary(stored)
+        return stored
 
     def get_payload(  # type: ignore[override]
         self, i=None, decode=False
@@ -1240,6 +1253,52 @@ class RecoveringMessage(Message):
         if isinstance(charset, str) and _is_punycode(charset):
             raise LookupError("punycode is no charset for message text")
         super().set_payload(payload, charset)
+
+
+class BytesMessage(RecoveringMessage):
+    """Message parsed from octets: its body lines hold surrogate escapes.
+
+    ``BytesParser`` stores each 8-bit octet of the body as a surrogate
+    escape (U+DC80..U+DCFF), so the delimiter ``--`` + boundary matches
+    a line only when the boundary is written the same way.  Every part
+    of a message built by ``parse_from_bytes()`` and ``parse_from_file()``
+    is of this class, so that all of them read the boundary alike; the
+    parts of a str message are of ``RecoveringMessage``.
+    """
+
+    def get_boundary(self, failobj=None):
+        """Return the boundary as the lines of the body spell it.
+
+        An RFC 2231 boundary (``boundary*=iso-8859-1''%E9``) is decoded
+        by ``Message`` with the charset the sender names, which turns
+        the wire octets of a delimiter into text the escaped body lines
+        never match: the parts behind it stayed hidden from the bytes
+        entry point only.  The percent-decoded octets are returned as
+        ``octets.decode("ascii", "surrogateescape")``, which is what
+        the body lines hold, and re-encodes to the octets of the wire.
+        ``mime_boundary()`` still reports the declared value.
+
+        Args:
+            failobj: value returned when the part declares no boundary.
+
+        Returns:
+            The boundary, or failobj.
+        """
+        boundary = super().get_boundary(failobj)
+        if not boundary:
+            return boundary
+        declared = self.get_param("boundary")
+        if isinstance(declared, tuple) and _REPLACEMENT in declared[2]:
+            stored = self._stored_content_type()
+            if stored is not None:
+                declared = stored.get_param("boundary")
+        if not isinstance(declared, tuple):
+            return boundary
+        try:
+            octets = declared[2].encode("latin-1", "surrogateescape")
+        except UnicodeEncodeError:
+            return boundary
+        return octets.decode("ascii", "surrogateescape").rstrip()
 
 
 def _is_punycode(charset):
