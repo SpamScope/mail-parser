@@ -529,6 +529,11 @@ and its header is kept as received. RFC 2046 section 5.1.1 requires a boundary
 of 1 to 70 characters, so the part reports the `MimeHeaderDefect`
 `invalid-boundary-parameter: empty` with the raw parameter value.
 
+A multipart that a caller built with the `email` package (`MailParser(message)`)
+holding sub-parts but no boundary parameter at all is written the same way on
+every read (`--` and `----`, the message of the caller is not changed) and
+reports `invalid-boundary-parameter: missing`.
+
 A boundary outside the grammar of that section (characters other than
 `bchars`, that is digits, letters, `'()+_,-./:=?` and space; more than 70
 characters; a trailing space) is reported the same way, as one

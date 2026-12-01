@@ -248,3 +248,118 @@ def test_raw_payload_of_a_caller_part_with_rfc2231_charset():
     message = _caller("charset", email.policy.compat32)
 
     assert raw_payload(message) == "caf\xe9\r\n"
+
+
+def _boundaryless(texts=("one", "two"), content_type="multipart/mixed"):
+    """A multipart of the caller whose Content-Type has no boundary."""
+    outer = email.message.Message()
+    outer["From"] = "b@example.com"
+    outer["Content-Type"] = content_type
+    for text in texts:
+        part = email.message.Message()
+        part["Content-Type"] = "text/plain"
+        part.set_payload(text)
+        outer.attach(part)
+    return outer
+
+
+def _mime_defects(mail):
+    return [d for entry in mail.mime_tree for d in entry["defects"]]
+
+
+def test_missing_boundary_is_written_as_the_empty_one_on_every_read():
+    """RFC 2046 section 5.1.1: a multipart declares a boundary."""
+    message = _boundaryless()
+    mail = mailparser.MailParser(message)
+
+    text = mail.message_as_string
+
+    assert text == mail.message_as_string
+    assert "===============" not in text
+    assert text == (
+        "From: b@example.com\nContent-Type: multipart/mixed\n\n"
+        "--\nContent-Type: text/plain\n\none\n"
+        "--\nContent-Type: text/plain\n\ntwo\n----\n"
+    )
+    assert message["Content-Type"] == "multipart/mixed"
+    assert message.get_boundary() is None
+    assert "MimeHeaderDefect" in mail.defects_categories
+    assert mail.has_defects is True
+    assert mail.mail["defects"] == [
+        {
+            "mime-headers": [
+                "MimeHeaderDefect: part 0, invalid-boundary-parameter: missing"
+            ]
+        }
+    ]
+    assert _mime_defects(mail) == ["MimeHeaderDefect"]
+
+
+def test_attached_missing_boundary_container_is_stable():
+    inner = _boundaryless(content_type="multipart/mixed")
+    outer = email.message.Message()
+    outer["From"] = "o@example.com"
+    outer["Content-Type"] = "multipart/mixed; boundary=o"
+    inner["Content-Disposition"] = "attachment; filename=f.eml"
+    outer.set_payload([inner])
+    mail = mailparser.MailParser(outer)
+
+    first = mail.attachments[0]
+    second = mailparser.MailParser(outer).attachments[0]
+
+    assert "===============" not in first["payload"]
+    assert first["payload"] == mail.attachments[0]["payload"]
+    assert first["payload"] == second["payload"]
+    assert (
+        first["content_transfer_encoding"]
+        == second["content_transfer_encoding"]
+    )
+    assert inner["Content-Type"] == "multipart/mixed"
+    assert "invalid-boundary-parameter: missing" in str(mail.defects)
+
+
+def test_nested_missing_boundaries_are_each_reported():
+    outer = _boundaryless(texts=())
+    outer.attach(_boundaryless(texts=("x",)))
+    outer.attach(_boundaryless(texts=("y",)))
+    mail = mailparser.MailParser(outer)
+
+    text = mail.message_as_string
+
+    assert text == mail.message_as_string
+    assert "===============" not in text
+    assert text.count("invalid") == 0
+    details = [
+        detail for item in mail.defects for detail in item["mime-headers"]
+    ]
+    assert details == [
+        f"MimeHeaderDefect: part {n}, invalid-boundary-parameter: missing"
+        for n in (0, 1, 3)
+    ]
+
+
+def test_missing_boundary_container_with_refused_charset():
+    """The hand-written path writes the same delimiters."""
+    outer = _boundaryless(texts=())
+    refused = email.message.Message()
+    refused["Content-Type"] = "text/plain; charset*=utf-8''utf-8"
+    refused["Content-Transfer-Encoding"] = "8bit"
+    refused.set_payload("caf\xe9")
+    outer.attach(refused)
+    mail = mailparser.MailParser(outer)
+
+    text = mail.message_as_string
+
+    assert text == mail.message_as_string
+    assert text.splitlines()[3] == "--"
+    assert text.endswith("\n----\n")
+    assert outer["Content-Type"] == "multipart/mixed"
+
+
+def test_wire_multipart_without_boundary_keeps_its_parser_defect():
+    mail = mailparser.parse_from_bytes(
+        b"From: a@b.example\r\nContent-Type: multipart/mixed\r\n\r\nx\r\n"
+    )
+
+    assert "NoBoundaryInMultipartDefect" in mail.defects_categories
+    assert "invalid-boundary-parameter: missing" not in str(mail.defects)

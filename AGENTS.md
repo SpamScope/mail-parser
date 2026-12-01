@@ -321,8 +321,10 @@ and `mail_json` hold str), `text_items()` for the loops over `raw_items()`, `lit
 **Flattening fallback**: when a part refuses its charset, `as_string_safe()` writes the containers
 around it by hand and flattens their sub-parts one by one. The container is written as the generator
 writes it (`_delimited()`: preamble, `--boundary` before each sub-part, `--boundary--`, epilogue; an
-empty boundary gives `--` and `----`; a multipart with no boundary at all has none to write and
-keeps its sub-parts one after the other, since inventing and storing one would rewrite the message),
+empty boundary gives `--` and `----`; a multipart of the caller with a list payload and no boundary at
+all is the empty boundary too: `RecoveringMessage.get_boundary()` returns it under `_FLATTENING`, so every
+pass writes `--` and `----` and stores nothing, where the generator would invent a random boundary on every
+read; a part that is no multipart keeps its sub-parts one after the other),
 and each header goes through `policy.fold()` (`_folded_header()`), checked as the generator checks
 it: a fold that raises, does not end in a line break or leaves a line that is no continuation gives
 way to `RECOVERING_POLICY.fold()`, so a caller-built break is never a header, blank line or
@@ -360,9 +362,10 @@ plain `""`. Do not save and restore headers around a pass instead (finding the p
 of the subtree at every call, and the text holds a random boundary); a plain `Message` of the
 caller is flattened through its `RecoveringMessage` copy, so the invented boundary of a part
 without one lands in the copy and is a new random value on every read. Keeping the empty boundary is recovery, not
-compliance: `mime_boundary()` reports it as `invalid-boundary-parameter: empty` on that part
-(RFC 2046 section 5.1.1), and only for a `multipart/*` part. It also reports a non-empty
-boundary outside that grammar (`_boundary_violations()`: characters outside bchars, more than 70
+compliance: `mime_boundary()` reports it as `invalid-boundary-parameter: empty` (`missing` for a multipart with a list
+payload and no boundary parameter; a str payload is the stdlib's recovery and keeps
+`NoBoundaryInMultipartDefect`) on that part (RFC 2046 section 5.1.1), and only for a `multipart/*` part. It also
+reports a non-empty boundary outside that grammar (`_boundary_violations()`: characters outside bchars, more than 70
 characters, trailing space; one defect per part that names every violated rule in that order and
 quotes `raw=` once, so an attacker-sized boundary is not repeated per rule; checked on the
 declared value before `get_boundary()` strips trailing whitespace, a value its charset cannot

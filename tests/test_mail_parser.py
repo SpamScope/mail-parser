@@ -26,7 +26,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import shutil
 import sys
 import tempfile
@@ -3303,12 +3302,12 @@ def test_empty_boundary_is_false_again_after_a_too_deep_message():
     assert _raw_headers(mail.message) == headers
 
 
-def test_message_as_string_gives_a_caller_built_multipart_a_boundary():
+def test_message_as_string_writes_a_caller_multipart_without_boundary():
     """
     A multipart the caller builds without a boundary, as a plain
-    ``MIMEMultipart()`` is, has no delimiter to keep: the generator
-    must invent one to write it.  It is invented in a copy: the message
-    of the caller keeps having none.
+    ``MIMEMultipart()`` is, is written as the empty boundary: the
+    delimiters are ``--`` and ``----`` on every read, and the message
+    of the caller keeps having no boundary.
     """
     message = Message()
     message["Content-Type"] = "multipart/mixed"
@@ -3321,13 +3320,8 @@ def test_message_as_string_gives_a_caller_built_multipart_a_boundary():
 
     assert message.get_boundary() is None
     assert message["Content-Type"] == "multipart/mixed"
-    found = re.match(r'Content-Type: multipart/mixed; boundary="(.+)"\n', text)
-    assert found
-    boundary = found.group(1)
-    assert text == (
-        f'Content-Type: multipart/mixed; boundary="{boundary}"\n\n'
-        f"--{boundary}\n\ninside\n--{boundary}--\n"
-    )
+    assert text == ("Content-Type: multipart/mixed\n\n--\n\ninside\n----\n")
+    assert mail.message_as_string == text
 
 
 def _text_message_returning(undecoded_payload):

@@ -1834,7 +1834,9 @@ class MailParser:
         view = record.view
         boundary = None
         if view.get_content_maintype() == "multipart":
-            boundary = mime_boundary(metadata, defects=metadata_defects)
+            boundary = mime_boundary(
+                metadata, defects=metadata_defects, container=p.is_multipart()
+            )
         if clash is not None:
             metadata_defects.append(
                 "invalid-boundary-parameter: matches the "
@@ -1848,7 +1850,11 @@ class MailParser:
             for number, (sub, _) in enumerate(subs, 1):
                 sub_metadata, details = mime_header_view(sub)
                 if sub.get_content_maintype() == "multipart":
-                    mime_boundary(sub_metadata, defects=details)
+                    mime_boundary(
+                        sub_metadata,
+                        defects=details,
+                        container=sub.is_multipart(),
+                    )
                 metadata_defects.extend(
                     f"sub-part {number}: {detail}" for detail in details
                 )

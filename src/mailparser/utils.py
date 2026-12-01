@@ -1094,8 +1094,11 @@ class RecoveringMessage(Message):
         """Return the boundary, also when its charset cannot decode it.
 
         While ``as_string_safe()`` flattens the message, an empty
-        boundary is returned as a string that is true: the generator
-        would otherwise replace it in the header of the part.  The
+        boundary, and the missing one of a multipart whose payload is
+        a list (only a message of the caller holds one), is returned as
+        a string that is true: the generator would otherwise invent a
+        random boundary and store it in the header of the part, and the
+        text would differ on every read.  The
         octets of a non-ASCII boundary are kept in every pass, as the
         header is written as stored (see ``RecoveringPolicy.fold()``),
         so that the delimiters are the ones of the header and of the
@@ -1112,9 +1115,23 @@ class RecoveringMessage(Message):
         boundary = _decoded_boundary(self, failobj)
         if boundary and _REPLACEMENT in boundary:
             boundary = self._octet_boundary(boundary)
-        if boundary == "" and _FLATTENING.get():
+        if _FLATTENING.get() and (boundary == "" or self._is_boundaryless()):
             return _DeclaredEmptyBoundary()
         return boundary
+
+    def _is_boundaryless(self):
+        """Tell whether this is a multipart of parts with no boundary.
+
+        Returns:
+            bool: True for a ``multipart/*`` part whose payload is a
+            list of sub-parts and whose Content-Type has no boundary
+            parameter (RFC 2046 section 5.1.1 requires one).
+        """
+        return (
+            isinstance(self._payload, list)  # type: ignore[attr-defined]
+            and self.get_content_maintype() == "multipart"
+            and self.get_param("boundary") is None
+        )
 
     def _octet_boundary(self, boundary):
         """Return the boundary with the octets the fetched header lost.
@@ -1446,7 +1463,7 @@ def _declared_boundary(part, boundary):
         return boundary
 
 
-def mime_boundary(part, *, defects=None):
+def mime_boundary(part, *, defects=None, container=False):
     """Read a multipart boundary as text that is safe to serialize.
 
     An RFC 2231 boundary is decoded with the charset the sender names, and
@@ -1459,6 +1476,9 @@ def mime_boundary(part, *, defects=None):
     Args:
         part: MIME part or metadata view.
         defects: optional destination for the diagnostics.
+        container: True when the part holds a list of sub-parts, which
+            makes a missing boundary a defect (a str payload is the
+            stdlib's own recovery and keeps its parser defect).
 
     Returns:
         The boundary, with any surrogate shown as a ``\\udXXX`` escape,
@@ -1467,7 +1487,10 @@ def mime_boundary(part, *, defects=None):
     """
     part = RecoveringMessage.reading(part)
     boundary = _decoded_boundary(part, defects=defects)
-    if boundary == "" and defects is not None:
+    if boundary is None and container and defects is not None:
+        # RFC 2046 section 5.1.1: a multipart has a boundary parameter.
+        defects.append("invalid-boundary-parameter: missing")
+    elif boundary == "" and defects is not None:
         # RFC 2046 section 5.1.1: a boundary is 1 to 70 characters.
         raw = part.get_param("boundary")
         defects.append(f"invalid-boundary-parameter: empty; raw={raw!r}")
@@ -2341,10 +2364,11 @@ def _delimited(part, texts):
     and the epilogue (RFC 2046 section 5.1.1): without them a reader of
     the text sees no sub-part at all.  An empty boundary is written as
     it is (``--`` and ``----``), as the generator does in
-    ``_keeping_empty_boundaries()``.  A multipart that declares no
-    boundary has none to write: the sub-parts follow one another, as
-    they always did here, rather than under a boundary this code would
-    have to invent and store.
+    ``_keeping_empty_boundaries()``, and so is the missing boundary of
+    a multipart of the caller (``RecoveringMessage.get_boundary()``),
+    so that every pass writes the same delimiters and nothing is
+    stored.  A part that is no multipart has none to write: the
+    sub-parts follow one another.
 
     Args:
         part (email.message.Message): the multipart
