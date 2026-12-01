@@ -49,6 +49,7 @@ from mailparser.serialization import (
 from mailparser.utils import (
     _CHARSET_ERRORS,
     PARSER_ERROR_DETAIL_LIMIT,
+    PARSER_ERROR_RAW_LIMIT,
     PASS_THROUGH_ERRORS,
     RECOVERING_POLICY,
     RecoveringMessage,
@@ -76,15 +77,13 @@ from mailparser.utils import (
     random_string,
     raw_payload,
     receiveds_parsing,
+    stored_text,
     write_attachments,
 )
 
 log = logging.getLogger(__name__)
 
 _SURROGATES = re.compile("[\ud800-\udfff]")
-# What ``get_payload(decode=True)`` rewrites once the text is not ASCII
-# and octet escapes: every code point above U+007F.
-_NON_ASCII = re.compile("[^\x00-\x7f]")
 
 
 class _PartRecord:
@@ -348,11 +347,21 @@ def _declared_content_type(part):
     )
 
 
+# Each line of ``_declared_headers()``: the two together stay within
+# the bound of the ``raw`` of a failed unit.
+_DECLARED_LINE_LIMIT = (PARSER_ERROR_RAW_LIMIT - 1) // 2
+
+
 def _declared_headers(part):
     """Return the Content-Type and Content-Disposition of a part as written.
 
     The evidence a failed unit of a part keeps: the filename sits in
-    either header.  First occurrences, read without the policy.
+    either header.  First occurrences, read without the policy.  Each
+    line is bounded on its own, so a long Content-Type cannot push the
+    filename of the Content-Disposition out of the bounded ``raw`` of
+    the guard.  A value that is not a str (an ``email.header.Header``
+    of the caller) reads through ``stored_text()``: this runs outside
+    the guard and never raises.
 
     Args:
         part (email.message.Message): the part
@@ -366,12 +375,12 @@ def _declared_headers(part):
         found.setdefault(name.lower(), value)
     disposition = found.get("content-disposition")
     return "\n".join(
-        line
+        stored_text(line)[:_DECLARED_LINE_LIMIT]
         for line in (
             found.get("content-type"),
             None
             if disposition is None
-            else f"Content-Disposition: {disposition}",
+            else f"Content-Disposition: {stored_text(disposition)}",
         )
         if line is not None
     )
@@ -845,6 +854,27 @@ class MailParser:
                 ]
             }
         )
+        for mail in (self._mail, self._mail_partial):
+            if mail:
+                self._set_defect_keys(mail)
+
+    def _set_defect_keys(self, mail):
+        """Write the parser errors and the defect summary into a mail.
+
+        Used when the mail is built and again when a unit fails after
+        that, such as an entry of ``mime_tree``, which is read on first
+        use: ``mail`` and ``mail_json`` must say what ``has_defects``
+        says.
+
+        Args:
+            mail (dict): ``_mail`` or ``_mail_partial``
+        """
+        if self.parser_error_defects:
+            mail["parser_error_defects"] = self.parser_error_defects
+        mail["has_defects"] = self.has_defects
+        if self.has_defects:
+            mail["defects"] = self.defects
+            mail["defects_categories"] = list(self.defects_categories)
 
     def _build_header_index(self):
         """
@@ -1091,14 +1121,8 @@ class MailParser:
             mail["header_decoding_defects"] = self.header_decoding_defects
         if self.resource_limit_defects:
             mail["resource_limit_defects"] = self.resource_limit_defects
-        if self.parser_error_defects:
-            mail["parser_error_defects"] = self.parser_error_defects
 
-        # add defects
-        mail["has_defects"] = self.has_defects
-        if self.has_defects:
-            mail["defects"] = self.defects
-            mail["defects_categories"] = list(self.defects_categories)
+        self._set_defect_keys(mail)
 
         return mail
 
@@ -1273,16 +1297,19 @@ class MailParser:
         try:
             text.encode("ascii", "surrogateescape")
         except UnicodeEncodeError:
-            rewritten = _NON_ASCII.findall(text)
-            octets = sum(c <= "\xff" for c in rewritten)
+            # Counted without one str per code point: an attacker-sized
+            # text of escapes would cost that much memory.
+            ascii_count = len(text.encode("ascii", "ignore"))
+            total = len(text) - ascii_count
+            octets = len(text.encode("latin-1", "ignore")) - ascii_count
             shown = " and ".join(
                 f"{count} {kind}"
                 for count, kind in (
                     (octets, "Latin-1 octet(s) (U+0080..U+00FF)"),
                     (
-                        len(rewritten) - octets,
-                        "\\uXXXX escape(s) (every other code point, "
-                        "surrogates included)",
+                        total - octets,
+                        "\\uXXXX or \\UXXXXXXXX escape(s) (every other "
+                        "code point, surrogates included)",
                     ),
                 )
                 if count
@@ -1290,8 +1317,7 @@ class MailParser:
             self._record_payload_defect(
                 content_type,
                 part_index,
-                f"{len(rewritten)} non-ASCII code point(s) are not octets "
-                "of the wire",
+                f"{total} non-ASCII code point(s) are not octets of the wire",
                 f"{shown}, as the email package decodes them",
             )
 
@@ -1379,6 +1405,9 @@ class MailParser:
         def sink(defect):
             if not record.failed:
                 self._record_parser_error(defect)
+                # A pass-through error on a later entry discards the
+                # tree; the rebuild must not record this one again.
+                record.failed = True
 
         return sink
 
@@ -1461,7 +1490,10 @@ class MailParser:
         Returns:
             dict: the entry of ``mime_tree``, every other value empty
         """
-        declared = literal_text(_declared_content_type(record.part)) or None
+        declared = (
+            literal_text(stored_text(_declared_content_type(record.part)))
+            or None
+        )
         return {
             "index": index,
             "parent": record.parent,

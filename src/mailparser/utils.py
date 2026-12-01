@@ -416,6 +416,27 @@ def literal_text(value):
     return octets.decode("utf-8", "backslashreplace")
 
 
+def stored_text(value):
+    """Return the text of a stored header value of any type.
+
+    A caller can store an ``email.header.Header`` where the parser reads
+    a str, and ``str()`` of one holding a character its charset cannot
+    encode raises ``UnicodeError``.  The evidence builders must never
+    raise, so such a value reads as a placeholder naming its type.
+
+    Args:
+        value: stored header value
+
+    Returns:
+        str: ``str(value)``, or ``<unreadable TYPE>`` when that raises
+        ``UnicodeError``
+    """
+    try:
+        return str(value)
+    except UnicodeError:
+        return f"<unreadable {type(value).__name__}>"
+
+
 # Bounds of the text a failed unit reports: the raw value and the
 # exception message are both chosen by the sender.
 PARSER_ERROR_RAW_LIMIT = 1024
@@ -2183,9 +2204,10 @@ def _folded_header(policy, name, value):
     raises or fails the check (``Compat32`` breaks a line at a form feed,
     which the feed parser does not) gives way to ``RECOVERING_POLICY``,
     which writes the value as stored and turns every break that is no
-    continuation into one.  Only a value that is not a str, which
-    ``RECOVERING_POLICY`` leaves to the policy that raised, is written as
-    ``name: value``.
+    continuation into one.  A value that is not a str (an
+    ``email.header.Header`` of the caller) is read through
+    ``stored_text()`` first, so a break inside it is turned into a
+    continuation the same way.
 
     Args:
         policy (email.policy.Policy): policy of the part
@@ -2207,7 +2229,7 @@ def _folded_header(policy, name, value):
     except _FLATTEN_ERRORS:
         pass
     if not isinstance(value, str):
-        return f"{name}: {value}\n"
+        value = stored_text(value)
     return RECOVERING_POLICY.fold(name, value)
 
 

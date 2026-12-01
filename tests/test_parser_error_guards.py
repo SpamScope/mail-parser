@@ -915,6 +915,51 @@ class TestMimeTreeEntries:
         assert mail.mime_tree is tree
         assert len(mail.parser_error_defects) == 1
 
+    def test_failure_only_in_the_tree_reaches_the_mail(self, monkeypatch):
+        mail = mailparser.parse_from_string(self.RAW)
+        assert json.loads(mail.mail_json)["has_defects"] is False
+        original = core.decode_header_part
+
+        def wrapper(value, **kwargs):
+            if value == "boom.bin":
+                raise KeyError("injected")
+            return original(value, **kwargs)
+
+        monkeypatch.setattr(core, "decode_header_part", wrapper)
+        mail.mime_tree
+        for loaded in (
+            json.loads(mail.mail_json),
+            json.loads(mail.mail_partial_json),
+        ):
+            assert loaded["has_defects"] is True
+            assert "ParserErrorDefect" in loaded["defects_categories"]
+            (entry,) = loaded["parser_error_defects"]
+            assert (entry["unit"], entry["part"]) == ("mime-part", 2)
+            assert any("parser-errors" in d for d in loaded["defects"])
+        assert mail.mail["parser_error_defects"] == mail.parser_error_defects
+
+    def test_pass_through_error_in_the_tree_records_once(self, monkeypatch):
+        mail = mailparser.parse_from_string(self.RAW)
+        original = core.decode_header_part
+        raised = []
+
+        def wrapper(value, **kwargs):
+            if value == "boom.bin":
+                raise KeyError("injected")
+            if value == "ok.zip" and not raised:
+                raised.append(value)
+                raise RecursionError("injected")
+            return original(value, **kwargs)
+
+        monkeypatch.setattr(core, "decode_header_part", wrapper)
+        with pytest.raises((RecursionError, MailParserRecursionError)):
+            mail.mime_tree
+        tree = mail.mime_tree
+        assert tree[3]["filename"] == "ok.zip"
+        (entry,) = mail.parser_error_defects
+        assert entry["part"] == 2
+        assert len(json.loads(mail.mail_json)["parser_error_defects"]) == 1
+
     def test_failure_parse_already_reported_is_not_recorded_again(
         self, monkeypatch
     ):

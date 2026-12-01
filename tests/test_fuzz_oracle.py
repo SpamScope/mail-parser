@@ -100,11 +100,6 @@ def check(parse, data, label):
     mail = controlled(lambda: parse(data), label)
     if mail is None:
         return
-    assert "ParserErrorDefect" not in mail.defects_categories, (
-        label,
-        mail.parser_error_defects,
-    )
-    mail.mail_json.encode("utf-8")
     for read in (
         lambda: mail.message_as_string,
         lambda: mail.mime_tree,
@@ -114,6 +109,13 @@ def check(parse, data, label):
         lambda: render_structure(mail),
     ):
         controlled(read, label)
+    # After the reads: the tree is built on first read, and a unit that
+    # fails there is recorded then.
+    assert "ParserErrorDefect" not in mail.defects_categories, (
+        label,
+        mail.parser_error_defects,
+    )
+    mail.mail_json.encode("utf-8")
 
 
 @pytest.mark.parametrize("path", CORPUS, ids=lambda path: path.name)
@@ -144,5 +146,23 @@ def test_oracle_fails_on_a_failure_outside_every_unit(monkeypatch, target):
         check(
             mailparser.parse_from_string,
             "Subject: x\r\n\r\nbody\r\n",
+            "demo",
+        )
+
+
+def test_oracle_fails_on_a_unit_only_the_tree_reads(monkeypatch):
+    """A part whose size fails is a unit of ``mime_tree`` alone."""
+
+    def boom(part):
+        raise ZeroDivisionError("bug in the tree only")
+
+    monkeypatch.setattr(MailParser, "_decoded_size", staticmethod(boom))
+    with pytest.raises(AssertionError, match="demo"):
+        check(
+            mailparser.parse_from_string,
+            "Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "Content-Disposition: attachment; filename=a.bin\r\n"
+            "Content-Transfer-Encoding: base64\r\n\r\nQUJD\r\n--B--\r\n",
             "demo",
         )

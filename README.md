@@ -483,11 +483,12 @@ holds a non-ASCII character (`price 100€`, `café`), or a surrogate that stand
 for no octet, cannot be encoded back to octets by the email package. It then
 encodes the whole text with `raw-unicode-escape`: a code point from U+0080 to
 U+00FF (`é`) becomes one Latin-1 octet, any other (`€`, `\ud800`, and an octet
-escape such as `\udce9` too) becomes the six ASCII characters of its `\uXXXX`
-escape. That value is kept, so it is the same on every Python version, and the
+escape such as `\udce9` too) becomes the ASCII characters of its escape
+(`\uXXXX`, or `\UXXXXXXXX` for a character above U+FFFF such as U+1F600).
+That value is kept, so it is the same on every Python version, and the
 part reports `PayloadEncodingDefect`: the number of code points above U+007F
 that are not octets of the wire, how many become a Latin-1 octet and how many
-become `\uXXXX` text. An attachment stays `binary` true: its `payload` is the base64 of the
+become `\uXXXX` or `\UXXXXXXXX` text. An attachment stays `binary` true: its `payload` is the base64 of the
 escaped text and `write_attachments()` writes that text, so its hash differs
 from the one of the same message parsed from bytes, which gives the wire octets
 and no defect. A `str` that is ASCII, or ASCII and octet escapes, is not
@@ -742,14 +743,15 @@ date failed, is kept as its raw text only, a header value is kept as written, a
 MIME part gives no attachment and no text but keeps its entry in
 `mail.mime_tree` (when the entry itself cannot be built, a minimal one: the
 index, the parent, the Content-Type as written and the defects, and the failure
-is recorded once if `parse()` did not already report it), and a failed epilogue recovery adds no part (part `0`, the
+is recorded once if `parse()` did not already report it, and `mail`, `mail_json` and the
+partial forms carry it from then on), and a failed epilogue recovery adds no part (part `0`, the
 root, owns the epilogue). Each entry has
 `reason` (`unexpected-parser-error`), `unit` (`address-header`, `date-header`,
 `received-header`, `header-decoding`, `mime-part` or `epilogue-recovery`),
 `header`, `occurrence` and
 `part` (`None` when they do not apply), `raw` (the wire text, at most 1024
 characters, with `truncated` stating a cut; for a MIME part its Content-Type
-and its Content-Disposition, where the filename is), `recovered` (always `False`),
+and its Content-Disposition, where the filename is, each cut at 511 characters), `recovered` (always `False`),
 `exception` (the class name) and `detail` (at most 200 characters). The traceback
 is logged. `MailParserError`, `RecursionError` and `MemoryError` are never turned
 into a defect: a hidden part nested too deep for the stack ends the parse with

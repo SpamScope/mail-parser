@@ -24,6 +24,7 @@ import base64
 import itertools
 import json
 import pathlib
+import re
 import sys
 
 import pytest
@@ -471,7 +472,10 @@ def test_charset_surrogates_are_no_defect(charset, body, kind, from_bytes):
 
 
 LATIN1 = "Latin-1 octet(s) (U+0080..U+00FF)"
-ESCAPES = "\\uXXXX escape(s) (every other code point, surrogates included)"
+ESCAPES = (
+    "\\uXXXX or \\UXXXXXXXX escape(s) (every other code point, "
+    "surrogates included)"
+)
 
 
 @pytest.mark.parametrize("encoding", TEXT_ENCODINGS)
@@ -506,6 +510,13 @@ ESCAPES = "\\uXXXX escape(s) (every other code point, surrogates included)"
             None,
             "6 non-ASCII code point(s)",
             f"6 {ESCAPES}",
+        ),
+        (
+            "smile \U0001f600",
+            b"smile \\U0001f600\r\n",
+            b"smile \xf0\x9f\x98\x80\r\n",
+            "1 non-ASCII code point(s)",
+            f"1 {ESCAPES}",
         ),
         (
             "\u00e9\u00e9",
@@ -555,3 +566,27 @@ def test_ascii_and_escape_only_str_is_no_defect(kind, encoding, text):
     mail = mailparser.parse_from_string(_single_part(kind, encoding, text))
     assert "PayloadEncodingDefect" not in mail.defects_categories
     assert _defect_entries(mail) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u00e9",
+        "a\u20acb",
+        "\ud800\udce9\u00ff\u0100",
+        "\U0001f600" * 3 + "x" + "\u00e9" * 2,
+    ],
+)
+def test_wire_surrogate_count_is_the_one_of_every_code_point(text):
+    """Counting by arithmetic gives what listing each code point gave."""
+    listed = re.findall("[^\x00-\x7f]", text)
+    octets = sum(c <= "\xff" for c in listed)
+    raw = _single_part("body", "8bit", text)
+    mail = mailparser.parse_from_string(raw)
+    (entry,) = _defect_entries(mail)
+    expected = f"{len(listed)} non-ASCII code point(s)"
+    assert expected in entry
+    assert (f"{octets} {LATIN1}" in entry) == bool(octets)
+    assert (f"{len(listed) - octets} {ESCAPES}" in entry) == bool(
+        len(listed) - octets
+    )

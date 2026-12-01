@@ -316,7 +316,8 @@ keeps its sub-parts one after the other, since inventing and storing one would r
 and each header goes through `policy.fold()` (`_folded_header()`), checked as the generator checks
 it: a fold that raises, does not end in a line break or leaves a line that is no continuation gives
 way to `RECOVERING_POLICY.fold()`, so a caller-built break is never a header, blank line or
-delimiter. A pass that fails must not be repeated
+delimiter; a value that is not a str (an `email.header.Header`) is read through `stored_text()`
+first, which never raises, and goes the same way. A pass that fails must not be repeated
 at every level: that cost the size of the message times its depth on `message_as_string`.
 `_refusing_parts()` reads the parts a failed pass went through from the frames of
 `Generator.flatten` in the traceback (locals `msg` and `policy`), and those parts skip the pass.
@@ -427,9 +428,13 @@ maps it (`_nesting_guarded`), so `MailParser(message)` and a direct `parse()` ra
 only `_parse_guarded()`. The walk of
 `_EnclosingBoundaries` (`_enter_enclosing()`) runs outside the guarded unit, so a failed container
 cannot desynchronise it. Each entry of `_build_mime_tree()` is a unit too (`mime-part`, `raw` the declared
-Content-Type and Content-Disposition from `_declared_headers()`): a failure gives `_minimal_entry()`,
-and `_PartRecord.failed` (set by either walk of `parse()`) keeps the failure from being recorded a
-second time. A failure only the tree has is recorded on first read of `mime_tree`. A failed unit gives
+Content-Type and Content-Disposition from `_declared_headers()`, each bounded on its own so a long
+Content-Type cannot push the filename out, read through `stored_text()` because it runs outside the
+guard and must never raise on a `Header` of the caller): a failure gives `_minimal_entry()`,
+and `_PartRecord.failed` (set by either walk of `parse()` and by the sink of the tree, which a
+rebuild after a pass-through error repeats) keeps the failure from being recorded a second time.
+A failure only the tree has is recorded on first read of `mime_tree`, and `_record_parser_error()`
+refreshes the defect keys of `mail` and `mail_partial` (`_set_defect_keys()`) when they exist. A failed unit gives
 an absent value, a `ParserErrorDefect` and an entry in `parser_error_defects` through
 `_record_parser_error()`, always with the bounded `raw`. Never catch `MailParserError`,
 `RecursionError` or `MemoryError` in either net, and never guard a whole phase: only one unit, so
