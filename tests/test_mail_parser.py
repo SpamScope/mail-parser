@@ -843,8 +843,10 @@ Y29udGVudA==
         mail = mailparser.parse_from_file(mail_malformed_1)
 
         self.assertTrue(mail.has_defects)
-        self.assertEqual(1, len(mail.defects))
-        self.assertEqual(1, len(mail.defects_categories))
+        # The inner part reuses the boundary of the enclosing one.
+        self.assertEqual(2, len(mail.defects))
+        self.assertEqual(2, len(mail.defects_categories))
+        self.assertIn("MimeHeaderDefect", mail.defects_categories)
         self.assertIn("defects", mail.mail)
         self.assertIn("StartBoundaryNotFoundDefect", mail.defects_categories)
         self.assertIsInstance(mail.mail_json, str)

@@ -128,6 +128,63 @@ def _walk_with_parents(message):
             pending.append((iter(child.get_payload()), index))
 
 
+class _EnclosingBoundaries:
+    """Boundaries of the parts that enclose the part being walked.
+
+    ``parse()`` walks the parts parents first.  An enclosing part is
+    still open until the walk reaches a part that is not inside it, so
+    the open ones are a stack that is popped on the way out and a dict
+    that maps each boundary to the indices of the parts that declare it.
+    Every part is pushed once and popped once, whatever the depth, which
+    the sender chooses: a lookup per part is O(1) where climbing the
+    parents would be O(depth).
+    """
+
+    def __init__(self):
+        self._open = []
+        self._by_boundary = {}
+
+    def enter(self, index, parent, boundary):
+        """Register a part that holds sub-parts and look for a clash.
+
+        RFC 2046 section 5.1.1: the delimiter of a nested multipart must
+        not appear within the material of the enclosing one.  The email
+        package compares each line with ``--B`` followed by an optional
+        ``--``, so ``B`` and ``B--`` both end the enclosing part ``B``,
+        and ``B`` closes in the delimiter of an enclosing ``B--``.
+
+        Args:
+            index (int): index of the part in the walk.
+            parent (int): index of its enclosing part, None for the root.
+            boundary (str): its boundary, None when it declares none.
+
+        Returns:
+            int: the index of the innermost enclosing part whose
+            delimiter a line of this part's delimiter matches, or None.
+        """
+        while self._open and self._open[-1][0] != parent:
+            self._leave(*self._open.pop())
+        clashes = []
+        if boundary:
+            candidates = [boundary, boundary + "--"]
+            if boundary.endswith("--"):
+                candidates.append(boundary[:-2])
+            for candidate in candidates:
+                clashes += self._by_boundary.get(candidate, [])[-1:]
+        self._open.append((index, boundary))
+        if boundary:
+            self._by_boundary.setdefault(boundary, []).append(index)
+        return max(clashes, default=None)
+
+    def _leave(self, index, boundary):
+        """Forget a part the walk has left."""
+        if boundary:
+            indices = self._by_boundary[boundary]
+            indices.pop()
+            if not indices:
+                del self._by_boundary[boundary]
+
+
 def _forgets_parameters(function):
     """Empty the cache of decoded parameters when a function ends.
 
@@ -1165,6 +1222,7 @@ class MailParser:
                     log.error("Failed to get epilogue part. Check raw mail.")
 
         budget = SerializationBudget(serialization_parts)
+        enclosing = _EnclosingBoundaries()
         # walk all mail parts
         for i, (p, inside_attachment) in enumerate(parts):
             self._decode_part_headers(p, i)
@@ -1177,9 +1235,22 @@ class MailParser:
             charset_raw = mime_charset(metadata)
             record = self._tree_records[i]
             view = record.view
+            boundary = None
             if view.get_content_maintype() == "multipart":
-                # Read only to diagnose a boundary that is not text.
-                mime_boundary(metadata, defects=metadata_defects)
+                boundary = mime_boundary(metadata, defects=metadata_defects)
+            if i < self._structural_parts and (
+                boundary is not None or p.is_multipart()
+            ):
+                # The boundary the email package splits on, not the text
+                # shown: the octets of a bytes message stay distinct.
+                clash = enclosing.enter(
+                    i, record.parent, view.get_boundary() if boundary else None
+                )
+                if clash is not None:
+                    metadata_defects.append(
+                        "invalid-boundary-parameter: matches the "
+                        f"delimiter of part {clash}; raw={boundary!r}"
+                    )
             if i >= self._structural_parts:
                 # The sub-parts of a part rebuilt from the epilogue
                 # are no entries of the tree: they are read as parts

@@ -4,9 +4,9 @@
     "mail_malformed_1/bytes": {
       "attachments": "2d28ff49565070b77e1a0a3c8eb76e287be7b16c551b331c0a31e8e337e88e95",
       "headers": "552a99598f369d274b2f1e970e5817b58a8ecd5c239f7b3c826880ab517f19ca",
-      "mail": "fbb52ec018b7d1dcf76d38d3daefd547c7f319c7a5d6d41299fcc7c4fddb3364",
+      "mail": "d7335bfdc93f0d11975e35752016db7db6af378b4975cb323468f37b38d827e2",
       "mime": "4b463f6fcbf2a77ab017822a44996c9346321148df8fb2925a38b8571285f08f",
-      "partial": "2cb2c8ffbaae031bdd620f669094c171c01a278c37da6f23140b15c5b89ffa5d",
+      "partial": "16ae4541b6272f21d32072d09713712015d33390ddb53c1590a9ab02346ac8c7",
       "text_html": "5d1f3e8e0e3432000a59e99e4a18b30c5bd081b09e8159ff201a7e1060ab44d6",
       "text_other": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_plain": "46db0fe400ee4228d58ae6cc94e876cb946a8ead664066a0c238d6e12de80715"
@@ -14,9 +14,9 @@
     "mail_malformed_1/file": {
       "attachments": "2d28ff49565070b77e1a0a3c8eb76e287be7b16c551b331c0a31e8e337e88e95",
       "headers": "552a99598f369d274b2f1e970e5817b58a8ecd5c239f7b3c826880ab517f19ca",
-      "mail": "fbb52ec018b7d1dcf76d38d3daefd547c7f319c7a5d6d41299fcc7c4fddb3364",
+      "mail": "d7335bfdc93f0d11975e35752016db7db6af378b4975cb323468f37b38d827e2",
       "mime": "4b463f6fcbf2a77ab017822a44996c9346321148df8fb2925a38b8571285f08f",
-      "partial": "2cb2c8ffbaae031bdd620f669094c171c01a278c37da6f23140b15c5b89ffa5d",
+      "partial": "16ae4541b6272f21d32072d09713712015d33390ddb53c1590a9ab02346ac8c7",
       "text_html": "5d1f3e8e0e3432000a59e99e4a18b30c5bd081b09e8159ff201a7e1060ab44d6",
       "text_other": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_plain": "46db0fe400ee4228d58ae6cc94e876cb946a8ead664066a0c238d6e12de80715"
@@ -24,9 +24,9 @@
     "mail_malformed_1/string": {
       "attachments": "2d28ff49565070b77e1a0a3c8eb76e287be7b16c551b331c0a31e8e337e88e95",
       "headers": "552a99598f369d274b2f1e970e5817b58a8ecd5c239f7b3c826880ab517f19ca",
-      "mail": "fbb52ec018b7d1dcf76d38d3daefd547c7f319c7a5d6d41299fcc7c4fddb3364",
+      "mail": "d7335bfdc93f0d11975e35752016db7db6af378b4975cb323468f37b38d827e2",
       "mime": "4b463f6fcbf2a77ab017822a44996c9346321148df8fb2925a38b8571285f08f",
-      "partial": "2cb2c8ffbaae031bdd620f669094c171c01a278c37da6f23140b15c5b89ffa5d",
+      "partial": "16ae4541b6272f21d32072d09713712015d33390ddb53c1590a9ab02346ac8c7",
       "text_html": "5d1f3e8e0e3432000a59e99e4a18b30c5bd081b09e8159ff201a7e1060ab44d6",
       "text_other": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_plain": "46db0fe400ee4228d58ae6cc94e876cb946a8ead664066a0c238d6e12de80715"
@@ -717,6 +717,7 @@
     "File input: raw MIME now matches the bytes route, including non-ASCII octets and CRLF; mail_test_17 body/header folding retains original CRLF.",
     "Intentional compatibility change: mail_test_4/file now honors declared windows-1251 like the bytes route. Two UTF-8-looking C3B3 sequences display as Cyrillic characters rather than the old unconditional UTF-8 interpretation; original bytes remain intact.",
     "mail_outlook_1 is a binary MSG container passed to generic EML APIs in this corpus: raw bytes are preserved, body newline/UTF-8 replacement recovery differs. This is not an Outlook conversion test.",
-    "Strict header decoding: mail_test_9 contains byte 0x8c invalid for declared gb2312. Subject now retains both original encoded-words and folding with HeaderDecodeDefect and occurrence/part evidence, instead of a lossy UTF-8 fallback. Only mail/partial/headers fingerprints change; MIME and body/attachment hashes remain identical."
+    "Strict header decoding: mail_test_9 contains byte 0x8c invalid for declared gb2312. Subject now retains both original encoded-words and folding with HeaderDecodeDefect and occurrence/part evidence, instead of a lossy UTF-8 fallback. Only mail/partial/headers fingerprints change; MIME and body/attachment hashes remain identical.",
+    "Nested boundary: mail_malformed_1 reuses the boundary of its enclosing multipart for the inner part, which now carries an invalid-boundary-parameter MimeHeaderDefect. Only mail/partial fingerprints change; MIME, body and attachment hashes remain identical."
   ]
 }

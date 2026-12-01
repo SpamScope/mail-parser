@@ -679,6 +679,18 @@ class RecoveringPolicy(Compat32):
 RECOVERING_POLICY = RecoveringPolicy()
 
 
+class _RawPolicy(Compat32):
+    """``compat32`` that fetches a header value exactly as stored."""
+
+    def header_fetch_parse(self, name, value):
+        return value
+
+
+_RAW_POLICY = _RawPolicy()
+_REPLACEMENT = "\ufffd"
+_ESCAPES_RE = re.compile("[\udc80-\udcff]")
+
+
 def fetch_header(policy, name, raw):
     """Fetch one header value through ``policy`` without raising.
 
@@ -825,7 +837,12 @@ class RecoveringMessage(Message):
 
         While ``as_string_safe()`` flattens the message, an empty
         boundary is returned as a string that is true: the generator
-        would otherwise replace it in the header of the part.
+        would otherwise replace it in the header of the part, and the
+        octets of a boundary are the replacement characters the
+        generator writes for the escapes of the body, so that the
+        flattened text stays encodable as UTF-8.  Outside a pass the
+        octets are kept, which is what splits the bytes entry point as
+        the str one (see ``_octet_boundary()``).
 
         Args:
             failobj: value returned when the part declares no boundary.
@@ -834,9 +851,42 @@ class RecoveringMessage(Message):
             The boundary, or failobj.
         """
         boundary = _decoded_boundary(self, failobj)
+        if boundary and _REPLACEMENT in boundary and not _FLATTENING.get():
+            boundary = self._octet_boundary(boundary)
         if boundary == "" and _FLATTENING.get():
             return _DeclaredEmptyBoundary()
         return boundary
+
+    def _octet_boundary(self, boundary):
+        """Return the boundary with the octets the fetched header lost.
+
+        ``BytesParser`` stores 8-bit octets as surrogate escapes, in the
+        header and in the body alike.  ``compat32`` fetches such a
+        header as an ``unknown-8bit`` Header whose ``str()`` replaces
+        every escape with U+FFFD, so the delimiter ``--`` + boundary
+        would never match a line of the body, which keeps its escapes:
+        the parts behind it would stay hidden from the bytes entry point
+        only.  The first Content-Type is read again as stored, with the
+        parameter code of the fetched one, so that both entry points
+        split the message in the same places.
+
+        Args:
+            boundary: what the fetched header yields, holding U+FFFD.
+
+        Returns:
+            The boundary read from the stored value when that holds
+            surrogate escapes, otherwise ``boundary``.
+        """
+        for name, raw in self._headers:  # type: ignore[attr-defined]
+            if name.lower() == "content-type":
+                break
+        else:
+            return boundary
+        if not isinstance(raw, str) or not _ESCAPES_RE.search(raw):
+            return boundary
+        stored = RecoveringMessage(policy=_RAW_POLICY)
+        stored["Content-Type"] = raw
+        return _decoded_boundary(stored)
 
     def get_payload(  # type: ignore[override]
         self, i=None, decode=False

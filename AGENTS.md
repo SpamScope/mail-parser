@@ -324,8 +324,27 @@ boundary outside that grammar (`_boundary_violations()`: characters outside bcha
 characters, trailing space; one defect per part that names every violated rule in that order and
 quotes `raw=` once, so an attacker-sized boundary is not repeated per rule; checked on the
 declared value before `get_boundary()` strips trailing whitespace, a value its charset cannot
-decode on the Latin-1 fallback). It never changes how a part is split: the str and bytes entry points disagree there,
-and only the report makes the disagreement visible.
+decode on the Latin-1 fallback). The report never changes how a part is split, and both entry points
+split alike. `BytesParser` keeps the octets of a non-ASCII boundary as surrogate escapes in the header
+and in the body lines, but `compat32` fetches the header as an `unknown-8bit` Header whose `str()` shows
+U+FFFD for each escape, so `--` + boundary matched no line and the parts behind it stayed hidden from
+the bytes entry point only. `RecoveringMessage.get_boundary()` reads the first Content-Type again as
+stored (`_octet_boundary()`, through `_RAW_POLICY` and the same `_decoded_boundary()`) when the fetched
+boundary holds U+FFFD and the stored value holds an escape; an ASCII boundary, or a U+FFFD the sender
+wrote, takes the path it always took. While `as_string_safe()` flattens (`_FLATTENING`) the fetched
+boundary is kept: the generator writes the body with U+FFFD, and the flattened text must stay UTF-8
+encodable. A percent-encoded RFC 2231 boundary is decoded text, which no escaped body line matches:
+only the str entry point splits it.
+
+A nested boundary that `--B` or `--B--` matches against the delimiter of an enclosing multipart (the
+inner boundary equals an ancestor's, or an ancestor's plus `--`) ends that ancestor at the first
+delimiter of the inner part (RFC 2046 section 5.1.1). `parse()` reports it on the inner part as
+`invalid-boundary-parameter: matches the delimiter of part N; raw=...`, `N` being the innermost
+matching ancestor. `_EnclosingBoundaries` finds it in O(1) per part: a stack popped as the iterative
+walk leaves a branch and a dict from boundary to the indices that declare it; never climb the parent
+chain, whose length the sender chooses. Recovery is the epilogue path only: an inner boundary equal
+to the ancestor's is recovered, `ancestor--` is not (what follows the first `--B--` stays in
+`message.epilogue`, whose first delimiter is the close of the outer part).
 
 **Received header parsing**: `utils.receiveds_parsing()` uses the shared scanner in
 `received.py` for RFC 5321 clause keywords and the timestamp separator. Delimiters

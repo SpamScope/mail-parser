@@ -510,10 +510,21 @@ A boundary outside the grammar of that section (characters other than
 characters; a trailing space) is reported the same way, as one
 `invalid-boundary-parameter` defect that names every violated rule, in that
 order, and quotes the declared value once in `raw=`, on both
-`parse_from_string` and `parse_from_bytes`. The two entry points still split
-such a message differently: the string path finds the parts, the bytes path
-keeps the body whole and reports `StartBoundaryNotFoundDefect`. A message with
+`parse_from_string` and `parse_from_bytes`. Both entry points split such a
+message in the same places, a non-ASCII boundary included: the parser reads the
+boundary as the body lines hold it. Other parsers may not, so a message with
 this defect must not be assumed to show the same attachments in every parser.
+A percent-encoded RFC 2231 boundary (`boundary*=utf-8''B%C3%A9`) is decoded
+text, which only the string path matches against the body.
+
+A nested multipart whose boundary equals the boundary of an enclosing part, or
+that part's boundary followed by `--`, reports
+`invalid-boundary-parameter: matches the delimiter of part N; raw=...` on the
+inner part (RFC 2046 section 5.1.1). The enclosing part ends at the first delimiter of the inner one and the
+rest of the message lands in its epilogue (`StartBoundaryNotFoundDefect`).
+An inner boundary equal to the outer one is recovered from the epilogue; with
+the `--` suffix the attachments are not recovered, but the text stays in
+`mail.message.epilogue`.
 
 Header decoding is strict. An unknown charset, invalid byte sequence or
 non-Unicode scalar leaves the complete original header value literal instead
