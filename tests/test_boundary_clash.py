@@ -132,12 +132,39 @@ def test_left_branch_is_forgotten():
 
 
 def test_part_without_boundary_is_no_clash():
-    """An encapsulated message or an empty boundary clashes with none."""
+    """An encapsulated message clashes with none."""
+    open_parts = _EnclosingBoundaries()
+
+    assert open_parts.enter(0, None, "a") is None
+    assert open_parts.enter(1, 0, None) is None
+    assert open_parts.enter(2, 1, "b") is None
+
+
+def test_empty_boundary_is_a_boundary():
+    """``""`` delimits with ``--`` and ``----``: it clashes as any other."""
     open_parts = _EnclosingBoundaries()
 
     assert open_parts.enter(0, None, "") is None
-    assert open_parts.enter(1, 0, None) is None
-    assert open_parts.enter(2, 1, "") is None
+    assert open_parts.enter(1, 0, "--") == 0
+    assert open_parts.enter(2, 0, "") == 0
+    assert open_parts.enter(3, 0, "-") is None
+
+
+@_FACTORIES
+@pytest.mark.parametrize(
+    ("outer", "inner", "clashes"),
+    [("", "--", True), ("", "", True), ("", "-", False)],
+)
+def test_empty_outer_boundary_clash(factory, outer, inner, clashes):
+    """RFC 2046 section 5.1.1: the inner ``----`` ends the outer ``""``."""
+    mail = _parse(_nested(inner, outer), factory)
+
+    expected = [_clash(inner, 2, 0)] if clashes else []
+    assert [d for d in _mime_defects(mail) if "matches" in d] == expected
+    assert mail.has_defects is True
+    assert "part 0, invalid-boundary-parameter: empty; raw=''" in " ".join(
+        _mime_defects(mail)
+    )
 
 
 @_FACTORIES

@@ -682,3 +682,43 @@ def test_illegal_uuencode_body_is_returned_as_written():
     )
     assert mail.parser_error_defects == []
     assert len(mail.attachments) == 1
+
+
+class TestEnclosingWalk:
+    """A failed container part must not desynchronise the boundary walk."""
+
+    NESTED = (
+        "From: a@x.example\r\n"
+        'Content-Type: multipart/mixed; boundary="a"\r\n\r\n'
+        "--a\r\nContent-Type: text/plain\r\n\r\nouter\r\n"
+        '--a\r\nContent-Type: multipart/mixed; boundary="a--"\r\n\r\n'
+        "--a--\r\nContent-Type: text/plain\r\n\r\ninner\r\n--a----\r\n"
+        "--a--\r\n"
+    )
+    CLASH = (
+        "MimeHeaderDefect: part 2, invalid-boundary-parameter: matches "
+        "the delimiter of part 0; raw='a--'"
+    )
+
+    @staticmethod
+    def _mime_headers(mail):
+        return [t for d in mail.defects for t in d.get("mime-headers", [])]
+
+    @pytest.mark.parametrize("failed", [0, 2])
+    def test_clash_survives_a_failed_container(self, monkeypatch, failed):
+        original = MailParser._decode_part_headers
+
+        def wrapper(self, part, index):
+            if index == failed:
+                raise ZeroDivisionError("boom")
+            return original(self, part, index)
+
+        reference = mailparser.parse_from_string(self.NESTED)
+        assert self.CLASH in self._mime_headers(reference)
+        monkeypatch.setattr(MailParser, "_decode_part_headers", wrapper)
+        mail = mailparser.parse_from_string(self.NESTED)
+        assert [d["part"] for d in mail.parser_error_defects] == [failed]
+        if failed == 0:
+            # The clash is reported on part 2, which parses.
+            assert self.CLASH in self._mime_headers(mail)
+        assert mail.text_plain == reference.text_plain[: len(mail.text_plain)]

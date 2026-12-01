@@ -171,20 +171,20 @@ class _EnclosingBoundaries:
         while self._open and self._open[-1][0] != parent:
             self._leave(*self._open.pop())
         clashes = []
-        if boundary:
+        if boundary is not None:
             candidates = [boundary, boundary + "--"]
             if boundary.endswith("--"):
                 candidates.append(boundary[:-2])
             for candidate in candidates:
                 clashes += self._by_boundary.get(candidate, [])[-1:]
         self._open.append((index, boundary))
-        if boundary:
+        if boundary is not None:
             self._by_boundary.setdefault(boundary, []).append(index)
         return max(clashes, default=None)
 
     def _leave(self, index, boundary):
         """Forget a part the walk has left."""
-        if boundary:
+        if boundary is not None:
             indices = self._by_boundary[boundary]
             indices.pop()
             if not indices:
@@ -1393,13 +1393,14 @@ class MailParser:
                 self._text_not_managed,
             )
             sizes = [len(output) for output in outputs]
+            clash = self._enter_enclosing(i, p, enclosing)
             with UnitGuard(
                 "mime-part",
                 self._record_parser_error,
                 part=i,
                 raw=_declared_content_type(p),
             ) as unit:
-                self._parse_part(i, p, inside_attachment, budget, enclosing)
+                self._parse_part(i, p, inside_attachment, budget, clash)
             if unit.failed:
                 # The part contributes no attachment and no text.
                 for output, size in zip(outputs, sizes):
@@ -1413,7 +1414,37 @@ class MailParser:
         # Parsed object mail with mains parts
         self._mail_partial = self._make_mail(complete=False)
 
-    def _parse_part(self, i, p, inside_attachment, budget, enclosing):
+    def _enter_enclosing(self, i, p, enclosing):
+        """Open a container part in the walk of enclosing boundaries.
+
+        Run outside the guard of the part: the stack must follow the
+        tree whether the part parses or fails, or a later clash goes
+        unreported.  The boundary is the one the email package splits
+        on, not the text shown: the octets of a bytes message stay
+        distinct.
+
+        Args:
+            i (int): position of the part in the MIME tree
+            p (email.message.Message): the part
+            enclosing (_EnclosingBoundaries): boundaries of the open parts
+
+        Returns:
+            int: index of the enclosing part the delimiter of this one
+            matches, None when it matches none or the part holds no
+            sub-parts
+        """
+        record = self._tree_records[i]
+        view = record.view
+        boundary = None
+        if view.get_content_maintype() == "multipart":
+            boundary = view.get_boundary()
+        if i >= self._structural_parts or (
+            boundary is None and not p.is_multipart()
+        ):
+            return None
+        return enclosing.enter(i, record.parent, boundary)
+
+    def _parse_part(self, i, p, inside_attachment, budget, clash):
         """Read one MIME part: its headers, attachment and body text.
 
         Args:
@@ -1421,14 +1452,17 @@ class MailParser:
             p (email.message.Message): the part
             inside_attachment (bool): whether an attachment contains it
             budget (SerializationBudget): work left for containers
-            enclosing (_EnclosingBoundaries): boundaries of the open parts
+            clash (int): index of the enclosing part whose delimiter this
+                part's boundary matches, None when it matches none
         """
         self._decode_part_headers(p, i)
         metadata, metadata_defects = mime_header_view(p)
+        filename_diagnostics = []
         filename = decode_header_part(
             mime_filename(metadata, defects=metadata_defects),
-            defects=metadata_defects,
+            defects=filename_diagnostics,
         )
+        metadata_defects.extend(d.detail for d in filename_diagnostics)
         charset = mime_charset(metadata, "utf-8", defects=metadata_defects)
         charset_raw = mime_charset(metadata)
         record = self._tree_records[i]
@@ -1436,19 +1470,11 @@ class MailParser:
         boundary = None
         if view.get_content_maintype() == "multipart":
             boundary = mime_boundary(metadata, defects=metadata_defects)
-        if i < self._structural_parts and (
-            boundary is not None or p.is_multipart()
-        ):
-            # The boundary the email package splits on, not the text
-            # shown: the octets of a bytes message stay distinct.
-            clash = enclosing.enter(
-                i, record.parent, view.get_boundary() if boundary else None
+        if clash is not None:
+            metadata_defects.append(
+                "invalid-boundary-parameter: matches the "
+                f"delimiter of part {clash}; raw={boundary!r}"
             )
-            if clash is not None:
-                metadata_defects.append(
-                    "invalid-boundary-parameter: matches the "
-                    f"delimiter of part {clash}; raw={boundary!r}"
-                )
         if i >= self._structural_parts:
             # The sub-parts of a part rebuilt from the epilogue
             # are no entries of the tree: they are read as parts

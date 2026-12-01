@@ -223,3 +223,40 @@ def test_detection_is_linear(unit):
     full = _elapsed(unit, 1_000_000)
     assert full < 3 * half
     assert full < 5
+
+
+def _attachment(filename):
+    """Build a message whose attachment carries ``filename``."""
+    return (
+        f"From: a@example.com\r\n{HEADERS}"
+        "Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n"
+        "Content-Type: application/octet-stream\r\n"
+        f'Content-Disposition: attachment; filename="{filename}"\r\n'
+        "Content-Transfer-Encoding: base64\r\n\r\nYQ==\r\n--B--\r\n"
+    )
+
+
+@pytest.mark.parametrize("factory", ["string", "bytes"])
+@pytest.mark.parametrize(
+    ("filename", "detail"),
+    [
+        (
+            "invoice=?utf-8?q?.exe?=",
+            "undelimited-encoded-word; raw='invoice=?utf-8?q?.exe?='",
+        ),
+        (
+            "=?no-such-codec?q?x?=",
+            "invalid-encoded-word: LookupError; raw='=?no-such-codec?q?x?='",
+        ),
+    ],
+)
+def test_filename_flaw_is_reported_as_text(factory, filename, detail):
+    """The part defect is the sentence, never the repr of its record."""
+    mail = _parse(_attachment(filename), factory)
+
+    assert [
+        text
+        for defect in mail.defects
+        for text in defect.get("mime-headers", [])
+    ] == [f"MimeHeaderDefect: part 1, {detail}"]
+    assert "HeaderDiagnostic" not in json.dumps(mail.defects)
