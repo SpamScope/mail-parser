@@ -570,13 +570,16 @@ git checkout develop && git pull origin develop
 git flow release start x.y.z
 # set __version__ = "x.y.z" in src/mailparser/version.py
 git commit -am "bump: update version to x.y.z"
-git flow release finish -m "Release x.y.z" x.y.z
+GIT_MERGE_AUTOEDIT=no git flow release finish -n x.y.z
+git tag -a x.y.z -m "Release x.y.z" master
 git push origin develop master x.y.z
 gh release create x.y.z --title x.y.z --generate-notes
 ```
 
-`git flow release finish` merges the release branch into `master`, tags
-that merge, merges `master` back into `develop` and deletes the release
-branch; `-m` gives the tag message, which it otherwise asks for in an
-editor. When the release ships a security fix, the release notes also name
-the GHSA and CVE identifiers, as `SECURITY.md` promises.
+`git flow release finish -n` merges the release branch into `master` and
+back into `develop` and deletes it, without tagging: the tag is made by
+hand on the `master` merge commit because the `-m` flag of git-flow 0.4.1
+fails on macOS with `the available getopt does not support spaces in options`, and without `-m` it opens an editor. `GIT_MERGE_AUTOEDIT=no`
+keeps the merges out of the editor too. When the release ships a security
+fix, the release notes also name the GHSA and CVE identifiers, as
+`SECURITY.md` promises.
