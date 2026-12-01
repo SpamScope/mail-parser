@@ -466,3 +466,69 @@ def test_charset_surrogates_are_no_defect(charset, body, kind, from_bytes):
     else:
         mail = mailparser.parse_from_string(raw)
     assert "PayloadEncodingDefect" not in mail.defects_categories
+
+
+@pytest.mark.parametrize("encoding", TEXT_ENCODINGS)
+@pytest.mark.parametrize("kind", LEAF_PARTS)
+@pytest.mark.parametrize(
+    ("text", "escaped", "wire", "subject"),
+    (
+        (
+            "price 100\u20ac",
+            b"price 100\\u20ac\r\n",
+            b"price 100\xe2\x82\xac\r\n",
+            "1 non-ASCII character(s)",
+        ),
+        (
+            "caf\u00e9",
+            b"caf\xe9\r\n",
+            b"caf\xc3\xa9\r\n",
+            "1 non-ASCII character(s)",
+        ),
+        (
+            "caf\u00e9 \ud800",
+            b"caf\xe9 \\ud800\r\n",
+            None,
+            "1 surrogate code point(s) and 1 non-ASCII character(s)",
+        ),
+    ),
+)
+def test_non_ascii_str_payload_is_reported(
+    kind, encoding, text, escaped, wire, subject
+):
+    """A str payload is rewritten as escapes, bytes give the octets."""
+    raw = _single_part(kind, encoding, text)
+    mail = mailparser.parse_from_string(raw)
+    assert mail.has_defects is True
+    assert "PayloadEncodingDefect" in mail.defects_categories
+    assert mail.mime_tree[0]["defects"].count("PayloadEncodingDefect") == 1
+    (entry,) = _defect_entries(mail)
+    assert entry == (
+        f"PayloadEncodingDefect: part 0, {subject} are not octets of the "
+        "wire; shown as an escape, as the email package decodes them. "
+        "Original bytes remain in the MIME part."
+    )
+    _assert_encodable(mail)
+    mail.mail_json.encode("utf-8")
+    if kind == "attachment":
+        (attachment,) = mail.attachments
+        shown = base64.b64decode(attachment["payload"])
+        assert shown == escaped
+    else:
+        assert mail.attachments == []
+    assert mail.message_as_string.count(text) == 1
+    if wire is not None and kind == "attachment":
+        from_bytes = mailparser.parse_from_bytes(raw.encode("utf-8"))
+        assert "PayloadEncodingDefect" not in from_bytes.defects_categories
+        octets = base64.b64decode(from_bytes.attachments[0]["payload"])
+        assert octets == wire
+
+
+@pytest.mark.parametrize("encoding", TEXT_ENCODINGS)
+@pytest.mark.parametrize("kind", LEAF_PARTS)
+@pytest.mark.parametrize("text", ("plain ascii", "abc\udcff\udc80def"))
+def test_ascii_and_escape_only_str_is_no_defect(kind, encoding, text):
+    """The fast path: ASCII, or escapes that stand for octets."""
+    mail = mailparser.parse_from_string(_single_part(kind, encoding, text))
+    assert "PayloadEncodingDefect" not in mail.defects_categories
+    assert _defect_entries(mail) == []

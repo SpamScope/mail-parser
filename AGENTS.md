@@ -203,11 +203,13 @@ A container whose text holds surrogate escapes only becomes a binary attachment,
 the hash of the file is the hash of the wire; `literal_text()` (`\uXXXX`) is used only for a
 surrogate that stands for no octet, which only a str input can hold. The original octets stay in
 `mail.message` and `message_as_string`; never rewrite the message. A text leaf (7bit, 8bit, quoted-printable,
-attachment or body) whose str payload cannot encode to ASCII with `surrogateescape` (a surrogate
-with no octet, or an escape next to a non-ASCII character) is rewritten by the email package to
-`raw-unicode-escape` text; `_check_wire_surrogates()` reads it once through `raw_payload()` and
-records `PayloadEncodingDefect`, keeping the stdlib value. Never call it for a base64 attachment:
-`_utf8_payload()` reports that one. Header values read from a
+attachment or body) whose str payload cannot encode to ASCII with `surrogateescape` (a non-ASCII
+character, or a surrogate with no octet) is rewritten by the email package to `raw-unicode-escape`
+text, and the hash differs from the one of the same message parsed from bytes;
+`_check_wire_surrogates()` tests the stored text with that one `encode` (a str of ASCII and octet
+escapes takes no other work), scans it once only on failure and records `PayloadEncodingDefect`
+with the number of non-ASCII characters and of surrogates that are no octets, keeping the stdlib
+value. Never call it for a base64 attachment: `_utf8_payload()` reports that one. Header values read from a
 message of the caller go through `utils.fetch_header()`, shared by `_build_header_index()` and
 `get_header()`; it falls back to `RECOVERING_POLICY` on any exception of the caller's policy, the
 header registry included (`From: "` raises `IndexError` from the stdlib).

@@ -82,6 +82,9 @@ from mailparser.utils import (
 log = logging.getLogger(__name__)
 
 _SURROGATES = re.compile("[\ud800-\udfff]")
+# What ``get_payload(decode=True)`` cannot encode back to octets: neither
+# ASCII nor an escape (U+DC80..U+DCFF) that stands for one octet.
+_NOT_OCTETS = re.compile("[^\x00-\x7f\udc80-\udcff]")
 
 
 class _PartRecord:
@@ -1133,16 +1136,21 @@ class MailParser:
                 payload = base64.b64encode(octets).decode("ascii")
                 binary = True
                 shown = "the base64 of their octets, as a binary attachment"
-        self._record_payload_defect(content_type, part_index, count, shown)
+        self._record_payload_defect(
+            content_type,
+            part_index,
+            f"{count} surrogate code point(s) are not UTF-8",
+            shown,
+        )
         return payload, binary
 
-    def _record_payload_defect(self, content_type, part_index, count, shown):
+    def _record_payload_defect(self, content_type, part_index, subject, shown):
         """Record a ``PayloadEncodingDefect`` on a part.
 
         Args:
             content_type (str): content type of the part
             part_index (int): position of the part in the MIME tree
-            count (int): number of surrogate code points
+            subject (str): the code points and what is wrong with them
             shown (str): how the published value shows them
         """
         self._has_defects = True
@@ -1150,9 +1158,9 @@ class MailParser:
         self._defects.append(
             {
                 _content_type_key(content_type): [
-                    f"PayloadEncodingDefect: part {part_index}, {count} "
-                    f"surrogate code point(s) are not UTF-8; shown as "
-                    f"{shown}. Original bytes remain in the MIME part."
+                    f"PayloadEncodingDefect: part {part_index}, {subject}; "
+                    f"shown as {shown}. Original bytes remain in the MIME "
+                    "part."
                 ]
             }
         )
@@ -1160,19 +1168,23 @@ class MailParser:
     def _check_wire_surrogates(self, view, content_type, part_index):
         """Report a text payload the email package rewrites to decode it.
 
-        A str given to ``parse_from_string()`` can hold a surrogate that
-        stands for no octet (``\\ud800``).  ``get_payload(decode=True)``
-        cannot encode it and falls back to ``raw-unicode-escape``: the
-        surrogate becomes the six ASCII characters ``\\ud800``, in a
-        base64 attachment and in a body alike, with nothing recorded.
-        The fallback is deterministic, and ``literal_text()`` shows the
-        surrogate the same way, so the value is kept and the rewrite
-        is reported instead.  Escapes that stand for octets (what
-        bytes give) encode as they are and are no defect.  The stored
-        text is tested, as ``get_payload(decode=True)`` tests it: the
-        declared charset, which ``decode=False`` applies, can make
-        surrogates from plain ASCII (``utf-7``).  The test is a search
-        that only encodes when a surrogate is there.
+        ``get_payload(decode=True)`` encodes a str payload to ASCII with
+        ``surrogateescape`` and, when that fails, with
+        ``raw-unicode-escape``: a non-ASCII character (``\\u20ac``,
+        ``\\xe9`` from a str given to ``parse_from_string()``) or a
+        surrogate that stands for no octet (``\\ud800``) becomes the
+        ASCII text of its escape, in a base64 attachment and in a body
+        alike, with nothing recorded, and the hash differs from the one
+        of the same message parsed from bytes.  The fallback is
+        deterministic, and ``literal_text()`` shows a surrogate the
+        same way, so the value is kept and the rewrite is reported
+        instead.  Escapes that stand for octets (what bytes give) encode
+        as they are and are no defect.  The stored text is tested, as
+        ``get_payload(decode=True)`` tests it: the declared charset,
+        which ``decode=False`` applies, can make surrogates from plain
+        ASCII (``utf-7``).  One ``encode`` is the whole test of a
+        payload that is ASCII and escapes; only a failure scans the
+        text, once.
 
         Args:
             view (email.message.Message): a part that is not a container
@@ -1180,15 +1192,25 @@ class MailParser:
             part_index (int): position of the part in the MIME tree
         """
         text = view._payload
-        if not isinstance(text, str) or not _SURROGATES.search(text):
+        if not isinstance(text, str):
             return
         try:
             text.encode("ascii", "surrogateescape")
         except UnicodeEncodeError:
+            rewritten = _NOT_OCTETS.findall(text)
+            surrogates = sum("\ud800" <= c <= "\udfff" for c in rewritten)
+            subject = " and ".join(
+                f"{count} {kind}"
+                for count, kind in (
+                    (surrogates, "surrogate code point(s)"),
+                    (len(rewritten) - surrogates, "non-ASCII character(s)"),
+                )
+                if count
+            )
             self._record_payload_defect(
                 content_type,
                 part_index,
-                sum(1 for _ in _SURROGATES.finditer(text)),
+                f"{subject} are not octets of the wire",
                 "an escape, as the email package decodes them",
             )
 

@@ -271,7 +271,12 @@ def test_repeated_charset_section_names_no_charset(factory, tmp_path):
 
     assert mail.mime_tree[0]["charset"] is None
     assert mail.text_plain == ["café"]
-    assert mail.mime_tree[0]["defects"] == ["MimeHeaderDefect"]
+    # A str body with a non-ASCII character is rewritten by the email
+    # package as an escape: that report is the one of the string route.
+    rewritten = ["MimeHeaderDefect"] + (
+        ["PayloadEncodingDefect"] if factory == "string" else []
+    )
+    assert mail.mime_tree[0]["defects"] == rewritten
     assert _mime_details(mail) == _continuation_details(
         0, "content-type", value
     )
@@ -668,13 +673,18 @@ def test_rfc2231_charset_that_names_no_codec_flattens_as_bytes(
 
 
 def test_rfc2231_charset_of_a_text_string_is_left_as_written():
-    """Nothing is re-encoded when the body holds no undecoded octet."""
+    """The attachment is the text as written; the sub-part body is reported.
+
+    The container is published as the text of its sub-parts, whatever
+    they hold.  The body text of the sub-part is a str with a non-ASCII
+    character, which the email package rewrites as an escape to decode.
+    """
     child = "Content-Type: text/plain; charset*=us-ascii'en'utf-8"
     raw = _container(child[14:].encode(), "café".encode()).decode()
     mail = mailparser.parse_from_string(raw)
 
     assert mail.attachments[0]["payload"] == f"{child}\n\ncafé"
-    assert mail.has_defects is False
+    assert mail.defects_categories == {"PayloadEncodingDefect"}
 
 
 @pytest.mark.parametrize("as_bytes", [False, True], ids=["string", "bytes"])

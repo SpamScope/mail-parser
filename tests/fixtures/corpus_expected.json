@@ -114,9 +114,9 @@
     "mail_outlook_1/string": {
       "attachments": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "headers": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-      "mail": "ee4e6ef3ff9468ff7f4eb74dabca1f62e12c033df97c770ac6bee47771a6918a",
+      "mail": "feda223ef21413afc66fb1f1d292a398b7d2acd67a3d18a74b8ddbdb3021f32e",
       "mime": "a741defd3802cfd1b9e15a56f492d654ece3d0c25323d6097f5d4603ace99a2e",
-      "partial": "ee4e6ef3ff9468ff7f4eb74dabca1f62e12c033df97c770ac6bee47771a6918a",
+      "partial": "feda223ef21413afc66fb1f1d292a398b7d2acd67a3d18a74b8ddbdb3021f32e",
       "text_html": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_other": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_plain": "0b0b5d3c22554f089f8ddcdb7112bdb3a4a9705c145a1987c710bc6e6620ec51"
@@ -234,9 +234,9 @@
     "mail_test_12/string": {
       "attachments": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "headers": "972b26cd599cf521b1738735ed39dc145010dd526908b9032bc5145ab38a7d31",
-      "mail": "835f4adc08dfcc473292abc6d6815fc506124bc789ea77830ecaa7f15146264a",
+      "mail": "5c18b04e856c2241387f558a1d696343f64b3d248e2dccdf4838a5fb0ab43253",
       "mime": "26e127617fd9709a4b246fe1c200be5ccc39105d0dcfba30c41ff5a74df507b0",
-      "partial": "bfa3cc66089d44536af7f40c69d9a5e80b52ec9727ffe6feefdbcfffeca2b3e1",
+      "partial": "773c3f19f79ef34b544f2889ff6af950d0452153175fbe7661325eb2cbc40849",
       "text_html": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_other": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_plain": "3db1c81fc4ed22629e125087c4ae2b59bd7e8388b47bd5a447d0c0ccf5191ff1"
@@ -534,9 +534,9 @@
     "mail_test_4/string": {
       "attachments": "967a3d505f586209d91a26762e8c133fe4ce66d245e8fe060985b0ab2d07998a",
       "headers": "a94baecc84568de710761a02f08d6a21ef86115bceb60378a3dbca8df7a2858c",
-      "mail": "28379a246c2b11955d371f2daee8b22ddfc9b8b9641b1747d049df698d58d7a7",
+      "mail": "d062aaa30e539da32694deee2be81598058e27d865554b76be776db64f5e0fa4",
       "mime": "80b3c4b83d6441a5a8221f3537142bfd01b41e0271f3cc97b2115c4f893a4cff",
-      "partial": "2afb7b3a1f84eecab4ebfe685f39ccb1766ac3089d32daba5d48f2b890af09ac",
+      "partial": "2cca13bc0ac72fe38764769b61c4105f4aa88fe9fdc1108c87cdaa7c5fafba81",
       "text_html": "e5460edac5df20aa06c8b846b8bf883ec162e6d604557b154114c2ad0158c038",
       "text_other": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_plain": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
@@ -718,6 +718,7 @@
     "Intentional compatibility change: mail_test_4/file now honors declared windows-1251 like the bytes route. Two UTF-8-looking C3B3 sequences display as Cyrillic characters rather than the old unconditional UTF-8 interpretation; original bytes remain intact.",
     "mail_outlook_1 is a binary MSG container passed to generic EML APIs in this corpus: raw bytes are preserved, body newline/UTF-8 replacement recovery differs. This is not an Outlook conversion test.",
     "Strict header decoding: mail_test_9 contains byte 0x8c invalid for declared gb2312. Subject now retains both original encoded-words and folding with HeaderDecodeDefect and occurrence/part evidence, instead of a lossy UTF-8 fallback. Only mail/partial/headers fingerprints change; MIME and body/attachment hashes remain identical.",
-    "Nested boundary: mail_malformed_1 reuses the boundary of its enclosing multipart for the inner part, which now carries an invalid-boundary-parameter MimeHeaderDefect. Only mail/partial fingerprints change; MIME, body and attachment hashes remain identical."
+    "Nested boundary: mail_malformed_1 reuses the boundary of its enclosing multipart for the inner part, which now carries an invalid-boundary-parameter MimeHeaderDefect. Only mail/partial fingerprints change; MIME, body and attachment hashes remain identical.",
+    "Payload rewrite: the string route of mail_outlook_1, mail_test_4 and mail_test_12 carries non-ASCII text that the email package rewrites as escapes to decode it. A PayloadEncodingDefect now says so; only mail/partial fingerprints change, MIME, body and attachment hashes remain identical."
   ]
 }

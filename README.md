@@ -467,15 +467,18 @@ a surrogate that stands for no octet, which a `str` can carry, is shown as
 `mail.message_as_string`.
 
 A text part (7bit, 8bit or quoted-printable, attachment or body) whose `str`
-holds a surrogate that stands for no octet, or an octet escape next to a
-non-ASCII character, cannot be encoded back to octets by the email package. It
-decodes the text with `raw-unicode-escape`, which turns `\ud800` into the six
-ASCII characters `\ud800`. That value is kept, so it is the same on every
-Python version, and the part now reports `PayloadEncodingDefect`. An
-attachment stays `binary` true: its `payload` is the base64 of the escaped text
-and `write_attachments()` writes that text, since no octet exists for the
-surrogate. A message parsed from bytes is not affected: its octet escapes
-encode back to the wire octets.
+holds a non-ASCII character (`price 100€`, `café`), or a surrogate that stands
+for no octet, cannot be encoded back to octets by the email package. It decodes
+the text with `raw-unicode-escape`, which turns `€` into the six ASCII
+characters `\u20ac` and `\ud800` into the six ASCII characters `\ud800`. That
+value is kept, so it is the same on every Python version, and the part reports
+`PayloadEncodingDefect`: the number of non-ASCII characters and of surrogates
+that are not octets of the wire, and that the email package shows them as an
+escape. An attachment stays `binary` true: its `payload` is the base64 of the
+escaped text and `write_attachments()` writes that text, so its hash differs
+from the one of the same message parsed from bytes, which gives the wire octets
+and no defect. A `str` that is ASCII, or ASCII and octet escapes, is not
+reported: its escapes encode back to the wire octets.
 
 Raw UTF-8 filenames and MIME metadata remain readable without changing the
 original headers or payload. Invalid metadata bytes produce `MimeHeaderDefect`
