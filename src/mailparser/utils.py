@@ -1449,10 +1449,11 @@ class BytesMessage(RecoveringMessage):
         the body lines hold, and re-encodes to the octets of the wire.
         ``mime_boundary()`` still reports the declared value.  Trailing
         white space is stripped as the text path strips it (see
-        ``_without_trailing_space()``).  An octet form that is empty
-        once stripped (``boundary*=utf-8''``) keeps the value of the
-        parent, which is the declared empty boundary the generator must
-        not replace with an invented one.
+        ``_without_trailing_space()``).  A boundary that is empty as text
+        (``boundary*=utf-8''``, ``boundary*=utf-7''+ACA-``) keeps the
+        value of the parent, which is the declared empty boundary the
+        generator must not replace with an invented one, and whose
+        delimiter is ``--`` whatever its octets are.
 
         Args:
             failobj: value returned when the part declares no boundary.
@@ -1461,7 +1462,10 @@ class BytesMessage(RecoveringMessage):
             The boundary, or failobj.
         """
         boundary = super().get_boundary(failobj)
-        if not boundary:
+        if not boundary or boundary == "":
+            # Missing, or declared empty: ``_DeclaredEmptyBoundary`` is
+            # true and equals ``""``. The octets of a boundary that is
+            # empty as text (``utf-7''+ACA-``) are no delimiter of it.
             return boundary
         declared = self.get_param("boundary")
         if isinstance(declared, tuple) and _REPLACEMENT in declared[2]:
@@ -1475,8 +1479,6 @@ class BytesMessage(RecoveringMessage):
         except UnicodeEncodeError:
             return boundary
         octets = _without_trailing_space(octets, declared[0])
-        if not octets:
-            return boundary
         return octets.decode("ascii", "surrogateescape")
 
 

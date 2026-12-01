@@ -87,3 +87,49 @@ def test_empty_charset_reads_latin1_on_both():
 )
 def test_boundary_codec(charset, codec):
     assert boundary_codec(charset) == codec
+
+
+@pytest.mark.parametrize(
+    "declared",
+    [
+        b"boundary*=utf-7''+ACA-",
+        b"boundary*=utf-16''%FF%FE%20%00",
+        b"boundary*=utf-8''",
+        b'boundary=""',
+    ],
+)
+def test_empty_boundary_is_written_as_declared(declared):
+    """A boundary empty as text has the delimiter ``--``, as parsed.
+
+    The octets ``+ACA-`` of the utf-7 form are not a suffix of the
+    re-encoded blank, so they were written as the delimiter while the
+    parse split at ``--``: the part of an attached message was hidden
+    from a reader of the payload (RFC 2046 section 5.1.1).
+    """
+    inner = (
+        b"Content-Type: multipart/mixed; "
+        + declared
+        + b"\r\n\r\n--\r\nContent-Type: application/octet-stream; "
+        b"name=in.exe\r\n\r\nTVo=\r\n------\r\n"
+    )
+    outer = (
+        b"From: a@example.com\r\n"
+        b"Content-Type: multipart/mixed; boundary=O\r\n\r\n--O\r\n"
+        b"Content-Type: message/rfc822\r\n"
+        b"Content-Disposition: attachment; filename=m.eml\r\n\r\n"
+        + inner
+        + b"--O--\r\n"
+    )
+    for mail in (
+        mailparser.parse_from_bytes(outer),
+        mailparser.parse_from_string(outer.decode()),
+    ):
+        payload = next(
+            a["payload"] for a in mail.attachments if a["filename"] == "m.eml"
+        )
+        delimiters = [
+            line for line in payload.splitlines() if line.startswith("--")
+        ]
+        assert delimiters == ["--", "------", "----"]
+        again = mailparser.parse_from_string(payload)
+        assert [a["filename"] for a in again.attachments] == ["in.exe"]

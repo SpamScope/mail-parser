@@ -413,6 +413,8 @@ path: `us-ascii` when no charset is declared, the charset when it is a codec, an
 empty charset, a name outside RFC 2978 section 2.3, punycode and an unknown name.
 `_without_trailing_space()` uses it and never the codec registry directly, which reads `utf-8@`
 as `utf-8`.
+A boundary that is empty as text (`boundary*=utf-7''+ACA-`) is returned as the parent returns it,
+the declared empty boundary, whatever its octets are: its delimiter is `--` on both entry points.
 
 A nested boundary that `--B` or `--B--` matches against the delimiter of an enclosing multipart (the
 inner boundary equals an ancestor's, or an ancestor's plus `--`) ends that ancestor at the first
