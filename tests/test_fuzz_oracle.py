@@ -4,12 +4,17 @@ Every message of ``tests/mails`` is mutated a bounded number of times
 with a handful of structural and byte-level mutators.  Each variant goes
 through ``parse_from_bytes`` and ``parse_from_string`` and must satisfy:
 
-* nothing but a ``MailParserError`` is raised;
+* nothing but a ``MailParserError`` is raised, and never a
+  ``MailParserUnexpectedError``: that net exists so that one bug cannot
+  stop a worker, and a failure that reaches it is outside every unit;
 * no unit failed unexpectedly (``ParserErrorDefect`` is absent): a unit
   that fails is a bug of the parser, reported as defect only so that one
   message cannot stop a worker;
 * ``mail_json`` encodes as UTF-8;
-* ``message_as_string`` is readable or raises a ``MailParserError``.
+* ``message_as_string``, ``mime_tree``, ``headers_json``,
+  ``received_json``, ``get_server_ipaddress()`` and the structure
+  drawing are readable or raise a ``MailParserError`` other than
+  ``MailParserUnexpectedError``.
 
 RFC 5322 section 5: input is hostile, so malformed variants must end in a
 defect or a controlled error, never in a crash or a silent loss.
@@ -21,7 +26,9 @@ from pathlib import Path
 import pytest
 
 import mailparser
-from mailparser.exceptions import MailParserError
+from mailparser.core import MailParser
+from mailparser.exceptions import MailParserError, MailParserUnexpectedError
+from mailparser.structure import render_structure
 
 CORPUS = sorted((Path(__file__).parent / "mails").iterdir())
 VARIANTS = 40
@@ -78,21 +85,35 @@ def variants(text, rng):
         yield f"#{number} " + "+".join(m.__name__ for m in chosen), mutated
 
 
+def controlled(read, label):
+    """Run one read: success or a ``MailParserError`` that is no bug."""
+    try:
+        return read()
+    except MailParserUnexpectedError as error:
+        raise AssertionError((label, "unexpected failure", error)) from error
+    except MailParserError:
+        return None
+
+
 def check(parse, data, label):
     """Apply the oracle to one parse of one variant."""
-    try:
-        mail = parse(data)
-    except MailParserError:
+    mail = controlled(lambda: parse(data), label)
+    if mail is None:
         return
     assert "ParserErrorDefect" not in mail.defects_categories, (
         label,
         mail.parser_error_defects,
     )
     mail.mail_json.encode("utf-8")
-    try:
-        mail.message_as_string
-    except MailParserError:
-        pass
+    for read in (
+        lambda: mail.message_as_string,
+        lambda: mail.mime_tree,
+        lambda: mail.headers_json,
+        lambda: mail.received_json,
+        lambda: mail.get_server_ipaddress("example"),
+        lambda: render_structure(mail),
+    ):
+        controlled(read, label)
 
 
 @pytest.mark.parametrize("path", CORPUS, ids=lambda path: path.name)
@@ -107,3 +128,21 @@ def test_mutated_corpus_obeys_the_failure_contract(path):
         except UnicodeEncodeError:
             continue
         check(mailparser.parse_from_bytes, octets, label + " (bytes)")
+
+
+@pytest.mark.parametrize(
+    "target", ["_build_header_index", "_build_mime_tree", "_make_mail"]
+)
+def test_oracle_fails_on_a_failure_outside_every_unit(monkeypatch, target):
+    """The net of ``MailParserUnexpectedError`` is no pass for the oracle."""
+
+    def boom(self, *args, **kwargs):
+        raise ZeroDivisionError("bug outside any unit")
+
+    monkeypatch.setattr(MailParser, target, boom)
+    with pytest.raises(AssertionError, match="unexpected failure"):
+        check(
+            mailparser.parse_from_string,
+            "Subject: x\r\n\r\nbody\r\n",
+            "demo",
+        )

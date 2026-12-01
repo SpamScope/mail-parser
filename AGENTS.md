@@ -427,7 +427,9 @@ an absent value, a `ParserErrorDefect` and an entry in `parser_error_defects` th
 `_record_parser_error()`, always with the bounded `raw`. Never catch `MailParserError`,
 `RecursionError` or `MemoryError` in either net, and never guard a whole phase: only one unit, so
 that its neighbours survive and no failure is silent. The guard adds no frame per nesting level.
-`tests/test_fuzz_oracle.py` must find no `ParserErrorDefect` on mutations of `tests/mails/`.
+`tests/test_fuzz_oracle.py` must find no `ParserErrorDefect` on mutations of `tests/mails/`, and no
+`MailParserUnexpectedError` (a failure outside every unit) when it reads the parse, `message_as_string`,
+`mime_tree`, `headers_json`, `received_json`, `get_server_ipaddress()` and the structure drawing.
 
 **Defect detection**: During `parse()`, every MIME part is walked and `_append_defects()` records
 RFC violations. `EPILOGUE_DEFECTS` triggers special epilogue extraction to recover hidden payloads
