@@ -37,7 +37,10 @@ from mailparser.const import (
     REGXIP6,
 )
 from mailparser.dates import date_diagnostics, parse_mail_date
-from mailparser.exceptions import MailParserRecursionError
+from mailparser.exceptions import (
+    MailParserRecursionError,
+    MailParserUnexpectedError,
+)
 from mailparser.received import helo_argument_spans
 from mailparser.serialization import (
     SerializationBudget,
@@ -45,8 +48,11 @@ from mailparser.serialization import (
 )
 from mailparser.utils import (
     _CHARSET_ERRORS,
+    PARSER_ERROR_DETAIL_LIMIT,
+    PASS_THROUGH_ERRORS,
     RECOVERING_POLICY,
     RecoveringMessage,
+    UnitGuard,
     _read_params,
     _safe_attachment_filename,
     _safe_remove,
@@ -209,6 +215,87 @@ def _forgets_parameters(function):
     return wrapper
 
 
+def _unexpected_errors_guarded(function):
+    """Keep every failure of a computed value inside ``MailParserError``.
+
+    The values read after ``parse()`` are computed from message content
+    and can raise lazily.  An ``Exception`` that is not part of the
+    documented hierarchy becomes ``MailParserUnexpectedError``, chained
+    to the original; the traceback goes to the log, never to the text.
+    ``MailParserError``, ``RecursionError`` and ``MemoryError`` keep their
+    own handling and pass through.
+
+    Args:
+        function (callable): a method or the getter of a property
+
+    Returns:
+        callable: the function with the net around it
+    """
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except PASS_THROUGH_ERRORS:
+            raise
+        except Exception as exc:
+            raise _unexpected_error(exc, function.__name__) from exc
+
+    return wrapper
+
+
+def _unexpected_error(exc, stage):
+    """Build the ``MailParserUnexpectedError`` for an unexpected exception.
+
+    Args:
+        exc (Exception): the exception that escaped
+        stage (str): what was running, for the message and the log
+
+    Returns:
+        MailParserUnexpectedError: names the class of ``exc`` and a
+        bounded copy of its message
+    """
+    log.error("Unexpected %s in %s", type(exc).__name__, stage, exc_info=exc)
+    detail = literal_text(str(exc)[:PARSER_ERROR_DETAIL_LIMIT])
+    return MailParserUnexpectedError(
+        f"Unexpected {type(exc).__name__} in {stage}: {detail}"
+    )
+
+
+def _content_type_key(content_type):
+    """Return a content type as a key of ``defects`` that encodes as UTF-8.
+
+    A message parsed from a str can hold a lone surrogate in its content
+    type, which would stay in the key and fail ``mail_json.encode()``.
+
+    Args:
+        content_type (str): content type of a part
+
+    Returns:
+        str: the content type with such surrogates made visible
+    """
+    return literal_text(content_type)
+
+
+def _declared_content_type(part):
+    """Return the Content-Type of a part as written, without the policy.
+
+    Args:
+        part (email.message.Message): the part
+
+    Returns:
+        str: the first Content-Type value, empty when there is none
+    """
+    return next(
+        (
+            value
+            for name, value in part.raw_items()
+            if name.lower() == "content-type"
+        ),
+        "",
+    )
+
+
 def _in_sorted_spans(position, spans):
     """Check ordered disjoint spans without rescanning every preceding group.
 
@@ -233,6 +320,7 @@ _RESERVED_MAIL_KEYS = frozenset(
         "date_header_defects",
         "header_decoding_defects",
         "resource_limit_defects",
+        "parser_error_defects",
     }
 )
 
@@ -362,8 +450,12 @@ class MailParser:
         Returns:
             Instance of MailParser.
 
+        Any other ``Exception`` that is not a ``MailParserError`` becomes
+        ``MailParserUnexpectedError``, chained to the original.
+
         Raises:
             MailParserRecursionError: if the message is nested too deeply.
+            MailParserUnexpectedError: for any other unexpected failure.
         """
         try:
             message = build_message()
@@ -373,6 +465,10 @@ class MailParser:
                 "Message nesting too deep to parse "
                 "(possible malicious multipart structure)"
             ) from exc
+        except PASS_THROUGH_ERRORS:
+            raise
+        except Exception as exc:
+            raise _unexpected_error(exc, "parsing") from exc
 
     @classmethod
     def from_file_obj(cls, fp):
@@ -529,6 +625,7 @@ class MailParser:
         self._decoded_headers = {}
         self._header_decoding_defects = []
         self._resource_limit_defects = []
+        self._parser_error_defects = []
         self._mime_tree = None
         self._tree_records = []
         self._structural_parts = 0
@@ -549,9 +646,19 @@ class MailParser:
         for header in sorted(ADDRESSES_HEADERS):
             for occurrence, value in enumerate(raw_values.get(header, [])):
                 diagnostics = []
-                addresses = get_addresses(
-                    value, defects=diagnostics, decode_names=True
-                )
+                addresses = []
+                with UnitGuard(
+                    "address-header",
+                    self._record_parser_error,
+                    header=header,
+                    occurrence=occurrence,
+                    raw=value,
+                ) as unit:
+                    addresses = get_addresses(
+                        value, defects=diagnostics, decode_names=True
+                    )
+                if unit.failed:
+                    diagnostics.clear()
                 if occurrence == 0:
                     self._address_headers[header] = addresses
                 for defect in diagnostics:
@@ -580,13 +687,19 @@ class MailParser:
                 continue
             occurrence = occurrences.get(header, 0)
             occurrences[header] = occurrence + 1
-            result = parse_mail_date(raw)
-            if header == "date" and occurrence == 0:
-                self._date = result.value
-                self._timezone = result.timezone
-            self._date_header_defects.extend(
-                date_diagnostics(result, raw, header, occurrence)
-            )
+            with UnitGuard(
+                "date-header",
+                self._record_parser_error,
+                header=header,
+                occurrence=occurrence,
+                raw=raw,
+            ):
+                result = parse_mail_date(raw)
+                diagnostics = date_diagnostics(result, raw, header, occurrence)
+                if header == "date" and occurrence == 0:
+                    self._date = result.value
+                    self._timezone = result.timezone
+                self._date_header_defects.extend(diagnostics)
         self._received_header_defects = []
         self._received = receiveds_parsing(
             [
@@ -598,6 +711,7 @@ class MailParser:
             else [],
             defects=self._received_header_defects,
             date_defects=self._date_header_defects,
+            on_error=self._record_parser_error,
         )
         if self._received_header_defects:
             self._has_defects = True
@@ -623,6 +737,36 @@ class MailParser:
                     ]
                 }
             )
+
+    def _record_parser_error(self, defect):
+        """Record a unit that failed unexpectedly, as a defect.
+
+        The sink of every ``UnitGuard``: the failure becomes evidence in
+        ``parser_error_defects`` and in the defect metadata, so a unit
+        that vanished is never silent.
+
+        Args:
+            defect (dict): the entry for ``parser_error_defects``
+        """
+        self._parser_error_defects.append(defect)
+        self._has_defects = True
+        self._defects_categories.add("ParserErrorDefect")
+        part = defect["part"]
+        if part is None:
+            where = f"{defect['header']}[{defect['occurrence']}]"
+        else:
+            self._record_part_category(part, "ParserErrorDefect")
+            where = f"part {part}"
+            if defect["header"] is not None:
+                where += f", {defect['header']}[{defect['occurrence']}]"
+        self._defects.append(
+            {
+                "parser-errors": [
+                    f"ParserErrorDefect: {defect['unit']} {where}: "
+                    f"{defect['exception']}"
+                ]
+            }
+        )
 
     def _build_header_index(self):
         """
@@ -727,16 +871,28 @@ class MailParser:
             if header in ADDRESSES_HEADERS:
                 continue
             diagnostics = []
-            source = value
-            if header == "subject":
-                # RFC 5322 2.2.3, plus LF-only local message copies.
-                # Before decoding: encoded newlines are not wire folds.
-                source = re.sub(r"\r?\n(?=[ \t])", "", value)
-            decoded = decode_header_part(source, defects=diagnostics)
-            if source != value and any(d.failed for d in diagnostics):
-                # Failed decoding retains the complete original evidence.
+            with UnitGuard(
+                "header-decoding",
+                self._record_parser_error,
+                header=header,
+                occurrence=occurrence,
+                part=part_index,
+                raw=value,
+            ) as unit:
+                source = value
+                if header == "subject":
+                    # RFC 5322 2.2.3, plus LF-only local message copies.
+                    # Before decoding: encoded newlines are not wire folds.
+                    source = re.sub(r"\r?\n(?=[ \t])", "", value)
+                decoded = decode_header_part(source, defects=diagnostics)
+                if source != value and any(d.failed for d in diagnostics):
+                    # Failed decoding retains the complete original evidence.
+                    diagnostics.clear()
+                    decoded = decode_header_part(value, defects=diagnostics)
+            if unit.failed:
+                # The value as written, never a decoded prefix.
                 diagnostics.clear()
-                decoded = decode_header_part(value, defects=diagnostics)
+                decoded = literal_text(value).strip()
             if part_index == 0:
                 self._decoded_headers.setdefault(header, []).append(decoded)
             for diagnostic in diagnostics:
@@ -779,7 +935,9 @@ class MailParser:
         for e in part.defects:
             defects = f"{e.__class__.__name__}: {e.__doc__}"
             self._record_part_category(part_index, e.__class__.__name__)
-            part_defects.setdefault(part_content_type, []).append(defects)
+            part_defects.setdefault(
+                _content_type_key(part_content_type), []
+            ).append(defects)
             log.debug(f"Added defect {defects!r}")
 
         # Tag mail with defect
@@ -855,6 +1013,8 @@ class MailParser:
             mail["header_decoding_defects"] = self.header_decoding_defects
         if self.resource_limit_defects:
             mail["resource_limit_defects"] = self.resource_limit_defects
+        if self.parser_error_defects:
+            mail["parser_error_defects"] = self.parser_error_defects
 
         # add defects
         mail["has_defects"] = self.has_defects
@@ -905,7 +1065,7 @@ class MailParser:
             self._record_part_category(part_index, "CharsetDecodeDefect")
             self._defects.append(
                 {
-                    part.get_content_type(): [
+                    _content_type_key(part.get_content_type()): [
                         f"CharsetDecodeDefect: part {part_index}, "
                         f"charset {charset!r} failed; {recovery}. "
                         "Original bytes remain in the MIME part."
@@ -989,7 +1149,7 @@ class MailParser:
         self._record_part_category(part_index, "PayloadEncodingDefect")
         self._defects.append(
             {
-                content_type: [
+                _content_type_key(content_type): [
                     f"PayloadEncodingDefect: part {part_index}, {count} "
                     f"surrogate code point(s) are not UTF-8; shown as "
                     f"{shown}. Original bytes remain in the MIME part."
@@ -1143,6 +1303,7 @@ class MailParser:
             )
         return tree
 
+    @_unexpected_errors_guarded
     @_forgets_parameters
     def parse(self):
         """
@@ -1225,227 +1386,26 @@ class MailParser:
         enclosing = _EnclosingBoundaries()
         # walk all mail parts
         for i, (p, inside_attachment) in enumerate(parts):
-            self._decode_part_headers(p, i)
-            metadata, metadata_defects = mime_header_view(p)
-            filename = decode_header_part(
-                mime_filename(metadata, defects=metadata_defects),
-                defects=metadata_defects,
+            outputs = (
+                self._attachments,
+                self._text_plain,
+                self._text_html,
+                self._text_not_managed,
             )
-            charset = mime_charset(metadata, "utf-8", defects=metadata_defects)
-            charset_raw = mime_charset(metadata)
-            record = self._tree_records[i]
-            view = record.view
-            boundary = None
-            if view.get_content_maintype() == "multipart":
-                boundary = mime_boundary(metadata, defects=metadata_defects)
-            if i < self._structural_parts and (
-                boundary is not None or p.is_multipart()
-            ):
-                # The boundary the email package splits on, not the text
-                # shown: the octets of a bytes message stay distinct.
-                clash = enclosing.enter(
-                    i, record.parent, view.get_boundary() if boundary else None
-                )
-                if clash is not None:
-                    metadata_defects.append(
-                        "invalid-boundary-parameter: matches the "
-                        f"delimiter of part {clash}; raw={boundary!r}"
-                    )
-            if i >= self._structural_parts:
-                # The sub-parts of a part rebuilt from the epilogue
-                # are no entries of the tree: they are read as parts
-                # are, and reported on that part.
-                subs = islice(_walk_with_parents(p), 1, None)
-                for number, (sub, _) in enumerate(subs, 1):
-                    sub_metadata, details = mime_header_view(sub)
-                    if sub.get_content_maintype() == "multipart":
-                        mime_boundary(sub_metadata, defects=details)
-                    metadata_defects.extend(
-                        f"sub-part {number}: {detail}" for detail in details
-                    )
-            if metadata_defects:
-                self._has_defects = True
-                self._record_part_category(i, "MimeHeaderDefect")
-                self._defects.append(
-                    {
-                        "mime-headers": [
-                            f"MimeHeaderDefect: part {i}, {detail}"
-                            for detail in metadata_defects
-                        ]
-                    }
-                )
-            if (
-                not p.is_multipart()
-                or ported_string(metadata.get_content_disposition()).lower()
-                == "attachment"
-            ):
-                log.debug(f"Charset {charset!r} part {i!r}")
-                content_disposition = ported_string(
-                    metadata.get_content_disposition()
-                ).lower()
-                log.debug(
-                    f"content-disposition {content_disposition!r} part {i!r}"
-                )
-                content_id = ported_string(metadata.get("content-id"))
-                log.debug(f"content-id {content_id!r} part {i!r}")
-                content_subtype = ported_string(metadata.get_content_subtype())
-                log.debug(f"content subtype {content_subtype!r} part {i!r}")
-                is_inline_body = (
-                    not inside_attachment
-                    and not p.is_multipart()
-                    and content_disposition == "inline"
-                    and view.get_content_type() in ("text/plain", "text/html")
-                )
-
-                is_attachment = False
-                if filename:
-                    is_attachment = True
-                else:
-                    if content_id and content_subtype not in ("html", "plain"):
-                        is_attachment = True
-                        filename = content_id
-                    elif content_subtype in ("rtf"):
-                        is_attachment = True
-                        filename = f"{random_string()}.rtf"
-                    elif content_disposition == "attachment":
-                        is_attachment = True
-                        filename = f"{random_string()}.txt"
-
-                # this is an attachment
-                if is_attachment:
-                    record.roles += ("attachment",)
-                    log.debug(f"Email part {i!r} is an attachment")
-                    log.debug(f"Filename {filename!r} part {i!r}")
-                    binary = False
-                    mail_content_type = ported_string(
-                        metadata.get_content_type()
-                    )
-                    log.debug(
-                        f"Mail content type {mail_content_type!r} part {i!r}"
-                    )
-                    # Strip before comparing, exactly as email's own
-                    # get_payload() does: a trailing space made every
-                    # encoding branch below miss and the raw bytes fall
-                    # through the text path, which drops the non-UTF-8 ones.
-                    transfer_encoding = (
-                        ported_string(
-                            metadata.get("content-transfer-encoding", "")
-                        )
-                        .strip()
-                        .lower()
-                    )
-                    log.debug(
-                        f"Transfer encoding {transfer_encoding!r} part {i!r}"
-                    )
-                    content_disposition = ported_string(
-                        metadata.get("content-disposition")
-                    )
-                    log.debug(
-                        f"content-disposition {content_disposition!r} part "
-                        f"{i!r}"
-                    )
-
-                    if p.is_multipart():
-                        try:
-                            budget.check(p)
-                            chunks = [
-                                as_string_safe(m, budget=budget)
-                                for m in p.get_payload(decode=False)
-                            ]
-                            budget.spend(
-                                characters=sum(len(chunk) for chunk in chunks),
-                            )
-                            payload = "".join(chunks)
-                        except (SerializationLimitError, RecursionError):
-                            self._record_container_limit(i, filename)
-                            continue
-                        binary = False
-                        log.debug(
-                            f"Filename {filename!r} part {i!r} is multipart"
-                        )
-                    elif transfer_encoding == "base64":
-                        payload = raw_payload(view)
-                        if not isinstance(payload, str):
-                            # The declared charset could not be applied, so
-                            # the wire text is not recoverable: re-encode the
-                            # decoded bytes to keep the payload base64.
-                            payload = base64.b64encode(payload).decode("ascii")
-                        binary = True
-                        log.debug(
-                            f"Filename {filename!r} part {i!r} is binary"
-                        )
-                    else:
-                        # Every other encoding — uuencode, quoted-printable,
-                        # 7bit, 8bit, binary — is re-encoded to base64 from
-                        # the decoded bytes.  An attachment is a file, not
-                        # text: reading it back through a charset dropped
-                        # every byte that charset cannot represent (half of a
-                        # binary payload), so the extracted file was neither
-                        # the attachment nor the bytes on the wire, and its
-                        # hash never matched what the recipient received.
-                        self._check_wire_surrogates(view, mail_content_type, i)
-                        octets = view.get_payload(decode=True)
-                        record.size = len(octets)
-                        payload = base64.b64encode(octets).decode("ascii")
-                        binary = True
-                        log.debug(
-                            f"Filename {filename!r} part {i!r} is binary"
-                            f" ({transfer_encoding!r} re-encoded to base64)"
-                        )
-                        transfer_encoding = "base64"
-
-                    payload, encodable = self._utf8_payload(
-                        payload, mail_content_type, i, binary=binary
-                    )
-                    if encodable and not binary:
-                        binary = True
-                        transfer_encoding = "base64"
-
-                    try:
-                        safe_filename = _safe_attachment_filename(filename)
-                    except ValueError:
-                        safe_filename = None
-
-                    record.attachment = len(self._attachments)
-                    self._attachments.append(
-                        {
-                            "filename": filename,
-                            "safe_filename": safe_filename,
-                            "payload": payload,
-                            "binary": binary,
-                            "mail_content_type": mail_content_type,
-                            "content-id": content_id,
-                            "content-disposition": content_disposition,
-                            "charset": charset_raw,
-                            "content_transfer_encoding": transfer_encoding,
-                        }
-                    )
-
-                # Named inline text has both a body and an attachment view.
-                if not is_attachment or is_inline_body:
-                    log.debug(f"Decoding body text for email part {i!r}")
-                    if not is_attachment:
-                        self._check_wire_surrogates(
-                            view, view.get_content_type(), i
-                        )
-                    octets = view.get_payload(decode=True)
-                    record.size = len(octets or b"")
-                    payload = self._decode_body_payload(
-                        view, octets, charset, i
-                    )
-
-                    if payload:
-                        record.roles += ("body",)
-                        subtype = view.get_content_subtype()
-                        if subtype == "html":
-                            self._text_html.append(payload)
-                        elif subtype == "plain":
-                            self._text_plain.append(payload)
-                        else:
-                            log.warning(
-                                f"Email content {subtype!r} not handled"
-                            )
-                            self._text_not_managed.append(payload)
+            sizes = [len(output) for output in outputs]
+            with UnitGuard(
+                "mime-part",
+                self._record_parser_error,
+                part=i,
+                raw=_declared_content_type(p),
+            ) as unit:
+                self._parse_part(i, p, inside_attachment, budget, enclosing)
+            if unit.failed:
+                # The part contributes no attachment and no text.
+                for output, size in zip(outputs, sizes):
+                    del output[size:]
+                self._tree_records[i].attachment = None
+                self._tree_records[i].roles = ()
 
         # Parsed object mail with all parts
         self._mail = self._make_mail()
@@ -1453,6 +1413,228 @@ class MailParser:
         # Parsed object mail with mains parts
         self._mail_partial = self._make_mail(complete=False)
 
+    def _parse_part(self, i, p, inside_attachment, budget, enclosing):
+        """Read one MIME part: its headers, attachment and body text.
+
+        Args:
+            i (int): position of the part in the MIME tree
+            p (email.message.Message): the part
+            inside_attachment (bool): whether an attachment contains it
+            budget (SerializationBudget): work left for containers
+            enclosing (_EnclosingBoundaries): boundaries of the open parts
+        """
+        self._decode_part_headers(p, i)
+        metadata, metadata_defects = mime_header_view(p)
+        filename = decode_header_part(
+            mime_filename(metadata, defects=metadata_defects),
+            defects=metadata_defects,
+        )
+        charset = mime_charset(metadata, "utf-8", defects=metadata_defects)
+        charset_raw = mime_charset(metadata)
+        record = self._tree_records[i]
+        view = record.view
+        boundary = None
+        if view.get_content_maintype() == "multipart":
+            boundary = mime_boundary(metadata, defects=metadata_defects)
+        if i < self._structural_parts and (
+            boundary is not None or p.is_multipart()
+        ):
+            # The boundary the email package splits on, not the text
+            # shown: the octets of a bytes message stay distinct.
+            clash = enclosing.enter(
+                i, record.parent, view.get_boundary() if boundary else None
+            )
+            if clash is not None:
+                metadata_defects.append(
+                    "invalid-boundary-parameter: matches the "
+                    f"delimiter of part {clash}; raw={boundary!r}"
+                )
+        if i >= self._structural_parts:
+            # The sub-parts of a part rebuilt from the epilogue
+            # are no entries of the tree: they are read as parts
+            # are, and reported on that part.
+            subs = islice(_walk_with_parents(p), 1, None)
+            for number, (sub, _) in enumerate(subs, 1):
+                sub_metadata, details = mime_header_view(sub)
+                if sub.get_content_maintype() == "multipart":
+                    mime_boundary(sub_metadata, defects=details)
+                metadata_defects.extend(
+                    f"sub-part {number}: {detail}" for detail in details
+                )
+        if metadata_defects:
+            self._has_defects = True
+            self._record_part_category(i, "MimeHeaderDefect")
+            self._defects.append(
+                {
+                    "mime-headers": [
+                        f"MimeHeaderDefect: part {i}, {detail}"
+                        for detail in metadata_defects
+                    ]
+                }
+            )
+        if (
+            not p.is_multipart()
+            or ported_string(metadata.get_content_disposition()).lower()
+            == "attachment"
+        ):
+            log.debug(f"Charset {charset!r} part {i!r}")
+            content_disposition = ported_string(
+                metadata.get_content_disposition()
+            ).lower()
+            log.debug(
+                f"content-disposition {content_disposition!r} part {i!r}"
+            )
+            content_id = ported_string(metadata.get("content-id"))
+            log.debug(f"content-id {content_id!r} part {i!r}")
+            content_subtype = ported_string(metadata.get_content_subtype())
+            log.debug(f"content subtype {content_subtype!r} part {i!r}")
+            is_inline_body = (
+                not inside_attachment
+                and not p.is_multipart()
+                and content_disposition == "inline"
+                and view.get_content_type() in ("text/plain", "text/html")
+            )
+
+            is_attachment = False
+            if filename:
+                is_attachment = True
+            else:
+                if content_id and content_subtype not in ("html", "plain"):
+                    is_attachment = True
+                    filename = content_id
+                elif content_subtype in ("rtf"):
+                    is_attachment = True
+                    filename = f"{random_string()}.rtf"
+                elif content_disposition == "attachment":
+                    is_attachment = True
+                    filename = f"{random_string()}.txt"
+
+            # this is an attachment
+            if is_attachment:
+                record.roles += ("attachment",)
+                log.debug(f"Email part {i!r} is an attachment")
+                log.debug(f"Filename {filename!r} part {i!r}")
+                binary = False
+                mail_content_type = ported_string(metadata.get_content_type())
+                log.debug(
+                    f"Mail content type {mail_content_type!r} part {i!r}"
+                )
+                # Strip before comparing, exactly as email's own
+                # get_payload() does: a trailing space made every
+                # encoding branch below miss and the raw bytes fall
+                # through the text path, which drops the non-UTF-8 ones.
+                transfer_encoding = (
+                    ported_string(
+                        metadata.get("content-transfer-encoding", "")
+                    )
+                    .strip()
+                    .lower()
+                )
+                log.debug(
+                    f"Transfer encoding {transfer_encoding!r} part {i!r}"
+                )
+                content_disposition = ported_string(
+                    metadata.get("content-disposition")
+                )
+                log.debug(
+                    f"content-disposition {content_disposition!r} part {i!r}"
+                )
+
+                if p.is_multipart():
+                    try:
+                        budget.check(p)
+                        chunks = [
+                            as_string_safe(m, budget=budget)
+                            for m in p.get_payload(decode=False)
+                        ]
+                        budget.spend(
+                            characters=sum(len(chunk) for chunk in chunks),
+                        )
+                        payload = "".join(chunks)
+                    except (SerializationLimitError, RecursionError):
+                        self._record_container_limit(i, filename)
+                        return
+                    binary = False
+                    log.debug(f"Filename {filename!r} part {i!r} is multipart")
+                elif transfer_encoding == "base64":
+                    payload = raw_payload(view)
+                    if not isinstance(payload, str):
+                        # The declared charset could not be applied, so
+                        # the wire text is not recoverable: re-encode the
+                        # decoded bytes to keep the payload base64.
+                        payload = base64.b64encode(payload).decode("ascii")
+                    binary = True
+                    log.debug(f"Filename {filename!r} part {i!r} is binary")
+                else:
+                    # Every other encoding — uuencode, quoted-printable,
+                    # 7bit, 8bit, binary — is re-encoded to base64 from
+                    # the decoded bytes.  An attachment is a file, not
+                    # text: reading it back through a charset dropped
+                    # every byte that charset cannot represent (half of a
+                    # binary payload), so the extracted file was neither
+                    # the attachment nor the bytes on the wire, and its
+                    # hash never matched what the recipient received.
+                    self._check_wire_surrogates(view, mail_content_type, i)
+                    octets = view.get_payload(decode=True)
+                    record.size = len(octets)
+                    payload = base64.b64encode(octets).decode("ascii")
+                    binary = True
+                    log.debug(
+                        f"Filename {filename!r} part {i!r} is binary"
+                        f" ({transfer_encoding!r} re-encoded to base64)"
+                    )
+                    transfer_encoding = "base64"
+
+                payload, encodable = self._utf8_payload(
+                    payload, mail_content_type, i, binary=binary
+                )
+                if encodable and not binary:
+                    binary = True
+                    transfer_encoding = "base64"
+
+                try:
+                    safe_filename = _safe_attachment_filename(filename)
+                except ValueError:
+                    safe_filename = None
+
+                record.attachment = len(self._attachments)
+                self._attachments.append(
+                    {
+                        "filename": filename,
+                        "safe_filename": safe_filename,
+                        "payload": payload,
+                        "binary": binary,
+                        "mail_content_type": mail_content_type,
+                        "content-id": content_id,
+                        "content-disposition": content_disposition,
+                        "charset": charset_raw,
+                        "content_transfer_encoding": transfer_encoding,
+                    }
+                )
+
+            # Named inline text has both a body and an attachment view.
+            if not is_attachment or is_inline_body:
+                log.debug(f"Decoding body text for email part {i!r}")
+                if not is_attachment:
+                    self._check_wire_surrogates(
+                        view, view.get_content_type(), i
+                    )
+                octets = view.get_payload(decode=True)
+                record.size = len(octets or b"")
+                payload = self._decode_body_payload(view, octets, charset, i)
+
+                if payload:
+                    record.roles += ("body",)
+                    subtype = view.get_content_subtype()
+                    if subtype == "html":
+                        self._text_html.append(payload)
+                    elif subtype == "plain":
+                        self._text_plain.append(payload)
+                    else:
+                        log.warning(f"Email content {subtype!r} not handled")
+                        self._text_not_managed.append(payload)
+
+    @_unexpected_errors_guarded
     def get_server_ipaddress(self, trust):
         """
         Return the ip address of sender
@@ -1662,8 +1844,18 @@ class MailParser:
                 f"{type(self).__name__!r} object has no attribute {name!r}"
             )
 
-        name = name.rstrip("_").lower()
+        return self._dynamic_value(name.rstrip("_").lower())
 
+    @_unexpected_errors_guarded
+    def _dynamic_value(self, name):
+        """Resolve a name the caller typed, as ``X``, ``X_json`` or ``X_raw``.
+
+        Args:
+            name (str): attribute name asked for, lowercased
+
+        Returns:
+            the header value, its JSON, or its raw JSON
+        """
         if name.endswith("_json"):
             return json.dumps(getattr(self, name[:-5]), ensure_ascii=False)
 
@@ -1679,6 +1871,7 @@ class MailParser:
         return self._header_value(name.replace("_", "-"))
 
     @property
+    @_unexpected_errors_guarded
     def attachments(self):
         """
         Return a list of all attachments in the mail.
@@ -1692,6 +1885,7 @@ class MailParser:
         return self._attachments
 
     @property
+    @_unexpected_errors_guarded
     def received(self):
         """
         Return a list of all received headers parsed
@@ -1699,6 +1893,7 @@ class MailParser:
         return self._received
 
     @property
+    @_unexpected_errors_guarded
     def received_json(self):
         """
         Return a JSON of all received headers
@@ -1706,6 +1901,7 @@ class MailParser:
         return json.dumps(self.received, ensure_ascii=False, indent=2)
 
     @property
+    @_unexpected_errors_guarded
     def received_raw(self):
         """
         Return a list of all received headers in raw format
@@ -1716,6 +1912,7 @@ class MailParser:
         return output
 
     @property
+    @_unexpected_errors_guarded
     def mime_tree(self):
         """
         Return the MIME tree: one entry per MIME part, in wire order.
@@ -1732,6 +1929,7 @@ class MailParser:
         return self._mime_tree
 
     @property
+    @_unexpected_errors_guarded
     def mime_tree_json(self):
         """
         Return the MIME tree as JSON
@@ -1739,6 +1937,7 @@ class MailParser:
         return json.dumps(self.mime_tree, ensure_ascii=False, indent=2)
 
     @property
+    @_unexpected_errors_guarded
     def body(self):
         """
         Return all text plain and text html parts of mail delimited from string
@@ -1749,6 +1948,7 @@ class MailParser:
         )
 
     @property
+    @_unexpected_errors_guarded
     def headers(self) -> dict:
         """
         Return only the headers as Python object.
@@ -1772,6 +1972,7 @@ class MailParser:
         return {i: self._header_value(i) for i in names.values()}
 
     @property
+    @_unexpected_errors_guarded
     def headers_json(self):
         """
         Return the JSON of headers
@@ -1779,6 +1980,7 @@ class MailParser:
         return json.dumps(self.headers, ensure_ascii=False, indent=2)
 
     @property
+    @_unexpected_errors_guarded
     def text_plain(self):
         """
         Return a list of all text plain parts of email.
@@ -1786,6 +1988,7 @@ class MailParser:
         return self._text_plain
 
     @property
+    @_unexpected_errors_guarded
     def text_html(self):
         """
         Return a list of all text html parts of email.
@@ -1793,6 +1996,7 @@ class MailParser:
         return self._text_html
 
     @property
+    @_unexpected_errors_guarded
     def text_not_managed(self):
         """
         Return a list of all text not managed of email.
@@ -1822,6 +2026,7 @@ class MailParser:
             return json.dumps(self.date.isoformat(), ensure_ascii=False)
 
     @property
+    @_unexpected_errors_guarded
     def mail(self):
         """
         Return the Python object of mail parsed
@@ -1829,6 +2034,7 @@ class MailParser:
         return self._mail
 
     @property
+    @_unexpected_errors_guarded
     def mail_json(self):
         """
         Return the JSON of mail parsed
@@ -1838,6 +2044,7 @@ class MailParser:
         return json.dumps(self.mail, ensure_ascii=False, indent=2)
 
     @property
+    @_unexpected_errors_guarded
     def mail_partial(self):
         """
         Return the Python object of mail parsed
@@ -1846,6 +2053,7 @@ class MailParser:
         return self._mail_partial
 
     @property
+    @_unexpected_errors_guarded
     def mail_partial_json(self):
         """
         Return the JSON of mail parsed partial
@@ -1895,6 +2103,20 @@ class MailParser:
         return self._resource_limit_defects
 
     @property
+    def parser_error_defects(self):
+        """Return the units that failed unexpectedly, with their raw text.
+
+        A header occurrence, a Received hop or a MIME part that raised an
+        exception the parser did not expect is absent from the parsed
+        values; its neighbours are intact.  Each entry names the ``unit``,
+        the ``header``, ``occurrence`` and ``part`` that apply (otherwise
+        None), the bounded ``raw`` text with ``truncated``, the class of
+        the ``exception`` and a bounded ``detail``.  ``recovered`` is
+        always False.
+        """
+        return self._parser_error_defects
+
+    @property
     def defects(self):
         """
         The defects property contains a list of
@@ -1924,6 +2146,7 @@ class MailParser:
         return self._message
 
     @property
+    @_unexpected_errors_guarded
     @_forgets_parameters
     def message_as_string(self):
         """

@@ -379,6 +379,21 @@ Only concession: `from [ip] (helo=x)` (Exim/CommuniGate), accepted when there is
 candidate and the marker is in a group. Keep marker recognition inside the structural scanner; do not reintroduce regex
 lookbehind patches for each new HELO layout.
 
+**Unexpected-exception nets**: two nets keep an unexpected exception from leaving the documented
+hierarchy (CWE-248). The outer net turns any `Exception` that is not a `MailParserError` into
+`MailParserUnexpectedError`, chained with `from`, with the class name and a message bounded to
+200 characters (never the traceback, which goes to `log.error`): `_parse_guarded()`, and
+`_unexpected_errors_guarded()` on `parse()`, `get_server_ipaddress()`, `_dynamic_value()` (the
+body of `__getattr__`, after the name check, so `AttributeError` for a private name stays) and the
+computed properties. The inner net is `utils.UnitGuard`, one context manager used for every unit:
+one address header occurrence, one Date occurrence, one Received header (`receiveds_parsing()`
+takes `on_error`), one header value to decode, one MIME part (`_parse_part()`). A failed unit gives
+an absent value, a `ParserErrorDefect` and an entry in `parser_error_defects` through
+`_record_parser_error()`, always with the bounded `raw`. Never catch `MailParserError`,
+`RecursionError` or `MemoryError` in either net, and never guard a whole phase: only one unit, so
+that its neighbours survive and no failure is silent. The guard adds no frame per nesting level.
+`tests/test_fuzz_oracle.py` must find no `ParserErrorDefect` on mutations of `tests/mails/`.
+
 **Defect detection**: During `parse()`, every MIME part is walked and `_append_defects()` records
 RFC violations. `EPILOGUE_DEFECTS` triggers special epilogue extraction to recover hidden payloads
 in malformed boundaries.

@@ -19,6 +19,7 @@ limitations under the License.
 from __future__ import annotations
 
 import base64
+import binascii
 import contextlib
 import contextvars
 import email
@@ -412,6 +413,103 @@ def literal_text(value):
         # A caller parsing a str can supply surrogates that are not octets.
         return text.encode("utf-8", "backslashreplace").decode("utf-8")
     return octets.decode("utf-8", "backslashreplace")
+
+
+# Bounds of the text a failed unit reports: the raw value and the
+# exception message are both chosen by the sender.
+PARSER_ERROR_RAW_LIMIT = 1024
+PARSER_ERROR_DETAIL_LIMIT = 200
+# A failure that is a decision of the parser, not a bug confined to one
+# unit: the hierarchy, the stack and the memory keep their own handling.
+PASS_THROUGH_ERRORS = (MailParserError, RecursionError, MemoryError)
+
+
+class UnitGuard:
+    """Context manager that turns an unexpected failure into a defect.
+
+    One guard covers one unit of the message: a header occurrence, a
+    Received hop, a MIME part.  An ``Exception`` raised inside it is
+    logged with its traceback, reported to ``sink`` as a defect dict and
+    swallowed, so the neighbouring units still parse.  ``MailParserError``,
+    ``RecursionError`` and ``MemoryError`` are never caught, and neither
+    is anything that is not an ``Exception``.
+
+    Attributes:
+        failed (bool): whether the unit raised and was swallowed
+    """
+
+    def __init__(
+        self, unit, sink, *, header=None, occurrence=None, part=None, raw=""
+    ):
+        """Describe the unit.
+
+        Args:
+            unit (str): kind of unit, such as ``"address-header"``
+            sink (callable): receives the defect dict of a failure; None
+                disables the guard and every exception propagates
+            header (str): lowercased header name, when the unit has one
+            occurrence (int): zero-based occurrence of the header
+            part (int): index of the MIME part, when the unit has one
+            raw (str): wire text of the unit, kept as evidence
+        """
+        self.unit = unit
+        self.sink = sink
+        self.header = header
+        self.occurrence = occurrence
+        self.part = part
+        self.raw = raw
+        self.failed = False
+
+    def __enter__(self):
+        """Start guarding the unit."""
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        """Report an unexpected failure and swallow it.
+
+        Returns:
+            bool: True when the exception was reported and swallowed
+        """
+        if (
+            self.sink is None
+            or exc is None
+            or not isinstance(exc, Exception)
+            or isinstance(exc, PASS_THROUGH_ERRORS)
+        ):
+            return False
+        self.failed = True
+        # The raw value is attacker-sized: it goes to the defect, never
+        # to the log.
+        log.error(
+            "Unexpected %s in unit %s (header %r, occurrence %r, part %r)",
+            exc_type.__name__,
+            self.unit,
+            self.header,
+            self.occurrence,
+            self.part,
+            exc_info=(exc_type, exc, traceback),
+        )
+        text = str(self.raw)
+        truncated = len(text) > PARSER_ERROR_RAW_LIMIT
+        self.sink(
+            {
+                "reason": "unexpected-parser-error",
+                "unit": self.unit,
+                "header": self.header,
+                "occurrence": self.occurrence,
+                "part": self.part,
+                "raw": literal_text(text[:PARSER_ERROR_RAW_LIMIT])[
+                    :PARSER_ERROR_RAW_LIMIT
+                ],
+                "truncated": truncated,
+                "recovered": False,
+                "exception": exc_type.__name__,
+                "detail": literal_text(str(exc)[:PARSER_ERROR_DETAIL_LIMIT])[
+                    :PARSER_ERROR_DETAIL_LIMIT
+                ],
+            }
+        )
+        return True
 
 
 def decode_header_part(header, *, defects=None):
@@ -927,6 +1025,17 @@ class RecoveringMessage(Message):
                 )
             )
             return copy.get_payload(i, decode)
+        except binascii.Error:  # pragma: no cover - Python 3.9, 3.10
+            payload = self._payload  # type: ignore[attr-defined]
+            if i is not None or not decode or not isinstance(payload, str):
+                raise
+            # ``uu.decode()`` raises this for an illegal character, which
+            # ``Message`` does not catch before 3.11. Later releases return
+            # the body as it is, as for a ``uu.Error``.
+            try:
+                return payload.encode("ascii", "surrogateescape")
+            except UnicodeEncodeError:
+                return payload.encode("raw-unicode-escape")
         except TypeError:
             if i is not None or decode:
                 raise
@@ -1528,7 +1637,9 @@ def parse_received(received, *, defects=None):
     return values_by_clause
 
 
-def receiveds_parsing(receiveds, *, defects=None, date_defects=None):
+def receiveds_parsing(
+    receiveds, *, defects=None, date_defects=None, on_error=None
+):
     """
     This function parses the receiveds headers.
 
@@ -1536,6 +1647,9 @@ def receiveds_parsing(receiveds, *, defects=None, date_defects=None):
         receiveds (list): list of raw receiveds headers
         defects (list): optional destination for occurrence diagnostics.
         date_defects (list): optional destination for timestamp diagnostics.
+        on_error (callable): receives the defect dict of a header that
+            failed unexpectedly; that hop is kept as its raw text and the
+            others are parsed as usual. Without it the failure propagates.
 
     Returns:
         a list of parsed receiveds headers with first hop in first position
@@ -1552,33 +1666,46 @@ def receiveds_parsing(receiveds, *, defects=None, date_defects=None):
         raw_evidence = received.encode("utf-8", "backslashreplace").decode(
             "utf-8"
         )
-        try:
-            # BytesParser stores raw octets using surrogateescape. Decode
-            # valid UTF-8 for display, retaining malformed octets losslessly.
-            value = received.encode("utf-8", "surrogateescape").decode(
-                "utf-8", "surrogateescape"
-            )
-        except UnicodeEncodeError:
-            value = received
-        try:
-            values_by_clause = parse_received(value, defects=diagnostics)
-        except MailParserReceivedParsingError as error:
-            # Preserve original folding and delimiters, not normalized text.
-            parsed.append({"raw": raw_evidence})
-            reason = str(error)
-            # Unrecognized but balanced obsolete trace tokens are not
-            # necessarily invalid (RFC 5322 section 4.5.7).
-            if not reason.startswith("Unable to match any clauses"):
-                diagnostics.append({"reason": reason, "recovered": False})
-        else:
-            parsed.append(
-                {
+        value = received
+        hop = {"raw": raw_evidence}
+        with UnitGuard(
+            "received-header",
+            on_error,
+            header="received",
+            occurrence=idx,
+            raw=received,
+        ) as unit:
+            try:
+                # BytesParser stores raw octets using surrogateescape.
+                # Decode valid UTF-8 for display, retaining malformed
+                # octets losslessly.
+                value = received.encode("utf-8", "surrogateescape").decode(
+                    "utf-8", "surrogateescape"
+                )
+            except UnicodeEncodeError:
+                pass
+            try:
+                values_by_clause = parse_received(value, defects=diagnostics)
+            except MailParserReceivedParsingError as error:
+                # Preserve original folding and delimiters, not
+                # normalized text.
+                reason = str(error)
+                # Unrecognized but balanced obsolete trace tokens are not
+                # necessarily invalid (RFC 5322 section 4.5.7).
+                if not reason.startswith("Unable to match any clauses"):
+                    diagnostics.append({"reason": reason, "recovered": False})
+            else:
+                hop = {
                     key: item.encode("utf-8", "backslashreplace").decode(
                         "utf-8"
                     )
                     for key, item in values_by_clause.items()
                 }
-            )
+        if unit.failed:
+            # Only the unit's own evidence survives: the raw hop.
+            hop = {"raw": raw_evidence}
+            diagnostics.clear()
+        parsed.append(hop)
         if any(0xD800 <= ord(char) <= 0xDFFF for char in value):
             diagnostics.append(
                 {

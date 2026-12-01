@@ -24,6 +24,7 @@ __all__ = (
     "MailParserPathError",
     "MailParserReceivedParsingError",
     "MailParserRecursionError",
+    "MailParserUnexpectedError",
 )
 
 
@@ -92,6 +93,20 @@ class MailParserRecursionError(MailParserError):
     The generator behind ``message_as_string`` recurses more per nesting
     level than the parser, so a message that parsed can still raise this
     error when it is flattened.
+    """
+
+    pass
+
+
+class MailParserUnexpectedError(MailParserError):
+    """
+    Raised when an unexpected exception escapes the parser on one message.
+
+    A stdlib or parser bug triggered by a crafted message must not leave
+    the documented exception hierarchy.  The original exception is the
+    ``__cause__``; the text names its class and carries a bounded copy of
+    its message, never a traceback.  It is the parser reporting a failure
+    it could not interpret: file a public issue with the message.
     """
 
     pass
