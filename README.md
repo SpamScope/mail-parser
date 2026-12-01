@@ -1195,6 +1195,14 @@ options:
 It takes as input a raw mail and generates a parsed object.
 ```
 
+Text taken from the headers reaches the terminal escaped: `-u` shows a control
+character, an ANSI escape, a bidirectional override or a zero-width character
+as `\x1b`, `\u202e` and the like (a backslash is doubled), as `-st` does but
+in full, and the JSON options write the same characters as `\uXXXX`, which
+parses to the same value. `-b` prints the body as the message has it, since
+it is the content the analyst asked for: pipe it to `cat -v` when the source
+is not trusted.
+
 ## Examples
 
 Parse an email file and output as formatted JSON:

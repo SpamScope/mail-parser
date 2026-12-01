@@ -24,10 +24,12 @@ and is printed on an analyst's terminal: an ANSI escape in a file name can
 erase the line above it, and a right-to-left override can reorder it.
 """
 
+import json
 import re
 import unicodedata
 from collections import namedtuple
 from functools import partial
+from typing import Optional
 
 from mailparser.const import ADDRESSES_HEADERS
 from mailparser.utils import literal_text
@@ -113,7 +115,20 @@ def _escape(char):
     return f"\\U{code:08x}"
 
 
-def _visible(value, limit=_FIELD_LIMIT, *, ascii_only, ellipsis):
+def _hidden(char):
+    """Return whether a terminal or a reader does not see ``char``."""
+    return (
+        char in _INVISIBLE or unicodedata.category(char) in _HIDDEN_CATEGORIES
+    )
+
+
+def _visible(
+    value,
+    limit: Optional[int] = _FIELD_LIMIT,
+    *,
+    ascii_only,
+    ellipsis,
+):
     """Make message text safe and bounded for display.
 
     Hidden characters become visible escapes and a backslash is doubled,
@@ -123,7 +138,8 @@ def _visible(value, limit=_FIELD_LIMIT, *, ascii_only, ellipsis):
 
     Args:
         value: text taken from the message
-        limit (int): maximum number of columns kept
+        limit (int): maximum number of columns kept, or None for no
+            limit: the cost then grows with the length of the value
         ascii_only (bool): also escape every non-ASCII character
         ellipsis (str): mark appended to a value that was cut
 
@@ -132,28 +148,70 @@ def _visible(value, limit=_FIELD_LIMIT, *, ascii_only, ellipsis):
     """
     pieces = []
     length = 0
-    # A column consumes at most three characters (a fold and its white
-    # space), so this prefix is enough to fill the limit and overflow it.
-    prefix = str(value)[: 3 * (limit + 1)]
-    for char in _FOLD.sub("", prefix).replace("\t", " "):
+    value = str(value)
+    if limit is not None:
+        # A column consumes at most three characters (a fold and its
+        # white space), so this prefix is enough to fill the limit and
+        # overflow it.
+        value = value[: 3 * (limit + 1)]
+    for char in _FOLD.sub("", value).replace("\t", " "):
         if char == "\\":
             piece = "\\\\"
         elif " " <= char <= "~":
             piece = char
-        elif (
-            ascii_only
-            or char in _INVISIBLE
-            or unicodedata.category(char) in _HIDDEN_CATEGORIES
-        ):
+        elif ascii_only or _hidden(char):
             piece = _escape(char)
         else:
             piece = char
-        if length + len(piece) > limit:
+        if limit is not None and length + len(piece) > limit:
             pieces.append(ellipsis)
             break
         pieces.append(piece)
         length += len(piece)
     return "".join(pieces)
+
+
+def printable_text(value):
+    """Return message text as the command line prints it, in full.
+
+    The escaping is that of the drawing, without its column limit.
+
+    Args:
+        value: text taken from the message
+
+    Returns:
+        str: the text with every hidden character as a visible escape
+    """
+    return _visible(value, None, ascii_only=False, ellipsis="")
+
+
+_NOT_PRINTABLE_ASCII = re.compile(r"[^ -~\n]")
+
+
+def printable_json(document):
+    """Return a JSON document that is safe to print, and the same data.
+
+    ``json.dumps(ensure_ascii=False)`` escapes the control characters
+    below U+0020, but not U+007F, the C1 controls (U+009B is a CSI for
+    some terminals), the bidirectional and zero-width characters, nor a
+    line separator.  Each of them becomes the ``\\uXXXX`` escape JSON
+    defines, so parsing the output gives the original values.  The
+    newlines of the layout stay.
+
+    Args:
+        document (str): JSON text
+
+    Returns:
+        str: the document with no hidden character left in a string
+    """
+    return _NOT_PRINTABLE_ASCII.sub(
+        lambda match: (
+            json.dumps(match.group())[1:-1]
+            if _hidden(match.group())
+            else match.group()
+        ),
+        document,
+    )
 
 
 def _size(octets):

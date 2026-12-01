@@ -192,7 +192,9 @@ charset can hold lone surrogates (`mime_boundary()`). Reading the tree must not 
 message (`_decoded_size()` discards the defects decoding adds). In `structure.py`
 every value taken from the message reaches the output only through `_visible()`, which escapes
 control, ANSI, bidirectional and zero-width characters and stops at a column limit; never format
-message text into the drawing directly. A warning mark means a recorded defect, never a heuristic.
+message text into the drawing directly. The command line prints header text through `structure.printable_text()` (the same
+escaping, no column limit) and JSON through `printable_json()` (`\uXXXX` escapes, same data); only
+the body asked for with `-b` is printed as it is. A warning mark means a recorded defect, never a heuristic.
 
 Every attachment `payload` must encode as UTF-8, whether the message was parsed from a str or
 from bytes. `MailParser._utf8_payload()` makes the one check, a single `encode("utf-8")` that

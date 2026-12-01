@@ -2279,7 +2279,16 @@ def decode_base64_payload(payload):
     return base64.b64decode(data + b"=" * (-len(data) % 4))
 
 
-def print_attachments(attachments, flag_hash):  # pragma: no cover
+def print_attachments(
+    attachments, flag_hash, emit=safe_print
+):  # pragma: no cover
+    """Print each attachment as JSON, with its hashes when asked.
+
+    Args:
+        attachments (list): attachments as returned by MailParser
+        flag_hash (bool): add the fingerprints of each payload
+        emit: function that prints one JSON document
+    """
     if flag_hash:
         for i in attachments:
             if i.get("content_transfer_encoding") == "base64":
@@ -2292,7 +2301,7 @@ def print_attachments(attachments, flag_hash):  # pragma: no cover
             )
 
     for i in attachments:
-        safe_print(json.dumps(i, ensure_ascii=False, indent=4))
+        emit(json.dumps(i, ensure_ascii=False, indent=4))
 
 
 def write_attachments(attachments, base_path):  # pragma: no cover
