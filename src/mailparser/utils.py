@@ -354,12 +354,11 @@ def _encoded_word_flaws(source):
     for match in _SPACED_ENCODED_WORD_RE.finditer(source):
         if has_spaced_encoded_text(match):
             flaws.setdefault("invalid-encoded-word", match.group())
-        elif not is_delimited(
+        elif "undelimited-encoded-word" not in flaws and not is_delimited(
             source, match.start(), match.end(), comment=True, quoted=True
         ):
-            flaws.setdefault(
-                "undelimited-encoded-word",
-                _glued_span(source, match.start(), match.end()),
+            flaws["undelimited-encoded-word"] = _glued_span(
+                source, match.start(), match.end()
             )
     return flaws
 
