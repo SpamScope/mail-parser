@@ -94,7 +94,15 @@ class _PartRecord:
     and most callers never read the tree.
     """
 
-    __slots__ = ("part", "view", "parent", "roles", "attachment", "size")
+    __slots__ = (
+        "part",
+        "view",
+        "parent",
+        "roles",
+        "attachment",
+        "size",
+        "failed",
+    )
 
     def __init__(self, part, parent):
         self.part = part
@@ -105,6 +113,9 @@ class _PartRecord:
         self.roles = ()
         self.attachment = None
         self.size = None
+        # True when the first walk of ``parse()`` failed on the part: it
+        # is reported there and its parsing is skipped.
+        self.failed = False
 
 
 def _walk_with_parents(message):
@@ -1353,24 +1364,36 @@ class MailParser:
 
         # walk all mail parts to search defects
         for p, parent in _walk_with_parents(self.message):
+            index = len(parts)
             record = _PartRecord(p, parent)
-            part_content_type = record.view.get_content_type()
-            self._append_defects(p, part_content_type, len(parts))
             inside_attachment = p in attachment_descendants
             parts.append((p, inside_attachment))
             self._tree_records.append(record)
             serialization_parts.append(p)
-            if p.is_multipart():
-                disposition = record.view.get_content_disposition()
-                # RFC 2183 section 2.9 applies disposition to the entire
-                # container. Do not newly expose named inline children of
-                # attached, unknown-disposition or filename-only containers.
-                blocks_inline = disposition not in (None, "inline") or (
-                    disposition != "inline"
-                    and bool(mime_filename(record.view))
-                )
-                if inside_attachment or blocks_inline:
-                    attachment_descendants.update(p.get_payload())
+            with UnitGuard(
+                "mime-part",
+                self._record_parser_error,
+                part=index,
+                raw=_declared_content_type(p),
+            ) as unit:
+                self._append_defects(p, record.view.get_content_type(), index)
+                if p.is_multipart():
+                    disposition = record.view.get_content_disposition()
+                    # RFC 2183 section 2.9 applies disposition to the
+                    # entire container. Do not newly expose named inline
+                    # children of attached, unknown-disposition or
+                    # filename-only containers.
+                    blocks_inline = disposition not in (None, "inline") or (
+                        disposition != "inline"
+                        and bool(mime_filename(record.view))
+                    )
+                    if inside_attachment or blocks_inline:
+                        attachment_descendants.update(p.get_payload())
+            record.failed = unit.failed
+            if unit.failed and p.is_multipart():
+                # Its disposition is unknown: fail closed, as a container
+                # that blocks inline children does.
+                attachment_descendants.update(p.get_payload())
 
         self._structural_parts = len(parts)
 
@@ -1390,19 +1413,27 @@ class MailParser:
                 )
 
             if epilogue is not None:
-                try:
+                # The hidden part is evidence: a failure of the recovery
+                # is a defect of the root, never a silent loss.  A part
+                # nested too deep for the stack ends the parse as any
+                # nesting that is too deep (MailParserRecursionError).
+                with UnitGuard(
+                    "epilogue-recovery",
+                    self._record_parser_error,
+                    part=0,
+                    raw=epilogue,
+                ):
                     p = email.message_from_string(
                         epilogue,
                         _class=RecoveringMessage,
                         policy=RECOVERING_POLICY,
                     )
+                    walked = list(p.walk())
                     # Recovered epilogues lack reliable nesting context;
                     # retain their existing extraction behavior.
                     parts.append((p, True))
                     self._tree_records.append(_PartRecord(p, 0))
-                    serialization_parts.extend(p.walk())
-                except Exception:
-                    log.error("Failed to get epilogue part. Check raw mail.")
+                    serialization_parts.extend(walked)
 
         budget = SerializationBudget(serialization_parts)
         enclosing = _EnclosingBoundaries()
@@ -1416,6 +1447,8 @@ class MailParser:
             )
             sizes = [len(output) for output in outputs]
             clash = self._enter_enclosing(i, p, enclosing)
+            if self._tree_records[i].failed:
+                continue
             with UnitGuard(
                 "mime-part",
                 self._record_parser_error,

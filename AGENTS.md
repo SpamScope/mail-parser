@@ -388,8 +388,14 @@ hierarchy (CWE-248). The outer net turns any `Exception` that is not a `MailPars
 `_unexpected_errors_guarded()` on `parse()`, `get_server_ipaddress()`, `_dynamic_value()` (the
 body of `__getattr__`, after the name check, so `AttributeError` for a private name stays) and the
 computed properties. The inner net is `utils.UnitGuard`, one context manager used for every unit:
-one address header occurrence, one Date occurrence, one Received header (`receiveds_parsing()`
-takes `on_error`), one header value to decode, one MIME part (`_parse_part()`). A failed unit gives
+one address header occurrence, one Date occurrence, one Received header and the date of one hop
+(`receiveds_parsing()` and `receiveds_format()` take `on_error`), one header value to decode, one
+MIME part (the first walk of `parse()`, which marks `_PartRecord.failed` so the second walk skips
+it, and `_parse_part()`), and the epilogue recovery (`epilogue-recovery`, part 0: it builds the
+part first and appends it only when the whole unit succeeded). A `RecursionError` inside the
+recovery ends the parse as `MailParserRecursionError`, like any nesting too deep. The walk of
+`_EnclosingBoundaries` (`_enter_enclosing()`) runs outside the guarded unit, so a failed container
+cannot desynchronise it. A failed unit gives
 an absent value, a `ParserErrorDefect` and an entry in `parser_error_defects` through
 `_record_parser_error()`, always with the bounded `raw`. Never catch `MailParserError`,
 `RecursionError` or `MemoryError` in either net, and never guard a whole phase: only one unit, so

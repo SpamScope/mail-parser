@@ -722,3 +722,181 @@ class TestEnclosingWalk:
             # The clash is reported on part 2, which parses.
             assert self.CLASH in self._mime_headers(mail)
         assert mail.text_plain == reference.text_plain[: len(mail.text_plain)]
+
+
+class TestEpilogueRecovery:
+    """The recovery of a part hidden in the epilogue is one unit."""
+
+    RAW = (
+        "From: a@b.example\n"
+        "Content-Type: multipart/mixed; boundary=A\n\n"
+        "--A\nContent-Type: text/plain\n\nvisible\n"
+        "--A\nContent-Type: multipart/alternative; boundary=B\n\n"
+        "x\n--A--\n"
+        "--A\nContent-Type: application/octet-stream\n"
+        'Content-Disposition: attachment; filename="hidden.bin"\n\n'
+        "payload\n--A--\n"
+    )
+
+    @staticmethod
+    def _failing(monkeypatch, error):
+        """Make the build of the recovered part, not of the message, fail."""
+        original = core.email.message_from_string
+        calls = []
+
+        def wrapper(text, *args, **kwargs):
+            calls.append(text)
+            if len(calls) > 1:
+                raise error
+            return original(text, *args, **kwargs)
+
+        monkeypatch.setattr(core.email, "message_from_string", wrapper)
+
+    def test_recovery_still_finds_the_hidden_part(self):
+        mail = mailparser.parse_from_string(self.RAW)
+        assert [a["filename"] for a in mail.attachments] == ["hidden.bin"]
+        assert mail.parser_error_defects == []
+
+    def test_failure_is_a_defect_and_the_rest_is_kept(self, monkeypatch):
+        self._failing(monkeypatch, ZeroDivisionError("boom"))
+        mail = mailparser.parse_from_string(self.RAW)
+        assert mail.text_plain == ["visible"]
+        assert mail.attachments == []
+        (entry,) = mail.parser_error_defects
+        assert entry["unit"] == "epilogue-recovery"
+        assert entry["part"] == 0
+        assert entry["exception"] == "ZeroDivisionError"
+        assert 'filename="hidden.bin"' in entry["raw"]
+        assert len(mail.mime_tree) == 3
+        assert mail.mime_tree[0]["defects"].count("ParserErrorDefect") == 1
+        assert mail.has_defects is True
+        assert {
+            "parser-errors": [
+                "ParserErrorDefect: epilogue-recovery part 0: "
+                "ZeroDivisionError"
+            ]
+        } in mail.defects
+
+    def test_raw_is_bounded(self, monkeypatch):
+        self._failing(monkeypatch, ZeroDivisionError("boom"))
+        raw = self.RAW.replace("payload", "x" * 5000)
+        (entry,) = mailparser.parse_from_string(raw).parser_error_defects
+        assert len(entry["raw"]) <= utils.PARSER_ERROR_RAW_LIMIT
+        assert entry["truncated"] is True
+
+    def test_too_deep_part_ends_the_parse(self, monkeypatch):
+        """Nesting too deep fails the parse here as it does anywhere."""
+        self._failing(monkeypatch, RecursionError("deep"))
+        with pytest.raises(MailParserRecursionError):
+            mailparser.parse_from_string(self.RAW)
+
+    def test_memory_error_propagates(self, monkeypatch):
+        self._failing(monkeypatch, MemoryError())
+        with pytest.raises(MemoryError):
+            mailparser.parse_from_string(self.RAW)
+
+    def test_mail_parser_error_propagates(self, monkeypatch):
+        self._failing(monkeypatch, MailParserError("stop"))
+        with pytest.raises(MailParserError, match="stop"):
+            mailparser.parse_from_string(self.RAW)
+
+
+class TestFirstWalk:
+    """One part that fails in the first walk is one unit, not the parse."""
+
+    def test_failed_part_is_reported_and_skipped(self, monkeypatch):
+        original = MailParser._append_defects
+
+        def wrapper(self, part, content_type, index):
+            if index == 2:
+                raise ZeroDivisionError("boom")
+            return original(self, part, content_type, index)
+
+        monkeypatch.setattr(MailParser, "_append_defects", wrapper)
+        mail = mailparser.parse_from_string(MULTIPART)
+        assert mail.text_plain == ["first text"]
+        assert mail.text_html == ["<p>last</p>"]
+        assert [a["filename"] for a in mail.attachments] == [
+            "poison.bin",
+            "good.bin",
+        ]
+        entries = mail.parser_error_defects
+        assert entries == [defect("mime-part", part=2, raw="text/plain")]
+        tree = mail.mime_tree
+        assert len(tree) == 6
+        assert tree[2]["defects"] == ["ParserErrorDefect"]
+        assert tree[2]["roles"] == []
+        assert tree[1]["defects"] == []
+        assert_reported(
+            mail,
+            entries,
+            ["ParserErrorDefect: mime-part part 2: ZeroDivisionError"],
+        )
+
+    def test_failed_container_blocks_inline_children(self, monkeypatch):
+        raw = (
+            "From: a@x.example\r\n"
+            "Content-Type: multipart/mixed; boundary=O\r\n\r\n"
+            "--O\r\nContent-Type: multipart/mixed; boundary=I\r\n"
+            "Content-Disposition: attachment\r\n\r\n"
+            "--I\r\nContent-Type: text/plain\r\n"
+            'Content-Disposition: inline; filename="n.txt"\r\n\r\n'
+            "inner\r\n--I--\r\n"
+            "--O--\r\n"
+        )
+        original = MailParser._append_defects
+
+        def wrapper(self, part, content_type, index):
+            if index == 1:
+                raise ZeroDivisionError("boom")
+            return original(self, part, content_type, index)
+
+        reference = mailparser.parse_from_string(raw)
+        monkeypatch.setattr(MailParser, "_append_defects", wrapper)
+        mail = mailparser.parse_from_string(raw)
+        # The container is lost with its own attachment, and its named
+        # inline child is not newly exposed as body text.
+        assert reference.text_plain == []
+        assert mail.text_plain == []
+        assert [a["filename"] for a in mail.attachments] == ["n.txt"]
+        assert [d["part"] for d in mail.parser_error_defects] == [1]
+
+
+class TestReceivedDate:
+    """The date of one hop is a unit of the Received header."""
+
+    def test_failed_date_keeps_the_hop_as_raw_text(self, monkeypatch):
+        original = utils.parse_mail_date
+
+        def wrapper(value, *args, **kwargs):
+            if "09:00:00" in value:
+                raise ZeroDivisionError("boom")
+            return original(value, *args, **kwargs)
+
+        monkeypatch.setattr(utils, "parse_mail_date", wrapper)
+        mail = mailparser.parse_from_string(RAW)
+        first, second = mail.received
+        # The header written first on the wire is the last hop.
+        assert first["hop"] == 1
+        assert first["raw"].startswith("from b.example")
+        assert set(first) == {"raw", "hop", "delay"}
+        assert second["hop"] == 2
+        assert second["date_utc"] == "2024-01-01T10:00:00+00:00"
+        assert second["from"] == "a.example (a.example [192.0.2.1])"
+        entries = mail.parser_error_defects
+        assert entries == [
+            defect(
+                "received-header",
+                header="received",
+                occurrence=1,
+                raw=first["raw"],
+            )
+        ]
+        assert_reported(
+            mail,
+            entries,
+            [
+                "ParserErrorDefect: received-header received[1]: "
+                "ZeroDivisionError"
+            ],
+        )

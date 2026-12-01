@@ -718,20 +718,27 @@ not that the original input was valid; ambiguous address candidates remain
 evidence rather than selected mailboxes, and valid neighbours remain available.
 A failure that is confined to one unit of the message does not stop the parse.
 When an unexpected exception is raised while reading one address header
-occurrence, one `Date` or `Resent-Date` occurrence, one `Received` header, one
-header value to decode or one MIME part, that unit is absent from the result, its
+occurrence, one `Date` or `Resent-Date` occurrence, one `Received` header (or
+the date of one hop), one header value to decode, one MIME part (in the first
+walk that looks for defects or in the one that reads it), or the recovery of a
+part hidden in the epilogue, that unit is absent from the result, its
 neighbours are parsed as usual, and `ParserErrorDefect` is recorded in
 `mail.parser_error_defects`. An address header gives `[]`, the first `Date` gives
-`mail.date` of `None` and a `timezone` of 0, a `Received` header is kept as its
-raw text only, a header value is kept as written, and a MIME part gives no
-attachment and no text but keeps its entry in `mail.mime_tree`. Each entry has
+`mail.date` of `None` and a `timezone` of 0, a `Received` header, or a hop whose
+date failed, is kept as its raw text only, a header value is kept as written, a
+MIME part gives no attachment and no text but keeps its entry in
+`mail.mime_tree`, and a failed epilogue recovery adds no part (part `0`, the
+root, owns the epilogue). Each entry has
 `reason` (`unexpected-parser-error`), `unit` (`address-header`, `date-header`,
-`received-header`, `header-decoding` or `mime-part`), `header`, `occurrence` and
+`received-header`, `header-decoding`, `mime-part` or `epilogue-recovery`),
+`header`, `occurrence` and
 `part` (`None` when they do not apply), `raw` (the wire text, at most 1024
 characters, with `truncated` stating a cut), `recovered` (always `False`),
 `exception` (the class name) and `detail` (at most 200 characters). The traceback
 is logged. `MailParserError`, `RecursionError` and `MemoryError` are never turned
-into a defect. The entry is a parser bug, not a property of the message: file a
+into a defect: a hidden part nested too deep for the stack ends the parse with
+`MailParserRecursionError`, as any message nested too deep does. The entry is a
+parser bug, not a property of the message: file a
 public issue with the message.
 `CharsetDecodeDefect`, `MimeHeaderDefect`, `PayloadEncodingDefect` and collected
 standard-library defects
@@ -750,7 +757,8 @@ property: `StartBoundaryNotFoundDefect` activates an attempt to recover a part
 between the declared boundary markers in the top-level `mail.message.epilogue`,
 and recovered content enters the usual text/attachment outputs without a separate
 recovery-success diagnostic. This is a limited recovery path, not a scan of every
-nested epilogue; an exception during this attempt is logged. An ordinary epilogue
+nested epilogue; an unexpected exception during this attempt is a
+`ParserErrorDefect` (`epilogue-recovery`), never a silent loss. An ordinary epilogue
 is permitted by [RFC 2046 section 5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)
 and is not itself a defect. The examples below cover each reporting family,
 successful and unsuccessful recovery, repeated headers, multiple simultaneous

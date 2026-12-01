@@ -1737,7 +1737,10 @@ def receiveds_parsing(
     else:
         # all's good! we have parsed or raw receiveds for each received header
         return receiveds_format(
-            parsed, raw_headers=receiveds, date_defects=date_defects
+            parsed,
+            raw_headers=receiveds,
+            date_defects=date_defects,
+            on_error=on_error,
         )
 
 
@@ -1787,7 +1790,9 @@ def receiveds_not_parsed(receiveds):
     return output
 
 
-def receiveds_format(receiveds, *, raw_headers=None, date_defects=None):
+def receiveds_format(
+    receiveds, *, raw_headers=None, date_defects=None, on_error=None
+):
     """
     Given a list of receiveds hop, adds metadata and reformat
     field values
@@ -1796,6 +1801,10 @@ def receiveds_format(receiveds, *, raw_headers=None, date_defects=None):
         receiveds (list): list of receiveds hops already formatted
         raw_headers (list): optional original fields in wire order.
         date_defects (list): optional destination for timestamp diagnostics.
+        on_error (callable): receives the defect dict of a hop whose date
+            failed unexpectedly; that hop is kept as its raw text with no
+            parsed date and the others are formatted as usual. Without it
+            the failure propagates.
 
     Returns:
         list of receiveds reformated and with new fields
@@ -1815,13 +1824,32 @@ def receiveds_format(receiveds, *, raw_headers=None, date_defects=None):
 
         # Add UTC date
         if "date" in i:
-            result = parse_mail_date(i["date"])
-            j["date_utc"] = result.value
-            if date_defects is not None:
-                raw = raw_headers[occurrence] if raw_headers else i["date"]
-                date_defects.extend(
+            raw = raw_headers[occurrence] if raw_headers else i["date"]
+            with UnitGuard(
+                "received-header",
+                on_error,
+                header="received",
+                occurrence=occurrence,
+                raw=raw,
+            ) as unit:
+                result = parse_mail_date(i["date"])
+                diagnostics = (
                     date_diagnostics(result, raw, "received", occurrence)
+                    if date_defects is not None
+                    else ()
                 )
+            if unit.failed:
+                # Only the unit's own evidence survives: the raw hop.
+                j = {
+                    "raw": raw.encode("utf-8", "backslashreplace").decode(
+                        "utf-8"
+                    ),
+                    "hop": j["hop"],
+                }
+            else:
+                j["date_utc"] = result.value
+                if date_defects is not None:
+                    date_defects.extend(diagnostics)
 
         # Add delay
         size = len(output)
