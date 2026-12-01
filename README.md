@@ -749,7 +749,8 @@ characters, with `truncated` stating a cut), `recovered` (always `False`),
 `exception` (the class name) and `detail` (at most 200 characters). The traceback
 is logged. `MailParserError`, `RecursionError` and `MemoryError` are never turned
 into a defect: a hidden part nested too deep for the stack ends the parse with
-`MailParserRecursionError`, as any message nested too deep does. The entry is a
+`MailParserRecursionError`, as any message nested too deep does, whether it is
+parsed by `parse_from_*`, by `MailParser(message)` or by a direct `parse()`. The entry is a
 parser bug, not a property of the message: file a
 public issue with the message.
 `CharsetDecodeDefect`, `MimeHeaderDefect`, `PayloadEncodingDefect` and collected

@@ -9,6 +9,7 @@ RFC 5322 section 5 (security considerations): a message the parser
 cannot interpret must stay visible, never silently dropped.
 """
 
+import email
 import json
 import logging
 from pathlib import Path
@@ -799,6 +800,45 @@ class TestEpilogueRecovery:
         self._failing(monkeypatch, MailParserError("stop"))
         with pytest.raises(MailParserError, match="stop"):
             mailparser.parse_from_string(self.RAW)
+
+
+class TestNestedEpilogueOnTheCallerRoute:
+    """A hidden part nested too deep ends every route the same way."""
+
+    @staticmethod
+    def _raw(depth=1000):
+        nested = "".join(
+            f"Content-Type: multipart/mixed; boundary=b{i}\n\n--b{i}\n"
+            for i in range(depth)
+        )
+        return (
+            "From: a@b.example\n"
+            "Content-Type: multipart/mixed; boundary=A\n\n"
+            "--A\nContent-Type: text/plain\n\nvisible\n"
+            "--A\nContent-Type: multipart/alternative; boundary=B\n\n"
+            "x\n--A--\n"
+            f"--A\n{nested}payload\n--A--\n"
+        )
+
+    def test_caller_message_raises_the_documented_error(self):
+        message = email.message_from_string(self._raw())
+        with pytest.raises(MailParserRecursionError) as raised:
+            MailParser(message)
+        assert isinstance(raised.value.__cause__, RecursionError)
+
+    def test_direct_parse_raises_the_documented_error(self):
+        mail = MailParser()
+        mail._message = email.message_from_string(self._raw())
+        with pytest.raises(MailParserRecursionError):
+            mail.parse()
+
+    def test_factory_raises_the_documented_error(self):
+        with pytest.raises(MailParserRecursionError):
+            mailparser.parse_from_string(self._raw())
+
+    def test_shallow_hidden_part_still_parses(self):
+        mail = MailParser(email.message_from_string(self._raw(3)))
+        assert mail.text_plain == ["visible"]
 
 
 class TestFirstWalk:

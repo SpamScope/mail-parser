@@ -413,7 +413,9 @@ one address header occurrence, one Date occurrence, one Received header and the 
 MIME part (the first walk of `parse()`, which marks `_PartRecord.failed` so the second walk skips
 it, and `_parse_part()`), and the epilogue recovery (`epilogue-recovery`, part 0: it builds the
 part first and appends it only when the whole unit succeeded). A `RecursionError` inside the
-recovery ends the parse as `MailParserRecursionError`, like any nesting too deep. The walk of
+recovery ends the parse as `MailParserRecursionError`, like any nesting too deep: `parse()` itself
+maps it (`_nesting_guarded`), so `MailParser(message)` and a direct `parse()` raise it too, not
+only `_parse_guarded()`. The walk of
 `_EnclosingBoundaries` (`_enter_enclosing()`) runs outside the guarded unit, so a failed container
 cannot desynchronise it. A failed unit gives
 an absent value, a `ParserErrorDefect` and an entry in `parser_error_defects` through

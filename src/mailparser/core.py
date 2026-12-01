@@ -258,6 +258,43 @@ def _unexpected_errors_guarded(function):
     return wrapper
 
 
+def _nesting_error():
+    """Build the ``MailParserRecursionError`` for a message nested too deep.
+
+    Returns:
+        MailParserRecursionError: the one error every entry point raises
+    """
+    return MailParserRecursionError(
+        "Message nesting too deep to parse "
+        "(possible malicious multipart structure)"
+    )
+
+
+def _nesting_guarded(function):
+    """Map a ``RecursionError`` of a method to ``MailParserRecursionError``.
+
+    The email package and the epilogue recovery recurse once per nesting
+    level, which a sender chooses.  ``MailParser(message)`` and a direct
+    ``parse()`` run them without ``_parse_guarded()``, so the mapping
+    sits on the method itself.
+
+    Args:
+        function (callable): a method
+
+    Returns:
+        callable: the function with the mapping around it
+    """
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except RecursionError as exc:
+            raise _nesting_error() from exc
+
+    return wrapper
+
+
 def _unexpected_error(exc, stage):
     """Build the ``MailParserUnexpectedError`` for an unexpected exception.
 
@@ -475,10 +512,7 @@ class MailParser:
             message = build_message()
             return cls(message)
         except RecursionError as exc:
-            raise MailParserRecursionError(
-                "Message nesting too deep to parse "
-                "(possible malicious multipart structure)"
-            ) from exc
+            raise _nesting_error() from exc
         except PASS_THROUGH_ERRORS:
             raise
         except Exception as exc:
@@ -1336,6 +1370,7 @@ class MailParser:
             )
         return tree
 
+    @_nesting_guarded
     @_unexpected_errors_guarded
     @_forgets_parameters
     def parse(self):
