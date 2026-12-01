@@ -238,3 +238,56 @@ def test_many_parts_parse_in_linear_time():
     small = min(_elapsed(5000) for _ in range(2))
     large = min(_elapsed(10000) for _ in range(2))
     assert large / small < 3
+
+
+_EMPTY_BOUNDARIES = pytest.mark.parametrize(
+    "declared", [b"boundary*=utf-8''", b"boundary*=utf-8''%20"]
+)
+
+
+def _empty_boundary_message(declared):
+    return (
+        _HEAD
+        + b"Content-Type: multipart/mixed; "
+        + declared
+        + b"\r\n\r\n--\r\nContent-Type: text/plain\r\n\r\nx\r\n------\r\n"
+    )
+
+
+@_EMPTY_BOUNDARIES
+def test_empty_rfc2231_boundary_is_not_replaced_on_read(declared):
+    """The generator keeps the empty boundary; the header is as sent.
+
+    The parent returns the declared empty boundary for the generator;
+    the octet form must not return a plain empty string, which the
+    generator replaces with a random boundary stored in the message
+    (RFC 2046 section 5.1.1 asks for one; the report is
+    ``invalid-boundary-parameter: empty``).
+    """
+    mail = mailparser.parse_from_bytes(_empty_boundary_message(declared))
+    before = list(_message(mail).raw_items())
+
+    assert mail.message_as_string == mail.message_as_string
+    assert list(_message(mail).raw_items()) == before
+    assert "===" not in dict(before)["Content-Type"]
+
+
+@_EMPTY_BOUNDARIES
+def test_attached_container_with_empty_rfc2231_boundary_is_stable(declared):
+    """The payload of an attached container is the same on every parse."""
+    raw = (
+        _HEAD + b"Content-Type: multipart/mixed; boundary=O\r\n\r\n--O\r\n"
+        b"Content-Type: message/rfc822\r\n"
+        b"Content-Disposition: attachment; filename=m.eml\r\n\r\n"
+        + b"Content-Type: multipart/mixed; "
+        + declared
+        + b"\r\n\r\n--\r\nContent-Type: text/plain\r\n\r\nx\r\n------\r\n"
+        b"--O--\r\n"
+    )
+    payloads = [
+        [a["payload"] for a in mailparser.parse_from_bytes(raw).attachments]
+        for _ in range(2)
+    ]
+
+    assert payloads[0] == payloads[1]
+    assert payloads[0] and "===" not in payloads[0][0]
