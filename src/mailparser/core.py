@@ -87,8 +87,10 @@ from mailparser.utils import (
 log = logging.getLogger(__name__)
 
 _SURROGATES = re.compile("[\ud800-\udfff]")
-# A line break that no white space follows: it would end a header.
-_BARE_BREAK = re.compile(r"[\r\n](?![ \t])")
+# A line break that no white space follows: it would end a header. A
+# CRLF is one break: the alternation tries it first and ``\r(?![\n \t])``
+# never matches the CR of a CRLF fold.
+_BARE_BREAK = re.compile(r"\r\n(?![ \t])|\r(?![\n \t])|\n(?![ \t])")
 
 
 class _PartRecord:

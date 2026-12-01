@@ -563,3 +563,57 @@ def test_unusable_declared_type_is_quoted_by_hand():
         MailParser._container_type(part, 'a"--')
         == 'multipart/mixed; boundary="a\\"--"'
     )
+
+
+@pytest.mark.parametrize(
+    "folding,subtype",
+    [
+        ("\r\n ", "related"),
+        ("\n ", "related"),
+        ("\r ", "related"),
+        ("\r\n\t", "related"),
+        ("\r\n", "mixed"),
+        ("\n", "mixed"),
+        ("\r", "mixed"),
+        ("\r\n\r\n", "mixed"),
+    ],
+)
+def test_container_type_copies_a_folded_value_only(folding, subtype):
+    """Only a break that no white space follows ends the header.
+
+    A CRLF fold is one break followed by white space: the CR of it was
+    taken for a bare break because the LF follows it, and a folded
+    ``multipart/related`` was rebuilt as ``multipart/mixed``.  A caller
+    built value with a real bare break still falls back (RFC 5322
+    section 2.2.3).
+    """
+    part = Message()
+    part["Content-Type"] = f'multipart/related;{folding}boundary="B--"'
+    value = MailParser._container_type(part, "B--")
+    if subtype == "related":
+        assert value.startswith("multipart/related;")
+    else:
+        assert value == 'multipart/mixed; boundary="B--"'
+
+
+@pytest.mark.parametrize("nl", ["\r\n", "\n"])
+@_FACTORIES
+def test_folded_inner_content_type_keeps_its_subtype(nl, factory):
+    """The rebuilt container of a clash keeps a folded Content-Type."""
+    raw = (
+        f"From: a@example.com{nl}Content-Type: multipart/mixed; boundary=B"
+        f"{nl}{nl}--B{nl}Content-Type: multipart/related;{nl} "
+        f'boundary="B--"{nl}{nl}--B--{nl}Content-Type: '
+        f"application/octet-stream; name=h1.exe{nl}{nl}TVo={nl}--B--{nl}"
+        f"Content-Type: application/octet-stream; name=h2.exe{nl}{nl}"
+        f"TVo={nl}--B----{nl}"
+    )
+    mail = _parse(raw, factory)
+    assert [e["content_type"] for e in mail.mime_tree[1:3]] == [
+        "multipart/related",
+        "multipart/related",
+    ]
+    assert sorted(a["filename"] for a in mail.attachments) == [
+        "h1.exe",
+        "h2.exe",
+    ]
