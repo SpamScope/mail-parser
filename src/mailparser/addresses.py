@@ -8,6 +8,7 @@ comment for a convenient email substring.
 
 from __future__ import annotations
 
+import codecs
 import re
 from dataclasses import dataclass, field
 from email.errors import HeaderParseError
@@ -266,6 +267,26 @@ def is_charset_name(name: str) -> bool:
     return _CHARSET_NAME_RE.fullmatch(name) is not None
 
 
+def is_punycode(name: str) -> bool:
+    """Tell whether a charset name resolves to the punycode codec.
+
+    Its decoder copies the whole text once per inserted character, and
+    its encoder costs the length times the distinct code points, so a
+    sender-sized text takes seconds (CWE-407). RFC 3492 defines a
+    label encoding, not a text transfer encoding (RFC 2978).
+
+    Args:
+        name: charset name, aliases included.
+
+    Returns:
+        True for punycode; False for any other name, unknown or not.
+    """
+    try:
+        return codecs.lookup(name).name == "punycode"
+    except LookupError:
+        return False
+
+
 def encoded_word_charset(word: re.Match[str]) -> str:
     """Return the charset name of an encoded word, bounded.
 
@@ -393,8 +414,11 @@ def _decoded_word(
         return None
     if end - start > 75:
         problems.add("overlong-encoded-word")
-    if has_invalid_encoded_text(match) or not is_charset_name(
-        encoded_word_charset(match)
+    charset = encoded_word_charset(match)
+    if (
+        has_invalid_encoded_text(match)
+        or not is_charset_name(charset)
+        or is_punycode(charset)
     ):
         problems.add("invalid-encoded-word")
         return None

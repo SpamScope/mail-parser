@@ -412,6 +412,14 @@ as for an unknown charset and the part reports `invalid-charset-parameter`,
 and an RFC 2231 filename or boundary is recovered as text, with
 `invalid-filename-charset` or `invalid-boundary-parameter` on that part.
 
+`punycode` (RFC 3492, every alias) is a label encoding, not a message
+charset, and its decoder is quadratic in the length of the text. It is
+treated the same way, in every position: the encoded word stays literal
+and is reported as `invalid-encoded-word` (detail `punycode-charset` in
+a header, `invalid-encoded-word` in an address header), the body is
+decoded as UTF-8 with `invalid-charset-parameter`, and an RFC 2231
+filename or boundary is read as Latin-1 text with its usual defect.
+
 ### Trace recovery
 
 `Received` clause boundaries and the timestamp separator respect comments,

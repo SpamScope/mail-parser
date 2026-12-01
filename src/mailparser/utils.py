@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import codecs
 import contextlib
 import contextvars
 import email
@@ -58,6 +57,7 @@ from mailparser.addresses import (
     has_spaced_encoded_text,
     is_charset_name,
     is_delimited,
+    is_punycode,
     parse_address_header,
 )
 from mailparser.const import (
@@ -99,6 +99,17 @@ class InvalidCharsetName(LookupError):
     """
 
 
+class PunycodeCharset(InvalidCharsetName):
+    """A sender-chosen charset that resolves to the punycode codec.
+
+    It is an ``InvalidCharsetName``, so every recovery for a charset
+    that names no codec applies (the body is read as the email package
+    reads an unknown charset, never decoded with punycode), but it
+    keeps its own type: the defect detail names the reason. Decoding
+    with punycode is quadratic in the length of the text (CWE-407).
+    """
+
+
 def checked_charset(name):
     """Return a charset name that is safe to give to a codec lookup.
 
@@ -111,9 +122,12 @@ def checked_charset(name):
     Raises:
         InvalidCharsetName: if the name is empty, longer than 40
             characters or holds a character outside RFC 2978 section 2.3
+        PunycodeCharset: if the name, an alias included, is punycode
     """
     if not is_charset_name(name):
         raise InvalidCharsetName(f"ill-formed charset name: {name[:41]!r}")
+    if is_punycode(name):
+        raise PunycodeCharset("punycode is no charset for message text")
     return name
 
 
@@ -640,11 +654,12 @@ def decode_header_part(header, *, defects=None):
         if defects is not None:
             reason = "invalid-encoded-word"
             raw = str(header).encode("utf-8", "backslashreplace").decode()
-            cause = (
-                "invalid-charset-name"
-                if isinstance(exc, InvalidCharsetName)
-                else type(exc).__name__
-            )
+            if isinstance(exc, PunycodeCharset):
+                cause = "punycode-charset"
+            elif isinstance(exc, InvalidCharsetName):
+                cause = "invalid-charset-name"
+            else:
+                cause = type(exc).__name__
             detail = f"{reason}: {cause}; raw={header!r}"
             # The literal value is the evidence of the failure itself.
             flaws.pop(reason, None)
@@ -1407,8 +1422,6 @@ class RecoveringMessage(Message):
                 raise LookupError("RFC 2231 charset is not a codec name")
         if isinstance(charset, str):
             checked_charset(charset)
-            if _is_punycode(charset):
-                raise LookupError("punycode is no charset for message text")
         super().set_payload(payload, charset)
 
 
@@ -1486,7 +1499,7 @@ def _without_trailing_space(octets, charset):
     """
     charset = charset or "us-ascii"
     try:
-        text = octets.decode(charset, "replace")
+        text = octets.decode(checked_charset(charset), "replace")
     except (LookupError, ValueError):
         charset = "latin-1"
         text = octets.decode(charset)
@@ -1500,21 +1513,6 @@ def _without_trailing_space(octets, charset):
     if octets.endswith(tail):
         return octets[: -len(tail)]
     return octets.rstrip()
-
-
-def _is_punycode(charset):
-    """Tell whether a charset name resolves to the punycode codec.
-
-    Args:
-        charset (str): charset name, aliases included
-
-    Returns:
-        bool: True for punycode; False for any other or unknown name
-    """
-    try:
-        return codecs.lookup(charset).name == "punycode"
-    except LookupError:
-        return False
 
 
 def mime_header_view(part: Message) -> tuple[Message, list[str]]:
