@@ -1,0 +1,10 @@
+From: =?utf-8?b?A?= <attacker@example.com>
+To: victim@example.com (=?utf-8?b?QUJDR?=)
+Cc: =?x-no-such-charset?q?Alice?= <alice@example.com>
+Subject: GHSA-8wfc-rvjf-7xc3: undecodable encoded word in a display name
+Date: Mon, 30 Nov 2026 19:00:00 +0100
+Message-ID: <ghsa-8wfc@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Parse this file as bytes or as text: both paths raised HeaderParseError.

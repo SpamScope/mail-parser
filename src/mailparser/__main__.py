@@ -22,6 +22,7 @@ import sys
 
 import mailparser
 from mailparser.exceptions import MailParserOutlookError
+from mailparser.structure import printable_json, printable_text
 from mailparser.utils import (
     custom_log,
     print_attachments,
@@ -286,6 +287,22 @@ def parse_stdin(args):
     return mailparser.parse_from_file_obj(sys.stdin)
 
 
+def print_json(document):
+    """
+    Print a JSON document with no hidden character in its strings.
+
+    Header values are chosen by the sender and reach the terminal of the
+    analyst: the escapes JSON does not write (a C1 control, a
+    bidirectional override) are written as ``\\uXXXX``, which parses to
+    the same data.  The body asked for with ``-b`` is message content
+    and is printed as it is.
+
+    :param document: JSON text
+    :type document: str
+    """
+    safe_print(printable_json(document))
+
+
 def process_output(args, parser):
     """
     Process the output based on the arguments provided.
@@ -297,12 +314,12 @@ def process_output(args, parser):
     :type log: logging.Logger
     """
     if args.json:
-        safe_print(parser.mail_json)
+        print_json(parser.mail_json)
 
     # Directly after the mail: a caller reading both gets two consecutive
     # JSON documents.
     if args.mime_tree:
-        safe_print(parser.mime_tree_json)
+        print_json(parser.mime_tree_json)
 
     if args.structure:
         print_structure(parser)
@@ -311,22 +328,22 @@ def process_output(args, parser):
         safe_print(parser.body)
 
     if args.headers:
-        safe_print(parser.headers_json)
+        print_json(parser.headers_json)
 
     if args.to:
-        safe_print(parser.to_json)
+        print_json(parser.to_json)
 
     if args.delivered_to:
-        safe_print(parser.delivered_to_json)
+        print_json(parser.delivered_to_json)
 
     if args.from_:
-        safe_print(parser.from_json)
+        print_json(parser.from_json)
 
     if args.subject:
-        safe_print(parser.subject)
+        safe_print(printable_text(parser.subject))
 
     if args.receiveds:
-        safe_print(parser.received_json)
+        print_json(parser.received_json)
 
     if args.defects:
         print_defects(parser)
@@ -397,7 +414,9 @@ def print_attachments_details(parser, args):
     :type args: argparse.Namespace
     """
     log.debug("Printing attachments details")
-    print_attachments(parser.attachments, args.attachments_hash)
+    print_attachments(
+        parser.attachments, args.attachments_hash, emit=print_json
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover

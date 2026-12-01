@@ -10,518 +10,264 @@
 **Project website:** [spamscope.ai/en/mail-parser/](https://spamscope.ai/en/mail-parser/)
 
 mail-parser is a **production-grade, RFC-compliant email parsing library** that goes far beyond a
-simple wrapper for Python's [email module](https://docs.python.org/2/library/email.message.html).
-It transforms raw email messages into richly structured Python objects with unparalleled precision,
-making complex email processing accessible and reliable.
+simple wrapper for Python's [email module](https://docs.python.org/3/library/email.message.html).
+It turns a raw email into structured Python objects, draws its structure, and reports every
+defect it finds, so that malformed mail becomes evidence instead of a silent misread.
 
-As the **battle-tested foundation of [SpamScope](https://github.com/SpamScope/spamscope)**—a
-powerful email security and threat analysis platform—mail-parser has proven itself in demanding
-production environments where accuracy and security matter most.
+mail-parser is the **battle-tested foundation of [SpamScope](https://github.com/SpamScope/spamscope)**,
+an email security and threat analysis platform, and has proven itself in production environments
+where accuracy and security matter most.
 
-## Why Choose mail-parser?
+## Table of contents
 
-**🔒 Security-First Design**: Built specifically for email security analysis and digital forensics,
-mail-parser excels at detecting malformed structures, hidden content, and RFC non-compliance that
-could indicate malicious intent.
+- [Why mail-parser](#why-mail-parser)
+- [Installation](#installation)
+  - [Quick install](#quick-install)
+  - [Outlook .msg support](#outlook-msg-support)
+  - [Development installation](#development-installation)
+- [Quick start](#quick-start)
+- [The parsed mail](#the-parsed-mail)
+  - [Parsing functions and input handling](#parsing-functions-and-input-handling)
+  - [Properties](#properties)
+  - [Attachments](#attachments)
+  - [Delivery path](#delivery-path)
+- [Message structure](#message-structure)
+  - [The MIME tree](#the-mime-tree)
+  - [The drawing](#the-drawing)
+- [Defects](#defects)
+  - [What a defect is](#what-a-defect-is)
+  - [Where defects appear](#where-defects-appear)
+  - [Catalogue of defects](#catalogue-of-defects)
+  - [Using defects in a pipeline](#using-defects-in-a-pipeline)
+  - [Examples](#examples)
+  - [When the parser reports its own failure](#when-the-parser-reports-its-own-failure)
+- [Forensic recovery](#forensic-recovery)
+  - [Addresses](#addresses)
+  - [Received trace](#received-trace)
+  - [Dates](#dates)
+  - [Text, charsets and payloads](#text-charsets-and-payloads)
+  - [MIME parameters and boundaries](#mime-parameters-and-boundaries)
+  - [Resource limits](#resource-limits)
+- [Command line](#command-line)
+- [Exception hierarchy](#exception-hierarchy)
+- [Reporting security issues](#reporting-security-issues)
+- [Docker deployment](#docker-deployment)
+- [mail-parser in the ecosystem](#mail-parser-in-the-ecosystem)
+- [Support mail-parser](#support-mail-parser)
+- [License and authors](#license-and-authors)
+- [Working with coding agents](#working-with-coding-agents)
 
-**🎯 Comprehensive Parsing**: Extracts every component of an email—headers, bodies (plain text and
-HTML), attachments, metadata, routing information, and even subtle defects that other parsers miss.
+## Why mail-parser
 
-**🔍 Multi-Format Access**: Every parsed element is accessible in three formats (Python object, raw
-string, and JSON), enabling seamless integration with any workflow or downstream system.
+- **Security-first design.** Built for email security analysis and digital forensics: it detects
+  malformed structures, hidden content and RFC non-compliance that can hide a payload from a
+  filter or a gateway.
+- **Everything is extracted.** Headers, plain-text and HTML bodies, attachments with their
+  metadata, the delivery path hop by hop, dates with timezones, custom headers.
+- **Three views of every value.** Python object, raw header text and JSON, for any workflow.
+- **Defects are data.** Every RFC violation, malformed boundary or recovered value is reported
+  with its evidence, never dropped and never silently normalized.
+- **The structure is visible.** One flat list describes the MIME tree, and a text drawing shows
+  headers, delivery path and tree at a glance.
+- **Outlook support.** `.msg` files are parsed alongside standard `.eml` messages.
+- **Production-ready.** Python 3.9 and later, extensive test suite, security reviews on every
+  change ([SECURITY.md](SECURITY.md)).
 
-**🛡️ Defect Detection**: Identifies and categorizes RFC violations, malformed MIME boundaries, and
-structural anomalies that could hide malicious payloads or bypass security filters.
+## Installation
 
-**📧 Outlook Support**: Native handling of Microsoft Outlook .msg files alongside standard email
-formats, making it versatile for diverse email ecosystems.
+Use the latest patch release of your Python series. mail-parser parses with Python's `email`
+package, and older patch releases take quadratic time on a header with many parameters: an 80 KB
+`Content-Type` value takes more than a second on Python 3.9.6, 3.11.11, 3.12.8 and 3.13.2, and
+under 0.1 seconds on 3.10.22, 3.12.16, 3.13.18, 3.14.10 and 3.15.2.
 
-**⚡ Production-Ready**: Trusted by security professionals and developers worldwide, with extensive
-test coverage and proven reliability in high-stakes environments.
+### Quick install
 
-mail-parser is fully compatible with Python 3, ensuring modern performance and reliability.
+```bash
+pip install mail-parser
+```
 
-## Parsing Outlook `.msg` files
+### Outlook .msg support
 
-mail-parser converts Outlook `.msg` files to standard `.eml` before parsing.
-Two conversion backends are supported:
+Outlook `.msg` files are converted to `.eml` before parsing. Two backends exist:
 
-1. **`extract-msg` (recommended, pure Python).** No external tools required.
-   Install the optional extra:
+1. **`extract-msg`** (recommended, pure Python): `pip install mail-parser[outlook]`.
+1. **`msgconvert`** (deprecated, external Perl tool): the `libemail-outlook-message-perl` system
+   package (`apt-get install libemail-outlook-message-perl` on Debian-based systems).
 
-   ```bash
-   pip install mail-parser[outlook]
-   ```
-
-1. **`msgconvert` (deprecated, external Perl tool).** Requires the
-   `libemail-outlook-message-perl` system package:
-
-   ```bash
-   apt-get install libemail-outlook-message-perl   # Debian-based systems
-   apt-cache show libemail-outlook-message-perl     # package details
-   ```
-
-**Backend precedence:** when `extract-msg` is installed it is used first.
-Only when it is *not* available does mail-parser fall back to the `msgconvert`
-external tool, logging a deprecation warning. If neither backend is available,
-`parse_from_file_msg()` raises `MailParserOSError` telling you to install
-either path. A malformed `.msg` (not OLE, truncated, corrupt) read with
-`extract-msg` raises `MailParserOutlookError`, with the library's exception as
+When `extract-msg` is installed it is used first; only when it is *not* available does mail-parser
+fall back to `msgconvert`, logging a deprecation warning. With neither backend,
+`parse_from_file_msg()` raises `MailParserOSError`. A malformed `.msg` (not OLE, truncated,
+corrupt) read with `extract-msg` raises `MailParserOutlookError`, with the library's exception as
 `__cause__`.
 
-> **⚠️ Deprecated:** the `msgconvert` external-tool backend is deprecated and
-> will be removed in a future release. Migrate to the pure-Python backend with
+> **⚠️ Deprecated:** the `msgconvert` backend will be removed in a future release. Migrate with
 > `pip install mail-parser[outlook]`.
 
-**💥 BREAKING CHANGE:** the default `.msg` conversion backend changed.
-When `extract-msg` is installed it is now preferred over `msgconvert`. The two
-converters produce different intermediate `.eml` output, so some parsed fields
-(header ordering, encoding edge cases, attachment naming) can differ from the
-previous `msgconvert`-only behavior. Downstream code asserting on exact
+**💥 Breaking change:** the default `.msg` backend changed. The two converters produce different
+intermediate `.eml` output, so some parsed fields (header ordering, encoding edge cases, attachment
+naming) can differ from the previous `msgconvert`-only behaviour. Downstream code asserting on exact
 `.msg`-derived output may need updating.
 
-# Apache 2 Open Source License
+### Development installation
 
-mail-parser can be downloaded, used, and modified free of charge. It is available under the Apache 2 license.
-
-# Support mail-parser
-
-<p align="center">
-  <a href="https://github.com/sponsors/fedelemantuano"><img
-    src="https://img.shields.io/badge/GitHub%20Sponsors-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white"
-    alt="Sponsor on GitHub"></a>
-  <a href="https://www.paypal.com/cgi-bin/webscr?cmd=_s-xclick&amp;hosted_button_id=VEPXYP745KJF2"><img
-    src="https://img.shields.io/badge/PayPal-003087?style=for-the-badge&logo=paypal&logoColor=white"
-    alt="Donate with PayPal"></a>
-  <a href="https://github.com/SpamScope/mail-parser/blob/develop/docs/images/Bitcoin%20SpamScope.jpg?raw=true"><img
-    src="https://img.shields.io/badge/Bitcoin-F7931A?style=for-the-badge&logo=bitcoin&logoColor=white"
-    alt="Donate with Bitcoin"></a>
-</p>
-
-mail-parser is free and open source. Thousands of developers and security professionals rely on it
-for email processing and threat analysis. Every donation, whether $5 or $500, funds development
-time and infrastructure: detection of new evasion techniques, RFC compliance, performance, and
-tested releases you can trust in production.
-
-**Bitcoin address:** `bc1qxhz3tghztpjqdt7atey68s344wvmugtl55tm32`
-
-<details>
-<summary>Show Bitcoin QR code</summary>
-
-<img src="https://github.com/SpamScope/mail-parser/blob/develop/docs/images/Bitcoin%20SpamScope.jpg?raw=true"
-alt="Bitcoin QR code" width="200">
-
-</details>
-
-Thank you for supporting mail-parser!
-
-# mail-parser in the ecosystem
-
-## Packages and distributions
-
-Find mail-parser in these package repositories and security toolkits:
-
-- **[FreeBSD](https://www.freshports.org/mail/py-mail-parser/)**: available as the
-  `mail/py-mail-parser` port.
-- **[Arch User Repository (AUR)](https://aur.archlinux.org/packages/mailparser/)**:
-  community-maintained `mailparser` package for Arch Linux.
-- **[Debian](https://packages.debian.org/source/sid/mail-parser)**: `mail-parser`
-  source package in Debian unstable (sid).
-- **[REMnux](https://docs.remnux.org/discover-the-tools/analyze+documents/email+messages#mail-parser)**:
-  included in the REMnux malware analysis toolkit for analyzing email messages.
-
-## Integrations
-
-- **[IBM Security QRadar SOAR — Parse Utilities](https://github.com/ibmresilient/resilient-community-apps/blob/main/fn_parse_utilities/README.md)**:
-  uses mail-parser to extract headers, body parts, and attachments from `.eml`
-  and `.msg` files for incident response workflows.
-
-## Research use
-
-mail-parser is also used in academic research:
-
-- **[A Large-Scale Empirical Study of Modern Phishing Email Content](https://arxiv.org/abs/2609.30683)**
-  — Jaehwan Park et al., arXiv preprint, September 2026.
-  The study analyzes 2.9 million phishing emails and uses mail-parser to extract
-  PDF, image, and calendar invitation attachments from their MIME structure
-  (Section III-A, reference 34).
-
-# Description
-
-mail-parser transforms raw email messages into comprehensive, RFC-compliant Python objects that
-faithfully mirror the structure defined by [IETF email protocol standards](https://www.iana.org/assignments/message-headers/message-headers.xhtml).
-Each property of the parsed object directly corresponds to standard RFC headers—"From", "To", "Cc",
-"Bcc", "Subject", and many more—providing intuitive, Pythonic access to every email component.
-
-## Core Parsing Capabilities
-
-The library extracts and structures every aspect of an email message:
-
-- **Multi-format Bodies**: Both plain text and HTML body content, cleanly separated and accessible.
-- **Complete Attachments**: Full metadata extraction including filename, content type, encoding,
-  content disposition, content-ID, charset, and base64-encoded payloads.
-- **Routing Intelligence**: Parsed "Received" headers revealing the complete email journey,
-  including hop-by-hop analysis with timestamps, delays, server information, and envelope data.
-- **Advanced Diagnostics**: Timestamp parsing with timezone detection, defect identification for
-  RFC non-compliance, and structural anomaly detection.
-- **Custom Headers**: Full support for non-standard and vendor-specific headers using intuitive
-  underscore substitution for hyphenated names.
-
-## Triple-Format Property Access
-
-Every parsed element offers **three distinct access patterns** for maximum flexibility:
-
-- **Native Python objects**: Structured, typed data ready for immediate programmatic use
-  (`mail.to`, `mail.date`, `mail.attachments`).
-- **Raw strings**: Original, unprocessed header content preserving exact formatting
-  (`mail.to_raw`, `mail.subject_raw`).
-- **JSON serialization**: Clean, standardized JSON representations for easy integration with APIs,
-  databases, or other tools (`mail.to_json`, `mail.headers_json`).
-
-This versatile architecture makes mail-parser exceptionally powerful for diverse use cases—from
-security analysis and forensics to email migration, compliance auditing, and automated processing
-pipelines.
-
-`mail.subject` removes folding CRLF followed by a space or tab, as specified
-by [RFC 5322 §2.2.3](https://www.rfc-editor.org/rfc/rfc5322.html#section-2.2.3),
-before decoding encoded words. LF-only folds are also accepted for local
-message copies; this is a tolerance extension to the CRLF unfolding rule.
-Surrounding spaces and tabs are preserved; bare CR is not unfolded.
-The same value appears in `headers` and parsed mail/JSON output; other headers
-retain their existing behavior. `mail.subject_raw` (a JSON list) and
-`mail.message` preserve the original folding. If encoded-word decoding fails,
-the complete literal Subject is retained with `header_decoding_defects`.
-
-**Standard RFC Headers** (directly accessible as properties):
-
-- `bcc` - Blind carbon copy recipients
-- `cc` - Carbon copy recipients
-- `date` - Parsed timestamp with timezone support
-- `delivered_to` - Final delivery address
-- `from_` - Sender address (underscore used since `from` is a Python keyword)
-- `message_id` - Unique message identifier
-- `received` - Parsed routing chain with hop-by-hop details
-- `reply_to` - Reply-to address
-- `subject` - Email subject line
-- `to` - Primary recipients
-
-**Additional Parsed Components**:
-
-- `body` - Complete message body
-- `text_html` - HTML body parts (list)
-- `text_plain` - Plain text body parts (list)
-- `headers` - All headers as a structured object. Keys are the header names exactly as they
-  appear in the message, and every header is reported — including names that match a
-  `MailParser` method or property (`Parse`, `Message`, `Headers_json`) and names containing
-  underscores (`X_Spam_Flag`). Such names are always resolved as headers, never as attributes,
-  and are never rewritten.
-- `attachments` - Complete attachment metadata and payloads
-- `get_server_ipaddress()` - Reliable sender IP extraction with trust levels. Only the `from`
-  clause of the first trusted `Received` header is searched, with the sender-supplied HELO name
-  removed, and the result is `None` when that hop names no public IP. Attribution never falls
-  back to older `Received` headers, which the sender is free to forge.
-- `to_domains` - Extracted recipient domains for analysis
-- `timezone` - Detected timezone information
-- `defects` - RFC compliance issues for security analysis
-- `defects_categories` - Categorized defect types
-
-The `attachments` property returns a list of dictionaries, each containing comprehensive metadata:
-
-- `binary` - Boolean flag indicating binary content
-- `charset` - Character encoding of the attachment
-- `content_transfer_encoding` - Transfer encoding method (e.g., base64, quoted-printable)
-- `content-disposition` - Disposition type (attachment, inline, etc.)
-- `content-id` - Content identifier for referencing within HTML bodies
-- `filename` - Original decoded filename from the email. This is untrusted input; never use it
-  directly to construct a filesystem path.
-- `safe_filename` - Filename with directory components removed and truncated to fit the
-  filesystem name limit, or `None` when the original has no usable basename. When saving
-  attachments, prefer `write_attachments()` for full validation and collision handling.
-- `mail_content_type` - MIME content type
-- `payload` - Base64-encoded attachment data, ready for decoding or storage. An attachment is
-  kept as bytes: whatever encoding it was sent with, it is re-encoded to base64 and reports
-  `base64` as its `content_transfer_encoding`, so the payload always matches the encoding it
-  declares and hashes like the file the recipient received. Only `base64` parts keep their
-  original wire text, which is already lossless
-
-To access custom or vendor-specific headers, replace hyphens with underscores. For example, to
-access the `X-MSMail-Priority` header:
-
-```python
-mail.X_MSMail_Priority
+```bash
+git clone https://github.com/SpamScope/mail-parser.git
+cd mail-parser
+uv sync
 ```
 
-This underscore-for-hyphen convenience, and the `_json` / `_raw` suffixes, apply only to
-attribute access written by you. Names read out of a message — the keys of `mail` and `headers` —
-are looked up literally, so a header genuinely named `X_Spam_Flag` or `Subject_json` keeps its own
-name and its own value. Attribute names beginning with an underscore are not headers and raise
-`AttributeError`.
+[AGENTS.md](AGENTS.md) holds the commands, the architecture notes and the review requirements.
 
-The `received` header is intelligently parsed into individual hops, revealing the complete email
-routing path. Each hop contains structured fields:
-
-- `by` - Receiving mail server
-- `date` - Timestamp of receipt (original timezone)
-- `date_utc` - Normalized UTC timestamp
-- `delay` - Time elapsed between consecutive hops
-- `envelope_from` - SMTP envelope sender
-- `envelope_sender` - Alternative envelope sender field
-- `for` - Intended recipient
-- `from` - Sending mail server
-- `hop` - Sequential hop number
-- `with` - Protocol used for transmission (SMTP, ESMTP, etc.)
-
-> **Critical Security Feature**: mail-parser detects and reports structural defects in email
-> messages.
-
-The [defects](https://docs.python.org/3/library/email.message.html#email.message.Message.defects)
-property identifies RFC non-compliance issues that may indicate malformed or malicious emails—a
-crucial capability for security analysis and threat detection.
-
-**Multi-Format Property Access Pattern**:
-
-All parsed properties provide three access variants using intuitive suffixes:
-
-- `property_name` - Returns structured Python object
-- `property_name_json` - Returns JSON-serialized representation
-- `property_name_raw` - Returns original, unprocessed header string
-
-Example usage:
-
-```python
-mail.to  # Python list of recipient objects
-mail.to_json  # JSON string representation
-mail.to_raw  # Original "To:" header string as it appears in the email
-```
-
-The command-line tool outputs parsed emails in JSON format by default for easy integration with
-other tools and pipelines.
-
-### Address recovery and ambiguous headers
-
-Address properties such as `from_`, `to`, and `reply_to` retain their list of
-`(display_name, address)` tuples. Mailbox selection respects quoted strings,
-escapes, nested comments, groups, and folding whitespace. For example:
-
-```python
-mail = mailparser.parse_from_string(
-    "From: billing@trusted.example < billing@vendor.example >\r\n\r\n"
-)
-mail.from_
-# [('billing@trusted.example', 'billing@vendor.example')]
-mail.has_defects
-# True
-mail.address_header_defects[0]["reason"]
-# 'invalid-display-name'
-```
-
-RFC 5322 permits whitespace around the mailbox inside `<...>`; the unquoted
-`@` in this example's display name requires forensic recovery. A complete,
-unambiguous angle-address takes precedence over its display name. Addresses
-inside comments or quoted display names are never mailbox candidates.
-
-Internationalized mailbox local parts and domains are accepted under
-[RFC 6532 §3.2](https://www.rfc-editor.org/rfc/rfc6532.html#section-3.2):
-`José <josé@example.com>`, `user@exämple.com`, and `山田 <yamada@例え.jp>`
-parse without address defects. UTF-8 atoms are supported alongside quoted
-local parts, comments, groups, and obsolete source routes. Unicode alone is
-not an anomaly; ASCII delimiters and ambiguity checks still apply.
-
-Mailbox code points are preserved: parsing does not apply NFC/NFKC, IDNA
-conversion, or trim non-ASCII characters that resemble whitespace. This
-preserves forensic identity rather than silently equating different inputs.
-Malformed UTF-8 does not become a different valid address by dropping bytes.
-It produces `invalid-utf8` evidence; undecodable bytes appear in diagnostic
-`raw` as escaped surrogate code points (for example `\udcff` represents
-byte `FF`). Valid neighbouring mailboxes remain available.
-
-`address_header_defects` exposes recovery and ambiguity evidence. Each entry
-contains `header`, zero-based `occurrence`, the original `raw` list item,
-`reason`, `recovered`, and `candidates` (display-name/address dictionaries).
-It is included in `mail`, `mail_partial`, and their JSON output when nonempty,
-and also sets `has_defects` and the `AddressHeaderDefect` category. Diagnostics
-are computed once per parse, including repeated header occurrences; address
-properties retain their existing first-occurrence semantics.
-
-Ambiguous or incomplete items are omitted from address tuples, with their
-raw evidence and any structurally identified candidates retained in diagnostics.
-Valid neighbouring items are parsed independently. Consumers making filtering
-or attribution decisions should inspect these diagnostics: an empty address
-list does not establish that the original header contained no addresses.
-`structural-recovery` means the stdlib's interpretation could not be used; it
-is not by itself proof of an RFC violation. This recovery policy is not a full
-RFC validator or a guarantee of how every mail client displays malformed mail.
-The complete original header values remain available through `from_raw`,
-`to_raw`, etc.; literal headers colliding with computed metadata remain in
-`headers` and `message.get_all(...)`.
-
-Display names decode RFC 2047 encoded words only where the header grammar
-permits them. For example, an unquoted `=?utf-8?Q?Alice?=` becomes `Alice`,
-whereas the same text inside a quoted display name remains literal. Decoded
-punctuation cannot introduce another mailbox, and decoding happens only once.
-Recoverable encoded words longer than 75 characters remain readable and
-produce an `overlong-encoded-word` address diagnostic.
-
-### Trace recovery
-
-`Received` clause boundaries and the timestamp separator respect comments,
-quoted strings, domain literals and angle addresses. Ambiguous delimiters keep
-the original field in `received[*]["raw"]` and produce
-`received_header_defects` entries with `reason`, `raw`, `recovered`, `header`
-and zero-based `occurrence`. These diagnostics set `has_defects` and the
-`ReceivedHeaderDefect` category and appear in full and partial JSON output.
-An ambiguous trusted hop stops sender-IP attribution; older headers cannot
-supply a replacement IP. Balanced, unrecognized obsolete trace syntax remains
-raw without being declared invalid solely because it is obsolete.
-
-Envelope annotations (`envelope-from` and `envelope-sender`) are scanned
-without regex backtracking, preserving quoted delimiters, comments, domain
-literals and obsolete routes. Nested or unterminated envelope paths are not
-selected as addresses: `nested-envelope-address` or
-`unclosed-envelope-address` diagnostics retain the complete original field,
-including folding, while other trace clauses remain available. For these
-diagnostics, `recovered` indicates whether a later complete path was recovered
-from an affected clause after the outer path closes. Markers use ASCII
-case equivalence only; Unicode lookalikes remain literal evidence.
-Repeated reasons are aggregated per header to avoid
-duplicating the raw evidence for every malformed fragment. These annotations
-are lexical extractions, not full SMTP mailbox validation; the existing output
-for the valid null sender `<>` remains an absent envelope value.
-
-### Date diagnostics
-
-Impossible calendar dates, clock components and numeric timezone minutes no
-longer normalize silently into different timestamps. They return `None` and
-set `has_defects`. A mismatched weekday retains the numerical calendar date
-and records the inconsistency. `date_header_defects` covers every `Date`,
-`Resent-Date` and parsed `Received` timestamp, with `reason`, `raw`,
-`recovered`, selected ISO `value` (or `None`), `header` and zero-based
-`occurrence`. It appears in full/partial JSON and uses `DateHeaderDefect`.
-
-Valid obsolete comments, short years and alphabetic zones remain supported.
-Leap seconds map to the next representable Python datetime; the raw field
-retains `:60`. The historical UTC representation for `-0000` and unknown
-alphabetic zones does not establish the sender's local timezone. Dates outside
-Python's datetime range carry `date-out-of-range` diagnostics.
-
-### Inline text and charset recovery
-
-A named `text/plain` or `text/html` part with explicit
-`Content-Disposition: inline` appears in both the corresponding text collection
-and `attachments`. The attachment retains its filename, metadata and payload
-bytes. This additional body view is excluded for binary content, explicit
-attachments and named inline parts inside an attached MIME container. HTML is
-returned as text; parsing does not render it or fetch referenced resources.
-
-Body decoding tries the declared charset against the original bytes. When that
-fails, UTF-8 recovery keeps mislabeled readable text available and records a
-`CharsetDecodeDefect`, including the part index, charset and recovery outcome.
-If UTF-8 also fails, the text view uses replacement characters and reports that
-loss; the original bytes remain available in the MIME part and any attachment.
-Recovery sets `has_defects` even when the recovered text is readable.
-
-Raw UTF-8 filenames and MIME metadata remain readable without changing the
-original headers or payload. Invalid metadata bytes produce `MimeHeaderDefect`
-with escaped raw evidence, the header occurrence and MIME part index. A charset
-decoder that produces a non-Unicode scalar also triggers recovery: names retain
-their literal encoded form and text retains a safe byte-derived view, keeping
-JSON and CLI output encodable as UTF-8.
-
-A malformed RFC 2231 parameter does not stop the parse, whatever Python's
-`email` package does with it. A multipart boundary whose charset refuses the
-octets (`boundary*=undefined''%41%42`) is read as the package reads a value
-with an unknown charset, the percent-decoded octets as Latin-1 (`AB`), so its
-parts are still found. A parameter with numbered and unnumbered sections
-(`filename*0=report; filename*=utf-8''evil.exe; filename*1=.pdf`), or with a
-section given twice (`filename*0=b.exe; filename*0=a`), is read on every
-Python as the current releases read it: an unnumbered section is section 0,
-or is dropped when section 0 exists (`report.pdf`), and equal sections keep
-the order of the header (`b.exea`). A section number too long to be a number
-leaves that parameter under its literal name.
-The other parameters of the header are read as usual. Each case is a
-`MimeHeaderDefect` of that MIME part, with the value as evidence:
-`invalid-boundary-parameter` or `invalid-parameter-continuation`.
-
-A multipart whose boundary is empty (`boundary=""`, `boundary*=utf-8''`, a
-value of only white space) is still read with the delimiters `--` and `----`,
-and its header is kept as received. RFC 2046 section 5.1.1 requires a boundary
-of 1 to 70 characters, so the part reports the `MimeHeaderDefect`
-`invalid-boundary-parameter: empty` with the raw parameter value.
-
-Header decoding is strict. An unknown charset, invalid byte sequence or
-non-Unicode scalar leaves the complete original header value literal instead
-of dropping bytes or mixing a decoded prefix with the original. A
-`HeaderDecodeDefect` sets `has_defects`; `mail.header_decoding_defects` contains
-`reason`, `raw`, `header`, zero-based `occurrence`, zero-based MIME `part` and
-`recovered`. Here `recovered=True` means the literal evidence is available,
-not that decoding succeeded. This also covers nested non-address headers;
-address display names retain their existing context-aware diagnostics.
-Malformed encoded attachment names remain literal with `MimeHeaderDefect`.
-Raw Unicode text remains readable alongside encoded-words; decoding leaves
-literal spans intact and removes only ASCII folding whitespace between
-adjacent encoded-words. The optional RFC 2231 language suffix, such as
-`UTF-8*en`, is separated from the charset before strict decoding.
-
-### Resource limits for container representations
-
-Attached multipart containers and forwarded messages can repeat the same
-descendant payloads many times. Their optional textual representations share
-a per-message serialization budget. Preflight estimates reject expensive
-subtrees before copying; actual generator visits and writes to all internal
-text/byte buffers are also charged, including failed charset fallbacks.
-The character-work budget is 32 times the original tree's estimated size,
-with a floor of 1 Mi characters and a ceiling of 32 Mi characters. The estimate
-includes raw header/payload lengths and 256 characters of overhead per part.
-The node-visit budget is 16 times the number of MIME parts, with a floor of
-1,024 and a ceiling of 100,000. These are work units, not an input-size limit
-or an exact process-memory allowance.
-
-When a representation cannot fit, it is omitted entirely from `attachments`;
-no empty or truncated file is invented. `ResourceLimitDefect` sets
-`has_defects`, and `mail.resource_limit_defects` records its `reason`, MIME
-`part`, `filename` and `recovered=False`. Child attachments and neighboring
-body parts continue to be recovered under the existing disposition rules.
-The original container remains accessible at
-`list(mail.message.walk())[defect["part"]]` for ordinary MIME-tree parts.
-Recovered epilogue parts have indices after that original tree and remain
-traceable to the original epilogue text. Neither a resource limit nor a
-recovery diagnostic establishes malicious intent or invalid MIME syntax.
-
-Both new diagnostic properties always return lists. Nonempty lists appear
-in full and partial JSON output; literal wire headers colliding with those
-names remain accessible through `headers` and `message`. The serialization
-budget applies during parsing to container copies, not to input ingestion,
-individual leaf payloads, or an explicit later `message_as_string` request.
-Applications processing untrusted mail should still bound input size and
-isolate workers according to their own resource constraints.
-
-`message_as_string` raises `MailParserRecursionError` when the message is
-nested too deeply to flatten. Flattening needs more stack per MIME nesting
-level than parsing, so this can happen for a message that parsed without
-error: with the default interpreter recursion limit, at roughly 250 levels.
-Deep nesting is not a MIME syntax violation and sets no defect. `mail.message`
-and `mail.mime_tree` still expose the original tree.
-
-## Message structure
-
-`mail.mime_tree` describes the MIME tree: one entry per MIME part, in the
-order of the wire, containers included. Entry `i` is part `i`, the number
-defect messages quote as `part N`. Each entry names its enclosing part in
-`parent`, so the list is flat however deeply a sender nests the message.
+## Quick start
 
 ```python
 import mailparser
 
 mail = mailparser.parse_from_file("example_mail")
-for part in mail.mime_tree:
-    print(
-        "  " * part["depth"],
-        part["index"],
-        part["content_type"],
-        part["roles"],
-    )
 
-print(mailparser.render_structure(mail))
+mail.from_  # [('Sender Name', 'sender@example.com')]
+mail.to  # [('Recipient', 'recipient@example.com')]
+mail.subject  # 'Invoice'
+mail.date  # datetime with timezone
+mail.attachments  # [{'filename': 'invoice.pdf', 'payload': '...base64...', ...}]
+mail.received  # one dict per hop, first hop first
+mail.mime_tree  # one dict per MIME part
+mail.has_defects  # True when anything needed recovery or broke a rule
+mail.defects_categories  # {'AddressHeaderDefect', ...}
+mail.mail_json  # the whole parsed mail as JSON
+
+print(mailparser.render_structure(mail))  # headers, delivery path and MIME tree as text
+```
+
+From the command line:
+
+```shell
+mail-parser -f example_mail -j            # parsed mail as JSON
+mail-parser -f example_mail -st           # draw the structure
+mail-parser -f example_mail -j --mime-tree  # JSON of the mail, then JSON of the MIME tree
+```
+
+## The parsed mail
+
+### Parsing functions and input handling
+
+```python
+import mailparser
+
+mail = mailparser.parse_from_bytes(byte_mail)  # bytes
+mail = mailparser.parse_from_file(f)  # file path, read as bytes
+mail = mailparser.parse_from_file_obj(fp)  # file object
+mail = mailparser.parse_from_string(raw_mail)  # text already decoded by the caller
+mail = mailparser.parse_from_file_msg(outlook_mail)  # Outlook .msg
+mail = mailparser.MailParser(message)  # an email.message.Message the caller parsed
+```
+
+- **Bytes are the forensic input.** File paths are read as bytes, so undecodable octets and the
+  original MIME line endings are preserved just like `parse_from_bytes()`. Declared charsets apply
+  to the body; UTF-8 recovery applies when the declared decode fails, not by guessing which valid
+  interpretation the sender intended. Undecodable header octets appear as Python's
+  `surrogateescape` code points (`\udcff` is the byte `FF`).
+- **Strings are text.** `parse_from_string()` accepts text the caller decoded. It may hold lone
+  surrogates, which are reported as evidence rather than failing the parse.
+- **A caller's message is never changed.** `MailParser(message)` reads a message parsed with the
+  `email` package under any policy; `message_as_string` and the attached containers are flattened
+  through a copy. One limit lies in the `email` package itself: with the default `compat32`
+  policy, `email.message_from_string()` raises `UnicodeEncodeError` before mail-parser is involved
+  when `Content-Type` or `Content-Transfer-Encoding` holds a lone surrogate. Pass the text to
+  `parse_from_string()` instead.
+
+### Properties
+
+Every parsed element is available in **three forms**:
+
+- `mail.to`: the Python object (list, dict, string or datetime);
+- `mail.to_json`: the same value as JSON;
+- `mail.to_raw`: the original header text, exactly as it appears in the message.
+
+**Standard headers** are properties: `bcc`, `cc`, `date`, `delivered_to`, `from_` (`from` is a
+Python keyword), `message_id`, `received`, `reply_to`, `subject`, `to`. Address headers return a
+list of `(display_name, address)` tuples.
+
+**Any other header** is reached by replacing hyphens with underscores: `mail.X_MSMail_Priority`
+reads `X-MSMail-Priority`. This convenience, and the `_json` / `_raw` suffixes, apply only to
+attribute access written by you. Names read out of a message, the keys of `mail` and `headers`, are
+looked up literally: a header genuinely named `X_Spam_Flag` or `Subject_json` keeps its own name
+and its own value, and a header named like a method (`Parse`, `Headers_json`) is still a header.
+Attribute names beginning with an underscore are not headers and raise `AttributeError`.
+
+**Computed components:**
+
+| Property                                                                                                                                                | Content                                                                                                                                                                                |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `body`                                                                                                                                                  | The text parts (`text_plain`, then `text_html`, then `text_not_managed`) joined with `--- mail_boundary ---` lines.                                                                    |
+| `text_plain`, `text_html`                                                                                                                               | Lists of the plain-text and HTML body parts. HTML is returned as text, never rendered.                                                                                                 |
+| `text_not_managed`                                                                                                                                      | Text parts of other subtypes.                                                                                                                                                          |
+| `headers`                                                                                                                                               | One key per header name as written, with its decoded value: address headers as `(name, address)` tuples (first occurrence), the others as a string, or a list when the header repeats. |
+| `attachments`                                                                                                                                           | One dict per attachment, see [Attachments](#attachments).                                                                                                                              |
+| `received`                                                                                                                                              | One dict per hop, see [Delivery path](#delivery-path).                                                                                                                                 |
+| `get_server_ipaddress(trust)`                                                                                                                           | The sender's IP as seen by the first `Received` header that contains `trust`, or `None`. Never falls back to older, forgeable hops.                                                    |
+| `to_domains`                                                                                                                                            | The recipient domains.                                                                                                                                                                 |
+| `timezone`                                                                                                                                              | The offset of `date` from UTC in hours, as text (`'+1.0'`); `0` without a date.                                                                                                        |
+| `mime_tree`                                                                                                                                             | One dict per MIME part, see [Message structure](#message-structure).                                                                                                                   |
+| `has_defects`, `defects`, `defects_categories`                                                                                                          | The defect summary, see [Defects](#defects).                                                                                                                                           |
+| `address_header_defects`, `received_header_defects`, `date_header_defects`, `header_decoding_defects`, `resource_limit_defects`, `parser_error_defects` | The structured diagnostics, always lists.                                                                                                                                              |
+| `mail`, `mail_json`                                                                                                                                     | Everything above in one dict / JSON document (the structured diagnostics only when nonempty).                                                                                          |
+| `mail_partial`                                                                                                                                          | The same with the main headers only.                                                                                                                                                   |
+| `message`, `message_as_string`                                                                                                                          | The underlying `email.message.Message` and the message flattened back to text.                                                                                                         |
+
+`mail.subject` removes folding CRLF followed by a space or tab
+([RFC 5322 section 2.2.3](https://www.rfc-editor.org/rfc/rfc5322.html#section-2.2.3)) before
+decoding encoded words; LF-only folds are accepted too. `mail.subject_raw` and `mail.message`
+keep the original folding. If an encoded word cannot be decoded, the complete literal Subject is
+kept and `header_decoding_defects` says why.
+
+### Attachments
+
+Each entry of `mail.attachments` is a dict:
+
+| Key                         | Content                                                                                                                                                                                                                                            |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `filename`                  | The decoded name as the sender wrote it. **Untrusted**: never use it to build a filesystem path.                                                                                                                                                   |
+| `safe_filename`             | The name reduced to a basename that fits the filesystem limit, or `None` when no usable basename exists.                                                                                                                                           |
+| `payload`                   | For a file: base64 of the bytes the recipient received, whatever encoding it was sent with. For an attached container (`message/rfc822`, `multipart/*`): the flattened message text, or its base64 when that text holds octets that are not UTF-8. |
+| `binary`                    | `True` for a file (kept as bytes, text files included); `False` for an attached container published as text.                                                                                                                                       |
+| `mail_content_type`         | The MIME type.                                                                                                                                                                                                                                     |
+| `content_transfer_encoding` | `base64` for a file: a part sent with another encoding is re-encoded, so the payload always matches the encoding it declares. The declared encoding for a container.                                                                               |
+| `content-disposition`       | `attachment`, `inline`, or the declared value.                                                                                                                                                                                                     |
+| `content-id`, `charset`     | The declared `Content-ID` and charset.                                                                                                                                                                                                             |
+
+Write them to disk with `mail.write_attachments(base_path)`. It validates containment, rejects
+symlink destinations and deduplicates names within the batch (case-insensitively, because APFS,
+exFAT and SMB collapse `Invoice.pdf` and `invoice.pdf`). A single unusable attachment never costs
+the rest of the batch: a name that cannot be sanitized, a payload that cannot be decoded or a failed
+write is logged and skipped. A containment failure raises `MailParserPathError` and stops the batch.
+
+### Delivery path
+
+`mail.received` lists the `Received` headers as hops, first hop first. Each hop has `hop`, the
+clauses the header holds (`from`, `by`, `via`, `with`, `id`, `for`, `envelope_from`,
+`envelope_sender`), `date`, `date_utc` and `delay` (seconds since the previous hop). A header that
+cannot be interpreted keeps `hop`, `delay` and `raw`, the header as written, and
+`received_header_defects` says why.
+
+`get_server_ipaddress(trust)` returns the IP of the sender as seen by the first `Received` header
+that contains the string `trust` (the name of your own mail server). Only the `from` clause of that
+hop is searched, the sender-supplied HELO name is excluded, and the result is `None` when the hop
+names no public IP. Attribution never falls back to older `Received` headers, which the sender is
+free to forge.
+
+## Message structure
+
+### The MIME tree
+
+`mail.mime_tree` describes the MIME tree as a flat list: one entry per part in wire order,
+containers included. Entry `i` is part `i`, the number every defect message quotes as `part N`,
+and each entry names its enclosing part in `parent`, so the list stays flat however deeply a
+sender nests the message.
+
+```python
+for part in mail.mime_tree:
+    print("  " * part["depth"], part["index"], part["content_type"], part["roles"])
 ```
 
 | Key                         | Meaning                                                                                    |
@@ -540,32 +286,25 @@ print(mailparser.render_structure(mail))
 | `recovered`                 | `True` for a part recovered from an epilogue.                                              |
 | `embedded_headers`          | Literal `from`, `subject` and `date` of a message enclosed in a `message/*` part.          |
 
-The tree is the structure on the wire annotated with the parser's
-interpretation, so the two can be compared: named inline text has the roles
-`attachment` and `body`, an attached multipart has `container` and
-`attachment`, and a leaf with no role was exposed neither as body text nor as
-an attachment. Values are the ones the message declares; apart from
-`content_type`, an absent header is `None`, never a default. A part whose
-container representation was omitted for the
-[resource limit](#resource-limits-for-container-representations) keeps the
-`attachment` role, has `attachment` set to `None` and carries
-`ResourceLimitDefect`.
+The tree is the structure on the wire annotated with the parser's interpretation, so the two can
+be compared: named inline text has the roles `attachment` and `body`, an attached multipart has
+`container` and `attachment`, and a leaf with no role was exposed neither as body text nor as an
+attachment. Values are the ones the message declares; apart from `content_type`, an absent header
+is `None`, never a default. A part whose container representation was omitted for the
+[resource limit](#resource-limits) keeps the `attachment` role, has `attachment` set to `None` and
+carries `ResourceLimitDefect`.
 
-`mail.mime_tree_json` is the same list as JSON. The tree is not part of
-`mail.mail` or `mail.mail_json`, which are unchanged. `mime_tree` is a
-computed name: a wire header called `Mime-Tree` stays readable through
-`mail.headers`.
+`mail.mime_tree_json` is the same list as JSON. The tree is not part of `mail.mail` or
+`mail.mail_json`; it is a computed name, so a wire header called `Mime-Tree` stays readable through
+`mail.headers`. It is built the first time it is read, with one entry per part, and the number of
+parts is chosen by the sender: about 400 bytes of JSON per entry, so a 2.7 MiB message made of
+400,000 empty parts yields a 159 MiB tree. Bound the input size, or the number of entries you keep,
+when the tree of untrusted mail is stored or sent on.
 
-The tree is built the first time it is read. It has one entry per part, and
-the number of parts is chosen by the sender: about 400 bytes of JSON per
-entry, so a 2.7 MiB message made of 400,000 empty parts yields a 159 MiB
-tree. Bound the input size, or the number of entries you keep, when the tree
-of untrusted mail is stored or sent on. A boundary that an RFC 2231 charset
-decodes to something that is not text is shown with `\udXXX` escapes and
-reported as `MimeHeaderDefect`; one the charset cannot decode at all is shown
-as its percent-decoded octets read as Latin-1, with the same defect.
+### The drawing
 
-`mailparser.render_structure(mail)` draws the message structure as text:
+`mailparser.render_structure(mail)` draws the message as text, in three sections: the main
+headers, the delivery path and the MIME tree. The command line prints it with `-st`.
 
 ```text
 MESSAGE
@@ -599,64 +338,142 @@ MIME TREE
   └─ 7 application/octet-stream  base64  1.0 MB  [attachment]  disposition:attachment  "Bollettino.pdf"
 ```
 
-A warning mark means a defect the parser recorded for that hop or part; a
-delay is printed as a number and never judged. Parts nested deeper than 32
-levels are counted on one line instead of being drawn. Pass `ascii_only=True`
-for ASCII connectors.
+A warning mark means a defect the parser recorded for that hop or part; a delay is printed as a
+number and never judged. Parts nested deeper than 32 levels are counted on one line instead of being
+drawn. Pass `ascii_only=True` for ASCII connectors.
 
-The drawing is safe to print: text taken from the message is cut to a bounded
-width, and control characters, ANSI escapes, bidirectional and zero-width
-formatting characters, and characters that draw nothing, are shown as visible
-escapes such as `\x1b`. Letters of different scripts that merely look alike
-are not detected. The values
-in `mime_tree`, `headers` and `received` are not escaped. They are untrusted
-text chosen by the sender: escape them before putting them in HTML, a terminal
-or a diagram language.
+The drawing is safe to print: text taken from the message is cut to a bounded width, and control
+characters, ANSI escapes, bidirectional and zero-width formatting characters, and characters that
+draw nothing, are shown as visible escapes such as `\x1b`. Letters of different scripts that merely
+look alike are not detected. The values in `mime_tree`, `headers` and `received` are **not**
+escaped: they are untrusted text chosen by the sender, so escape them before putting them in HTML,
+a terminal or a diagram language.
 
-## Defects and Their Critical Role in Email Security
+## Defects
 
-### Inspecting defects and recovered evidence
+### What a defect is
 
-A defect is a parsing anomaly, an inconsistent value, or a recovery/ambiguity
-diagnostic; it does not by itself establish malicious intent or an RFC violation.
-During parsing, mail-parser collects Python `email` defects from the MIME tree
-and adds its own address, trace, date, charset and MIME-metadata diagnostics:
-`mail.has_defects` becomes `True`, `mail.defects_categories` contains the category
-names, and `mail.defects` contains a list of dictionaries mapping a content type
-(for example `multipart/mixed`) or a diagnostic group (`address-headers`,
-`received-headers`, `date-headers`, `mime-headers`) to lists of textual
-descriptions. `AddressHeaderDefect`, `ReceivedHeaderDefect` and `DateHeaderDefect`
-also populate `mail.address_header_defects`, `mail.received_header_defects` and
-`mail.date_header_defects`, respectively; these properties always exist and are
-empty lists when there are no corresponding diagnostics. Their entries contain
-`reason`, `raw`, `header`, zero-based `occurrence` and `recovered`, plus address
-`candidates` or the selected ISO date `value` where applicable. All occurrences
-are examined, including repeated headers, while address properties and `mail.date`
-retain first-occurrence semantics. `recovered=True` means a value was recovered,
-not that the original input was valid; ambiguous address candidates remain
-evidence rather than selected mailboxes, and valid neighbours remain available.
-`CharsetDecodeDefect`, `MimeHeaderDefect` and collected standard-library defects
-have textual entries in `mail.defects`, without dedicated structured properties;
-the standard-library categories are described in
-[Python's defect reference](https://docs.python.org/3/library/email.errors.html),
-but this is not a guarantee that every defect Python can detect is collected
-(for example, transfer-decoding defects added after the MIME-tree collection may
-remain only in a part's `defects`). Full and partial output always include
-`has_defects`; when defects exist they include `defects` and
-`defects_categories`, with structured header diagnostics included when nonempty
-(JSON represents the category set as a list). Original evidence remains accessible
-through header properties such as `mail.from_raw`, `mail.message`, and individual
-MIME parts. A "bad epilogue" has no separate category or `epilogue_defects`
-property: `StartBoundaryNotFoundDefect` activates an attempt to recover a part
-between the declared boundary markers in the top-level `mail.message.epilogue`,
-and recovered content enters the usual text/attachment outputs without a separate
-recovery-success diagnostic. This is a limited recovery path, not a scan of every
-nested epilogue; an exception during this attempt is logged. An ordinary epilogue
-is permitted by [RFC 2046 section 5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)
-and is not itself a defect. The examples below cover each reporting family,
-successful and unsuccessful recovery, repeated headers, multiple simultaneous
-defects and valid controls; `has_defects=False` only means the implemented checks
-found no anomalies, not that the email passed a complete RFC validation.
+A defect is a parsing anomaly, an inconsistent value, or a recovery or ambiguity diagnostic. It
+does not by itself establish malicious intent or an RFC violation, and `has_defects=False` only
+means the implemented checks found no anomalies, not that the email passed a complete RFC
+validation. What a defect does establish is that **a parser had to make a choice**: the message can
+be read in more than one way, and a filter, a gateway and a mail client may not read it alike. That
+difference is what an attacker exploits to hide a payload or a misleading name, and it is what
+mail-parser makes visible.
+
+Three rules hold for every defect:
+
+- **Nothing is dropped.** The recovered value is what the properties return; the original stays in
+  `mail.message`, in the `*_raw` properties and in the `raw` field of the diagnostic.
+- **Recovery is not compliance.** `recovered=True` means a value was recovered, not that the input
+  was valid; the defect stays.
+- **Neighbours survive.** A malformed address, hop, date or part never changes how the valid ones
+  next to it are read.
+
+### Where defects appear
+
+| Property                  | Content                                                                                                                                                                                                                                                                           |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `has_defects`             | `True` when anything below is nonempty.                                                                                                                                                                                                                                           |
+| `defects_categories`      | The set of category names (a list in JSON), for example `{"AddressHeaderDefect", "StartBoundaryNotFoundDefect"}`.                                                                                                                                                                 |
+| `defects`                 | A list of dicts mapping a content type (`multipart/mixed`) or a group (`address-headers`, `received-headers`, `date-headers`, `header-decoding`, `mime-headers`, `mime-resources`, `parser-errors`) to lists of textual descriptions. Inspect every entry, not only `defects[0]`. |
+| `address_header_defects`  | Structured entries: `reason`, `raw`, `recovered`, `candidates`, `header`, `occurrence`.                                                                                                                                                                                           |
+| `received_header_defects` | `reason`, `raw`, `recovered`, `header`, `occurrence`.                                                                                                                                                                                                                             |
+| `date_header_defects`     | `reason`, `raw`, `recovered`, the selected ISO `value` or `None`, `header`, `occurrence`.                                                                                                                                                                                         |
+| `header_decoding_defects` | `reason`, `raw`, `header`, `occurrence`, `part`, `recovered`.                                                                                                                                                                                                                     |
+| `resource_limit_defects`  | `reason`, `part`, `filename`, `recovered`.                                                                                                                                                                                                                                        |
+| `parser_error_defects`    | `reason`, `unit`, `header`, `occurrence`, `part`, `raw`, `truncated`, `recovered`, `exception`, `detail`.                                                                                                                                                                         |
+| `mime_tree[i]["defects"]` | The categories recorded against part `i`.                                                                                                                                                                                                                                         |
+
+`occurrence` is zero-based and counts repeated headers of the same name; every occurrence is
+examined, while the address properties and `mail.date` keep the first one. The structured lists
+always exist, are empty when there is nothing to report, and appear in `mail`, `mail_partial` and
+their JSON only when nonempty. Standard-library defects and `CharsetDecodeDefect`,
+`MimeHeaderDefect`, `PayloadEncodingDefect` have textual entries in `defects` only.
+
+### Catalogue of defects
+
+| Category                                                                                                                                                                                     | Found in                                            | Reasons and meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AddressHeaderDefect`                                                                                                                                                                        | `address_header_defects`, group `address-headers`   | `invalid-display-name` (text that looks like an address before `<...>`), `invalid-or-ambiguous-address`, `structural-recovery` (the standard library's reading could not be used), `unclosed-delimiter`, `unmatched-delimiter`, `unclosed-group`, `unmatched-group`, `unmatched-angle`, `nested-angle`, `ambiguous-angle-address`, `invalid-angle-address`, `invalid-group-name`, `invalid-group-boundary`, `invalid-utf8`, `invalid-encoded-word`, `overlong-encoded-word`, `undelimited-encoded-word`, `control-characters-in-encoded-word`, `encoded-word-in-quoted-string`. |
+| `ReceivedHeaderDefect`                                                                                                                                                                       | `received_header_defects`, group `received-headers` | `unclosed-comment`, `unclosed-quoted-string`, `unclosed-domain-literal`, `unclosed-angle-address`, `nested-angle-address`, `unexpected-comment-close`, `misplaced-date-separator`, `ambiguous-date-separators`, `nested-envelope-address`, `unclosed-envelope-address`.                                                                                                                                                                                                                                                                                                         |
+| `DateHeaderDefect`                                                                                                                                                                           | `date_header_defects`, group `date-headers`         | `invalid-date-syntax`, `invalid-calendar-date` (31 February), `invalid-time` (25:00), `invalid-zone`, `weekday-mismatch` (the date is kept), `date-out-of-range`, `invalid-utf8`. Covers `Date`, `Resent-Date` and the timestamp of every `Received` hop.                                                                                                                                                                                                                                                                                                                       |
+| `HeaderDecodeDefect`                                                                                                                                                                         | `header_decoding_defects`, group `header-decoding`  | `invalid-encoded-word` (with a detail: `LookupError` for an unknown charset, `invalid-charset-name`, `punycode-charset`, a malformed payload), `undelimited-encoded-word`, `control-characters-in-encoded-word`, `invalid-utf8`. The whole header stays literal.                                                                                                                                                                                                                                                                                                                |
+| `MimeHeaderDefect`                                                                                                                                                                           | group `mime-headers`, `mime_tree[i]["defects"]`     | `invalid-boundary-parameter` (`empty`, `missing`, characters outside bchars, more than 70 characters, trailing space, `matches the delimiter of part N`, a value its charset cannot decode), `invalid-parameter-continuation` (RFC 2231 sections), `invalid-filename-charset`, `invalid-charset-parameter`, damaged filename bytes.                                                                                                                                                                                                                                             |
+| `CharsetDecodeDefect`                                                                                                                                                                        | `defects`, keyed by the part's content type         | The declared body charset failed; the text is UTF-8 or replacement characters, the bytes stay in the part.                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `PayloadEncodingDefect`                                                                                                                                                                      | `defects`, keyed by the part's content type         | A payload held octets that are not UTF-8, or text the email package had to rewrite; the attachment is binary base64 of the wire octets.                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `ResourceLimitDefect`                                                                                                                                                                        | `resource_limit_defects`, group `mime-resources`    | `container-serialization-limit`: the textual copy of an attached container exceeded the per-message budget and was omitted.                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `ParserErrorDefect`                                                                                                                                                                          | `parser_error_defects`, group `parser-errors`       | `unexpected-parser-error` in one `unit` (`address-header`, `date-header`, `received-header`, `header-decoding`, `mime-part`, `epilogue-recovery`). A parser bug: see [below](#when-the-parser-reports-its-own-failure).                                                                                                                                                                                                                                                                                                                                                         |
+| Standard library (`NoBoundaryInMultipartDefect`, `StartBoundaryNotFoundDefect`, `CloseBoundaryNotFoundDefect`, `MultipartInvariantViolationDefect`, `MissingHeaderBodySeparatorDefect`, ...) | `defects`, keyed by the part's content type         | The structure defects of Python's [`email.errors`](https://docs.python.org/3/library/email.errors.html). `StartBoundaryNotFoundDefect` means content sits outside the declared MIME structure and triggers the epilogue recovery.                                                                                                                                                                                                                                                                                                                                               |
+
+### Using defects in a pipeline
+
+The JSON of `mail.mail_json` carries `has_defects`, `defects`, `defects_categories` and every
+nonempty structured list, so a downstream system needs no Python to act on them; `mail-parser -j`
+prints the same document. In Python, a triage step reads the categories and the structured entries:
+
+```python
+import mailparser
+
+PARSER_BUGS = {"ParserErrorDefect"}
+NEEDS_REVIEW = {
+    "AddressHeaderDefect",  # a name or mailbox needed recovery
+    "StartBoundaryNotFoundDefect",  # content outside the declared MIME structure
+    "MimeHeaderDefect",  # a boundary, filename or charset outside its grammar
+}
+MISLEADING_NAMES = {"invalid-display-name", "encoded-word-in-quoted-string"}
+
+
+def triage(mail):
+    """Return what a filter needs to know about one parsed mail."""
+    names = [
+        candidate["display_name"]
+        for defect in mail.address_header_defects
+        if defect["reason"] in MISLEADING_NAMES
+        for candidate in defect["candidates"]
+    ]
+    return {
+        "review": bool(mail.defects_categories & NEEDS_REVIEW),
+        "parser_bug": bool(mail.defects_categories & PARSER_BUGS),
+        "misleading_names": names,
+        "hidden_parts": [p["index"] for p in mail.mime_tree if p["recovered"]],
+        "unparsed_hops": [h["raw"] for h in mail.received if "by" not in h],
+    }
+
+
+mail = mailparser.parse_from_string(
+    "From: billing@trusted.example <billing@vendor.example>\r\n"
+    'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+    '--b\r\nContent-Type: multipart/alternative; boundary="b"\r\n\r\n'
+    "--b\r\nContent-Type: text/plain\r\n\r\nHello\r\n--b--\r\n"
+    '--b\r\nContent-Type: application/octet-stream; name="evidence.txt"\r\n'
+    'Content-Disposition: attachment; filename="evidence.txt"\r\n'
+    "Content-Transfer-Encoding: base64\r\n\r\nSGVsbG8=\r\n--b--\r\n"
+)
+result = triage(mail)
+assert result["review"] is True
+assert result["parser_bug"] is False
+assert result["misleading_names"] == ["billing@trusted.example"]
+assert result["hidden_parts"] == [3]
+assert mail.attachments[0]["filename"] == "evidence.txt"
+```
+
+Things to keep in mind when you build on defects:
+
+- Read `defects_categories` for routing and the structured lists for the evidence; the textual
+  `defects` entries are for humans and logs.
+- An empty address list does not prove the header held no address: check
+  `address_header_defects` before attributing or filtering on the sender.
+- A `recovered` part in `mime_tree` is content another parser may not show; treat the attachments
+  it holds as hidden.
+- Escape every value you print or render: `headers`, `received`, `mime_tree` and the diagnostics
+  hold the sender's text unescaped.
+- Bound the input size and the size of what you store: the number of parts, hops and headers is
+  chosen by the sender.
+
+### Examples
+
+Each block below is an assertion that holds; run them to see the shape of every reporting family.
 
 ```python
 import base64
@@ -753,7 +570,7 @@ assert {d["header"] for d in mail.date_header_defects} == {
 }
 
 # 6. Charset: failed declared decoding, then readable UTF-8 or replacement text.
-for payload, expected in [(b"caf\xc3\xa9", "café"), (b"a\xffb", "a\ufffdb")]:
+for payload, expected in [(b"caf\xc3\xa9", "café"), (b"a\xffb", "a�b")]:
     mail = mailparser.parse_from_bytes(
         b"Content-Type: text/plain; charset=ascii\r\n\r\n" + payload
     )
@@ -769,7 +586,11 @@ mail = mailparser.parse_from_bytes(
     b"Content-Transfer-Encoding: base64\r\n\r\nSGVsbG8="
 )
 assert "MimeHeaderDefect" in mail.defects_categories
-assert "\\xff" in " ".join(mail.defects[0]["mime-headers"])
+assert any(
+    "\\xff" in text
+    for entry in mail.defects
+    for text in entry.get("mime-headers", [])
+)
 assert base64.b64decode(mail.attachments[0]["payload"]) == b"Hello"
 
 # 8. Standard-library structure defects: missing parameter/start/closing boundary.
@@ -845,178 +666,132 @@ for raw in [
     assert mail.date_header_defects == []
 ```
 
-Email structural defects are not merely technical curiosities—they represent **potential security
-vulnerabilities** that sophisticated attackers actively exploit to bypass spam filters, antivirus
-scanners, and email security gateways.
+### When the parser reports its own failure
 
-### Real-World Threat Scenarios
+Two artifacts mean **a bug in mail-parser, not a property of the message**:
 
-Malformed MIME boundaries, for example, can conceal illegitimate epilogue sections containing:
+- `MailParserUnexpectedError`, raised when an exception the parser did not expect escapes while
+  parsing one message or reading one of its properties. It names the class of the original
+  exception, carries a bounded copy of its message and the original as `__cause__`; the traceback
+  is logged, never put in the text.
+- `ParserErrorDefect`, recorded in `mail.parser_error_defects` when the failure was confined to
+  one unit of the message: one address header occurrence, one `Date`, one `Received` hop, one
+  header to decode, one MIME part or the epilogue recovery. That unit is absent from the result
+  (`from_ == []`, `date is None`, a raw-only hop, a part with no text and no attachment), its
+  neighbours are parsed as usual, and the entry keeps the wire text of the unit in `raw` (at most
+  1024 characters, `truncated` says when it was cut), with `exception` and `detail`.
 
-- **Malware Payloads**: Executable files or scripts hidden in non-standard message parts
-- **Phishing Links**: Obfuscated URLs that bypass pattern-matching filters
-- **Command-and-Control Data**: Encoded instructions for compromised systems
-- **Data Exfiltration**: Steganographically hidden sensitive information
+What to do with one:
 
-### mail-parser's Security Advantage
+1. **Keep the message.** It is the reproducer, and the parse is otherwise usable.
+1. **Open a public [issue](https://github.com/SpamScope/mail-parser/issues)** with the message (or
+   the `raw` of the entry), the Python version and the output of `mail-parser -f <file> -d -j`, or a
+   pull request with a regression test. It is not a security report: see
+   [SECURITY.md](SECURITY.md) for what is, and for the one exception, a failure that comes together
+   with another in-scope impact.
+1. **Expect a fix that parses the field.** Every such entry is meant to become either normal
+   parsing of that unit or a specific, named defect in a later release; neither artifact is a
+   permanent classification.
 
-mail-parser was **specifically engineered for security analysis and digital forensics**, with defect
-detection as a core feature rather than an afterthought. The library captures and categorizes even
-subtle structural anomalies that other parsers silently ignore or mishandle.
+`MailParserError`, `RecursionError` and `MemoryError` are never turned into a defect: a message
+nested too deep ends the parse with `MailParserRecursionError`.
 
-By leveraging mail-parser's defect detection, security teams can:
+## Forensic recovery
 
-- **Expose Hidden Content**: Discover deliberately obfuscated message parts that may contain
-  malicious payloads.
-- **Identify Attack Patterns**: Recognize non-standard formatting techniques used by threat actors
-  to evade detection.
-- **Enable Deep Forensics**: Conduct thorough structural analysis of suspicious emails during
-  incident response.
-- **Strengthen Defenses**: Build more resilient email security rules based on identified defect
-  patterns.
-- **Ensure Compliance**: Verify that outbound emails meet RFC standards to avoid delivery issues.
+Every section below is the short form of a rule; the complete rules, with every edge case and the
+defect it records, are in [docs/forensic-recovery.md](docs/forensic-recovery.md).
 
-This robust defect detection mechanism has made mail-parser the **trusted choice for security
-platforms like SpamScope**, where identifying malicious intent hidden in structural anomalies can
-mean the difference between a blocked threat and a successful attack.
+### Addresses
 
-# Reporting Security Issues
+Address properties return `(display_name, address)` tuples. Selection respects quoted strings,
+escapes, nested comments, groups and folding whitespace, and follows three rules:
 
-Do not report vulnerabilities in public issues. See [SECURITY.md](SECURITY.md) for supported
-versions, private reporting channels and the disclosure process.
+- a complete angle-address (`<...>`) wins over its display name, so
+  `billing@trusted.example <billing@vendor.example>` selects the vendor address and reports the
+  misleading name as `invalid-display-name`;
+- an address inside a comment or a quoted display name is never a candidate;
+- an ambiguous or incomplete item is left out of the tuples, its evidence and candidates kept in
+  `address_header_defects`, and the valid items next to it are read as usual.
 
-# Authors
-
-## Main Author
-
-**Fedele Mantuano**: [LinkedIn](https://www.linkedin.com/in/fmantuano/)
-
-# Installation
-
-mail-parser requires Python 3 and can be installed in seconds using pip. Follow these steps:
-
-Use the latest patch release of your Python series. mail-parser parses with
-Python's `email` package, and older patch releases take quadratic time on a
-header with many parameters: an 80 KB `Content-Type` value takes more than a
-second to parse on Python 3.9.6, 3.11.11, 3.12.8 and 3.13.2, and under 0.1
-seconds on 3.10.22, 3.12.16, 3.13.18, 3.14.10 and 3.15.2.
-
-## Quick Install
-
-1. Ensure Python 3 is installed on your system.
-1. Open your terminal or command prompt.
-1. Install mail-parser from PyPI:
-
-```bash
-pip install mail-parser
-```
-
-1. (Optional) Verify the installation:
-
-```bash
-pip show mail-parser
-```
-
-## Development Installation
-
-For contributors and developers who want to work with the source code, we recommend using `uv` for
-dependency management:
-
-```bash
-git clone https://github.com/SpamScope/mail-parser.git
-cd mail-parser
-uv sync
-```
-
-This setup installs all development and testing dependencies in an isolated virtual environment,
-ensuring a clean and reproducible development workflow.
-
-For comprehensive documentation about `uv`, visit the [official uv documentation](https://docs.astral.sh/uv/).
-
-# Usage in a Project
-
-## Basic Usage
-
-Import the `mailparser` module and use the convenient factory functions:
+Internationalized addresses ([RFC 6532](https://www.rfc-editor.org/rfc/rfc6532.html)) parse without
+defects; code points are preserved as written (no normalization, no IDNA, no trimming of
+whitespace lookalikes), and malformed UTF-8 is `invalid-utf8` evidence, never a different valid
+address. Encoded words in display names are decoded only where RFC 2047 allows them; a word that is
+malformed, glued to other text, inside a quoted string, decodes to control characters or names an
+ill-formed or `punycode` charset stays literal and is reported with its own reason.
 
 ```python
-import mailparser
-
-mail = mailparser.parse_from_bytes(byte_mail)  # Parse from bytes object
-mail = mailparser.parse_from_file(f)  # Parse from file path
-mail = mailparser.parse_from_file_msg(outlook_mail)  # Parse Outlook .msg file
-mail = mailparser.parse_from_file_obj(fp)  # Parse from file object
-mail = mailparser.parse_from_string(raw_mail)  # Parse from string
+mail = mailparser.parse_from_string(
+    "From: billing@trusted.example < billing@vendor.example >\r\n\r\n"
+)
+assert mail.from_ == [("billing@trusted.example", "billing@vendor.example")]
+assert mail.address_header_defects[0]["reason"] == "invalid-display-name"
 ```
 
-File paths are read as bytes, preserving undecodable octets and original MIME
-line endings just like `parse_from_bytes()`. This can expose defects that text
-decoding previously hid. Declared charsets now also apply to file input: a
-message mislabeled with a charset that successfully decodes its bytes can
-display differently from the previous unconditional UTF-8 file read. UTF-8
-recovery applies when the declared decode fails, not by guessing which valid
-interpretation the sender intended. For byte-level forensic evidence, inspect the parsed
-`message` and its `raw_items()`; undecodable header octets use Python's
-surrogateescape representation. The string API accepts text already decoded
-by its caller.
+### Received trace
 
-## Accessing Parsed Components
+`Received` clauses are split by a scanner that respects comments, quoted strings, domain literals
+and angle addresses, so a delimiter inside them is never a clause boundary. An ambiguous header
+keeps its text in `received[*]["raw"]` and is explained in `received_header_defects`; an ambiguous
+trusted hop stops sender-IP attribution rather than letting an older, forgeable hop supply the IP.
+Envelope annotations (`envelope-from`, `envelope-sender`) are lexical extractions, scanned without
+backtracking: a nested or unterminated path is reported, not selected. Obsolete trace syntax that is
+balanced stays raw and is not called invalid for being obsolete.
 
-Once parsed, access all email components through intuitive properties:
+### Dates
 
-```python
-mail.attachments  # List of all attachments with metadata
-mail.body  # Complete message body
-mail.date  # Parsed datetime object (UTC)
-mail.defects  # List of RFC compliance defects
-mail.defects_categories  # Categorized defect types
-mail.delivered_to  # Delivery address
-mail.from_  # Sender information
-mail.get_server_ipaddress(trust="my_server_mail_trust")  # Reliable sender IP
-mail.headers  # All headers as structured object
-mail.mail  # Fully tokenized mail object
-mail.message  # Underlying email.message.Message object
-mail.message_as_string  # Reconstructed message as string
-mail.message_id  # Unique message identifier
-mail.mime_tree  # One entry per MIME part, with its enclosing part
-mail.received  # Parsed routing information (hop-by-hop)
-mail.subject  # Email subject
-mail.text_plain  # Plain text body parts (list)
-mail.text_html  # HTML body parts (list)
-mail.text_not_managed  # Unprocessed text parts (check logs for subtypes)
-mail.to  # Recipient information
-mail.to_domains  # Extracted recipient domains
-mail.timezone  # Timezone information (offset from UTC)
-mail.mail_partial  # Partial mail object (main parts only)
-```
+An impossible date (`31 Feb`), time (`25:00`) or zone gives `None` and a defect instead of silently
+becoming another timestamp. A wrong weekday keeps the numerical date and records
+`weekday-mismatch`. The same checks apply to `Date`, `Resent-Date` and the timestamp of every
+`Received` hop, each with its `header` and `occurrence` in `date_header_defects`. Obsolete but
+valid forms (comments, two-digit years, alphabetic zones) are accepted; leap seconds map to the next
+representable datetime and the raw text keeps `:60`.
 
-## Saving Attachments to Disk
+### Text, charsets and payloads
 
-Write all attachments to a specified directory:
+- A body is decoded with its declared charset; when that fails, readable UTF-8 is used and
+  `CharsetDecodeDefect` says so, then replacement characters if UTF-8 fails too. The bytes stay in
+  the MIME part.
+- An attachment `payload` is base64 of the bytes the recipient received, so its hash is the hash of
+  the file. Octets that are not UTF-8 in a text payload, or text the email package had to rewrite,
+  are reported as `PayloadEncodingDefect`.
+- Headers are written back as stored: `message_as_string` never re-encodes non-ASCII text as an
+  encoded word, so a message parsed from bytes keeps its octets as surrogate escapes there.
+- Header decoding is strict: an unknown charset, an invalid byte sequence or a non-Unicode scalar
+  leaves the whole header literal, with `HeaderDecodeDefect`, instead of dropping bytes or mixing
+  a decoded prefix with the original.
+- A charset name outside RFC 2978 (`utf-8é`), and `punycode` in any position, are treated as
+  charsets that name no codec, on every Python version.
+- A named `text/plain` or `text/html` part declared `inline` appears both in the text collections
+  and in `attachments`.
 
-```python
-mail.write_attachments(base_path)
-```
+### MIME parameters and boundaries
 
-Attachment filenames are supplied by the email sender. The `filename` value in
-`mail.attachments` intentionally preserves that untrusted metadata for analysis and display. Do
-not pass it directly to `open()` or join it to a directory. The `safe_filename` field provides a
-sanitized basename when one exists, but applications saving files should prefer
-`write_attachments()`, which also validates containment, rejects symlink destinations, and
-deduplicates names within the attachment batch. Deduplication is case-insensitive, because
-APFS, exFAT and SMB collapse `Invoice.pdf` and `invoice.pdf` onto a single file.
+A malformed RFC 2231 parameter never stops the parse: a charset that refuses its octets, numbered
+and unnumbered sections mixed, a section given twice or a section number too long are read the way
+current Python releases read them, on every Python, and reported as `MimeHeaderDefect` on that
+part. Boundaries follow RFC 2046 section 5.1.1 and every departure is reported as
+`invalid-boundary-parameter` while the parts are still found: an empty or missing boundary is read
+with `--` and `----`, a boundary outside the `bchars` grammar or longer than 70 characters is read
+as the body lines hold it (on both entry points, a non-ASCII or percent-encoded one included), and
+a nested boundary that matches an enclosing delimiter is reported with the part it clashes with and
+its hidden sub-parts are recovered from the epilogue as `recovered` entries of `mime_tree`. Other
+parsers may split such a message differently: a message with this defect must not be assumed to
+show the same attachments everywhere.
 
-A single unusable attachment never costs the rest of the batch: `write_attachments()` logs a
-warning and moves on when a filename cannot be sanitized, a payload cannot be decoded, or the
-write itself fails, so the remaining attachments are still saved. A containment failure is not
-treated this way: it raises `MailParserPathError` and stops the batch.
+### Resource limits
 
-# Usage from Command Line
+The textual copies of attached containers and forwarded messages share a per-message work budget
+(32 times the estimated size of the tree, between 1 Mi and 32 Mi characters; 16 node visits per
+part, between 1,024 and 100,000). A copy that does not fit is omitted from `attachments`, never
+truncated, and `resource_limit_defects` names the part; its children and the neighbouring parts are
+still recovered. The budget bounds the parser's own copies, not the input: bound the input size and
+isolate workers according to your own constraints. `message_as_string` raises
+`MailParserRecursionError` for a message nested too deeply to flatten (about 250 levels with the
+default recursion limit); deep nesting is not a defect, and `mail.message` and `mail.mime_tree`
+still expose the tree.
 
-After installing mail-parser with pip, you can use the `mail-parser` command-line tool for quick
-email analysis, batch processing, or integration with shell scripts and pipelines.
-
-## Command-Line Options
+## Command line
 
 ```text
 usage: mail-parser [-h] (-f FILE | -s STRING | -k)
@@ -1064,57 +839,28 @@ options:
 It takes as input a raw mail and generates a parsed object.
 ```
 
-## Examples
-
-Parse an email file and output as formatted JSON:
+Examples:
 
 ```shell
-mail-parser -f example_mail -j
+mail-parser -f example_mail -j                 # parsed mail as JSON
+mail-parser -f example_mail -u -m              # subject and sender only
+mail-parser -f email.msg -o -d -j              # an Outlook file, with its defects
+mail-parser -f example_mail -st                # headers, delivery path and MIME tree as a drawing
+mail-parser -f example_mail -j --mime-tree     # JSON of the mail, then JSON of the MIME tree
+mail-parser -f example_mail -j > example.json  # logs go to stderr, stdout is JSON only
+cat raw_email.eml | mail-parser -k -j          # from stdin, for pipelines
 ```
 
-Extract only the subject and sender:
-
-```shell
-mail-parser -f example_mail -u -m
-```
-
-Analyze an Outlook .msg file with defect detection:
-
-```shell
-mail-parser -f email.msg -o -d -j
-```
-
-Draw the message structure: main headers, delivery path and MIME tree:
-
-```shell
-mail-parser -f example_mail -st
-```
-
-Print the parsed mail and its MIME tree as two consecutive JSON documents:
-
-```shell
-mail-parser -f example_mail -j --mime-tree
-```
-
-Log messages go to standard error, so standard output holds only the output
-you asked for and can be read as JSON:
-
-```shell
-mail-parser -f example_mail -j > example_mail.json
-```
-
-Parse from stdin (useful for pipelines):
-
-```shell
-cat raw_email.eml | mail-parser -k -j
-```
+Text taken from the headers reaches the terminal escaped: `-u` shows a control character, an ANSI
+escape, a bidirectional override or a zero-width character as `\x1b`, `‮` and the like (a
+backslash is doubled), as `-st` does, and the JSON options write the same characters as `\uXXXX`,
+which parses to the same value. `-b` prints the body as the message has it, since it is the content
+the analyst asked for: pipe it to `cat -v` when the source is not trusted.
 
 See the transformation from [raw email](https://gist.github.com/fedelemantuano/5dd702004c25a46b2bd60de21e67458e)
-to [beautifully parsed JSON output](https://gist.github.com/fedelemantuano/e958aa2813c898db9d2d09469db8e6f6).
+to [parsed JSON output](https://gist.github.com/fedelemantuano/e958aa2813c898db9d2d09469db8e6f6).
 
-# Exception Hierarchy
-
-mail-parser uses a well-structured exception hierarchy for precise error handling:
+## Exception hierarchy
 
 ```text
 MailParserError: Base MailParser Exception
@@ -1130,55 +876,106 @@ MailParserError: Base MailParser Exception
 \── MailParserReceivedParsingError: Raised when a received header cannot be parsed
 |
 \── MailParserRecursionError: Raised when a message is nested too deeply to parse or flatten
+|
+\── MailParserUnexpectedError: Raised when an unexpected exception escapes the parser on one message
 ```
 
-# Docker Deployment
+Every error the library raises is a `MailParserError`. `MailParserUnexpectedError` is the one that
+should never happen: see
+[When the parser reports its own failure](#when-the-parser-reports-its-own-failure).
 
-A pre-built Docker image is available for easy deployment and containerized workflows. Find the
-[official image on Docker Hub](https://hub.docker.com/r/fmantuano/spamscope-mail-parser/).
+## Reporting security issues
 
-## Quick Start with Docker
+Do not report vulnerabilities in public issues. See [SECURITY.md](SECURITY.md) for supported
+versions, private reporting channels and the disclosure process.
 
-After installing Docker, run the containerized mail-parser:
+## Docker deployment
+
+A pre-built image is on [Docker Hub](https://hub.docker.com/r/fmantuano/spamscope-mail-parser/):
 
 ```shell
 sudo docker run -it --rm -v ~/mails:/mails fmantuano/spamscope-mail-parser
 ```
 
-This command mounts your local `~/mails` directory into the container at `/mails`, allowing
-mail-parser to access your email files. You can pass any command-line options supported by
-mail-parser.
+The command mounts your local `~/mails` directory at `/mails` in the container; any command-line
+option of mail-parser can follow. A `docker-compose.yml` with a read-only mount of `~/mails` and a
+test command is in the repository: `sudo docker-compose up`.
 
-## Using Docker Compose
+## mail-parser in the ecosystem
 
-For more complex setups, a `docker-compose.yml` file is included in the repository. Run it with:
+**Packages and distributions:**
 
-```shell
-sudo docker-compose up
-```
+- **[FreeBSD](https://www.freshports.org/mail/py-mail-parser/)**: the `mail/py-mail-parser` port.
+- **[Arch User Repository (AUR)](https://aur.archlinux.org/packages/mailparser/)**: the
+  community-maintained `mailparser` package.
+- **[Debian](https://packages.debian.org/source/sid/mail-parser)**: the `mail-parser` source
+  package in Debian unstable (sid).
+- **[REMnux](https://docs.remnux.org/discover-the-tools/analyze+documents/email+messages#mail-parser)**:
+  included in the REMnux malware analysis toolkit.
 
-The default configuration includes:
+**Integrations:**
 
-- Read-only mount of your local `~/mails` directory to `/mails` in the container.
-- A test command demonstrating mail-parser functionality.
+- **[IBM Security QRadar SOAR — Parse Utilities](https://github.com/ibmresilient/resilient-community-apps/blob/main/fn_parse_utilities/README.md)**:
+  uses mail-parser to extract headers, body parts and attachments from `.eml` and `.msg` files for
+  incident response workflows.
 
-Customize the `docker-compose.yml` file to adjust mount points, command-line options, or
-environment variables for your specific use case.
+**Research use:**
 
-# Working with coding agents
+- **[A Large-Scale Empirical Study of Modern Phishing Email Content](https://arxiv.org/abs/2609.30683)**,
+  Jaehwan Park et al., arXiv preprint, September 2026: analyzes 2.9 million phishing emails and uses
+  mail-parser to extract PDF, image and calendar invitation attachments from their MIME structure
+  (Section III-A, reference 34).
 
-[AGENTS.md](AGENTS.md) is the shared source of development commands, coding
-conventions, architecture notes, and security review requirements.
-[Codex reads it automatically](https://developers.openai.com/codex/guides/agents-md).
+## Support mail-parser
+
+<p align="center">
+  <a href="https://github.com/sponsors/fedelemantuano"><img
+    src="https://img.shields.io/badge/GitHub%20Sponsors-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white"
+    alt="Sponsor on GitHub"></a>
+  <a href="https://www.paypal.com/cgi-bin/webscr?cmd=_s-xclick&amp;hosted_button_id=VEPXYP745KJF2"><img
+    src="https://img.shields.io/badge/PayPal-003087?style=for-the-badge&logo=paypal&logoColor=white"
+    alt="Donate with PayPal"></a>
+  <a href="https://github.com/SpamScope/mail-parser/blob/develop/docs/images/Bitcoin%20SpamScope.jpg?raw=true"><img
+    src="https://img.shields.io/badge/Bitcoin-F7931A?style=for-the-badge&logo=bitcoin&logoColor=white"
+    alt="Donate with Bitcoin"></a>
+</p>
+
+mail-parser is free and open source. Thousands of developers and security professionals rely on it
+for email processing and threat analysis. Every donation, whether $5 or $500, funds development
+time and infrastructure: detection of new evasion techniques, RFC compliance, performance, and
+tested releases you can trust in production.
+
+**Bitcoin address:** `bc1qxhz3tghztpjqdt7atey68s344wvmugtl55tm32`
+
+<details>
+<summary>Show Bitcoin QR code</summary>
+
+<img src="https://github.com/SpamScope/mail-parser/blob/develop/docs/images/Bitcoin%20SpamScope.jpg?raw=true"
+alt="Bitcoin QR code" width="200">
+
+</details>
+
+Thank you for supporting mail-parser!
+
+## License and authors
+
+mail-parser is available under the Apache 2 license: it can be downloaded, used and modified free
+of charge.
+
+**Main author:** Fedele Mantuano ([LinkedIn](https://www.linkedin.com/in/fmantuano/)).
+
+## Working with coding agents
+
+[AGENTS.md](AGENTS.md) is the shared source of development commands, coding conventions,
+architecture notes and security review requirements.
+[Codex reads it automatically](https://developers.openai.com/codex/guides/agents-md);
 [CLAUDE.md](CLAUDE.md) imports the same file using
-[Claude Code's import syntax](https://code.claude.com/docs/en/memory#import-additional-files),
-so updates to shared guidance belong in `AGENTS.md`.
+[Claude Code's import syntax](https://code.claude.com/docs/en/memory#import-additional-files), so
+updates to shared guidance belong in `AGENTS.md`.
 
-The existing [security reviewer](.claude/agents/security-reviewer.md) remains
-available as a Claude Code sub-agent. Codex follows the same review procedure
-as described in `AGENTS.md`.
-
-Two repository skills provide RFC parsing reviews: `mail-rfc-diff` for changed
-code and `mail-rfc-assessment` for the entire repository. Both report demonstrated
-issues with RFC references, runnable examples, and suggested resolutions. See
-[installation and usage](docs/rfc-review-skills.md) for Codex and Claude Code.
+The [security reviewer](.claude/agents/security-reviewer.md) is available as a Claude Code
+sub-agent; Codex follows the same review procedure as described in `AGENTS.md`. Two repository
+skills provide RFC parsing reviews: `mail-rfc-diff` for changed code and `mail-rfc-assessment` for
+the entire repository. Both report demonstrated issues with RFC references, runnable examples and
+suggested resolutions. See [installation and usage](docs/rfc-review-skills.md) for Codex and Claude
+Code.

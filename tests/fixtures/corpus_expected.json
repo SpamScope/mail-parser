@@ -4,9 +4,9 @@
     "mail_malformed_1/bytes": {
       "attachments": "2d28ff49565070b77e1a0a3c8eb76e287be7b16c551b331c0a31e8e337e88e95",
       "headers": "552a99598f369d274b2f1e970e5817b58a8ecd5c239f7b3c826880ab517f19ca",
-      "mail": "fbb52ec018b7d1dcf76d38d3daefd547c7f319c7a5d6d41299fcc7c4fddb3364",
+      "mail": "d7335bfdc93f0d11975e35752016db7db6af378b4975cb323468f37b38d827e2",
       "mime": "4b463f6fcbf2a77ab017822a44996c9346321148df8fb2925a38b8571285f08f",
-      "partial": "2cb2c8ffbaae031bdd620f669094c171c01a278c37da6f23140b15c5b89ffa5d",
+      "partial": "16ae4541b6272f21d32072d09713712015d33390ddb53c1590a9ab02346ac8c7",
       "text_html": "5d1f3e8e0e3432000a59e99e4a18b30c5bd081b09e8159ff201a7e1060ab44d6",
       "text_other": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_plain": "46db0fe400ee4228d58ae6cc94e876cb946a8ead664066a0c238d6e12de80715"
@@ -14,9 +14,9 @@
     "mail_malformed_1/file": {
       "attachments": "2d28ff49565070b77e1a0a3c8eb76e287be7b16c551b331c0a31e8e337e88e95",
       "headers": "552a99598f369d274b2f1e970e5817b58a8ecd5c239f7b3c826880ab517f19ca",
-      "mail": "fbb52ec018b7d1dcf76d38d3daefd547c7f319c7a5d6d41299fcc7c4fddb3364",
+      "mail": "d7335bfdc93f0d11975e35752016db7db6af378b4975cb323468f37b38d827e2",
       "mime": "4b463f6fcbf2a77ab017822a44996c9346321148df8fb2925a38b8571285f08f",
-      "partial": "2cb2c8ffbaae031bdd620f669094c171c01a278c37da6f23140b15c5b89ffa5d",
+      "partial": "16ae4541b6272f21d32072d09713712015d33390ddb53c1590a9ab02346ac8c7",
       "text_html": "5d1f3e8e0e3432000a59e99e4a18b30c5bd081b09e8159ff201a7e1060ab44d6",
       "text_other": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_plain": "46db0fe400ee4228d58ae6cc94e876cb946a8ead664066a0c238d6e12de80715"
@@ -24,9 +24,9 @@
     "mail_malformed_1/string": {
       "attachments": "2d28ff49565070b77e1a0a3c8eb76e287be7b16c551b331c0a31e8e337e88e95",
       "headers": "552a99598f369d274b2f1e970e5817b58a8ecd5c239f7b3c826880ab517f19ca",
-      "mail": "fbb52ec018b7d1dcf76d38d3daefd547c7f319c7a5d6d41299fcc7c4fddb3364",
+      "mail": "d7335bfdc93f0d11975e35752016db7db6af378b4975cb323468f37b38d827e2",
       "mime": "4b463f6fcbf2a77ab017822a44996c9346321148df8fb2925a38b8571285f08f",
-      "partial": "2cb2c8ffbaae031bdd620f669094c171c01a278c37da6f23140b15c5b89ffa5d",
+      "partial": "16ae4541b6272f21d32072d09713712015d33390ddb53c1590a9ab02346ac8c7",
       "text_html": "5d1f3e8e0e3432000a59e99e4a18b30c5bd081b09e8159ff201a7e1060ab44d6",
       "text_other": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_plain": "46db0fe400ee4228d58ae6cc94e876cb946a8ead664066a0c238d6e12de80715"
@@ -114,9 +114,9 @@
     "mail_outlook_1/string": {
       "attachments": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "headers": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-      "mail": "5dde7b38fcbdc40757924a408f53426ef5fbb5e977dd026da88331a6f6445a0b",
+      "mail": "05e3a29aff13b3d809fbf89cc224af445f9ea8d09c7d5388fb01206b118b3040",
       "mime": "a741defd3802cfd1b9e15a56f492d654ece3d0c25323d6097f5d4603ace99a2e",
-      "partial": "5dde7b38fcbdc40757924a408f53426ef5fbb5e977dd026da88331a6f6445a0b",
+      "partial": "05e3a29aff13b3d809fbf89cc224af445f9ea8d09c7d5388fb01206b118b3040",
       "text_html": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_other": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_plain": "0b0b5d3c22554f089f8ddcdb7112bdb3a4a9705c145a1987c710bc6e6620ec51"
@@ -234,9 +234,9 @@
     "mail_test_12/string": {
       "attachments": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "headers": "972b26cd599cf521b1738735ed39dc145010dd526908b9032bc5145ab38a7d31",
-      "mail": "835f4adc08dfcc473292abc6d6815fc506124bc789ea77830ecaa7f15146264a",
+      "mail": "5df86ac0e51fc44751e299f32d166ecd1a9f7d1afa30be84f4526c6e68e6767e",
       "mime": "26e127617fd9709a4b246fe1c200be5ccc39105d0dcfba30c41ff5a74df507b0",
-      "partial": "bfa3cc66089d44536af7f40c69d9a5e80b52ec9727ffe6feefdbcfffeca2b3e1",
+      "partial": "0118521aaaf02a3f4cce3ce13970272ac7ef7954befca6d916dbbf60fac78e3b",
       "text_html": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_other": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_plain": "3db1c81fc4ed22629e125087c4ae2b59bd7e8388b47bd5a447d0c0ccf5191ff1"
@@ -534,9 +534,9 @@
     "mail_test_4/string": {
       "attachments": "967a3d505f586209d91a26762e8c133fe4ce66d245e8fe060985b0ab2d07998a",
       "headers": "a94baecc84568de710761a02f08d6a21ef86115bceb60378a3dbca8df7a2858c",
-      "mail": "28379a246c2b11955d371f2daee8b22ddfc9b8b9641b1747d049df698d58d7a7",
+      "mail": "d9242ce0cd10cd4879daf9714b04b16cd7591d992a970734032c23aba216539d",
       "mime": "80b3c4b83d6441a5a8221f3537142bfd01b41e0271f3cc97b2115c4f893a4cff",
-      "partial": "2afb7b3a1f84eecab4ebfe685f39ccb1766ac3089d32daba5d48f2b890af09ac",
+      "partial": "ddcb979aee19d5533d89f0ab6028a94553eb7f54e92579356ef7b891555a428d",
       "text_html": "e5460edac5df20aa06c8b846b8bf883ec162e6d604557b154114c2ad0158c038",
       "text_other": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       "text_plain": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
@@ -717,6 +717,8 @@
     "File input: raw MIME now matches the bytes route, including non-ASCII octets and CRLF; mail_test_17 body/header folding retains original CRLF.",
     "Intentional compatibility change: mail_test_4/file now honors declared windows-1251 like the bytes route. Two UTF-8-looking C3B3 sequences display as Cyrillic characters rather than the old unconditional UTF-8 interpretation; original bytes remain intact.",
     "mail_outlook_1 is a binary MSG container passed to generic EML APIs in this corpus: raw bytes are preserved, body newline/UTF-8 replacement recovery differs. This is not an Outlook conversion test.",
-    "Strict header decoding: mail_test_9 contains byte 0x8c invalid for declared gb2312. Subject now retains both original encoded-words and folding with HeaderDecodeDefect and occurrence/part evidence, instead of a lossy UTF-8 fallback. Only mail/partial/headers fingerprints change; MIME and body/attachment hashes remain identical."
+    "Strict header decoding: mail_test_9 contains byte 0x8c invalid for declared gb2312. Subject now retains both original encoded-words and folding with HeaderDecodeDefect and occurrence/part evidence, instead of a lossy UTF-8 fallback. Only mail/partial/headers fingerprints change; MIME and body/attachment hashes remain identical.",
+    "Nested boundary: mail_malformed_1 reuses the boundary of its enclosing multipart for the inner part, which now carries an invalid-boundary-parameter MimeHeaderDefect. Only mail/partial fingerprints change; MIME, body and attachment hashes remain identical.",
+    "Payload rewrite: the string route of mail_outlook_1, mail_test_4 and mail_test_12 carries non-ASCII text that the email package rewrites as escapes to decode it. A PayloadEncodingDefect now says so, counting every code point above U+007F and naming how the email package decodes it (one Latin-1 octet for U+0080..U+00FF, \\uXXXX or \\UXXXXXXXX text for the rest, octet escapes included); only mail/partial fingerprints change, MIME, body and attachment hashes remain identical. The wording was later extended from \\uXXXX text to \\uXXXX or \\UXXXXXXXX text (an astral character gives the longer form); only mail/partial fingerprints of the same string routes changed again."
   ]
 }

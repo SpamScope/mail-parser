@@ -19,9 +19,12 @@ limitations under the License.
 from __future__ import annotations
 
 import base64
+import binascii
+import codecs
 import contextlib
 import contextvars
 import email
+import email.charset
 import email.errors
 import email.header
 import email.message
@@ -45,12 +48,24 @@ from email.generator import Generator
 from email.header import decode_header
 from email.message import Message
 from email.policy import Compat32
+from typing import Any
 from unicodedata import normalize
 
-from mailparser.addresses import parse_address_header
+from mailparser.addresses import (
+    encoded_word_charset,
+    has_control_characters,
+    has_invalid_encoded_text,
+    has_spaced_encoded_text,
+    is_charset_name,
+    is_delimited,
+    is_punycode,
+    parse_address_header,
+)
 from mailparser.const import (
     _ENCODED_WORD_RE,
+    _SPACED_ENCODED_WORD_RE,
     ADDRESSES_HEADERS,
+    BOUNDARY_NOT_BCHARS_RE,
     OTHERS_PARTS,
 )
 from mailparser.dates import date_diagnostics, parse_mail_date
@@ -63,7 +78,7 @@ from mailparser.exceptions import (
     MailParserRecursionError,
 )
 from mailparser.received import extract_envelope_address, split_received
-from mailparser.serialization import bounded_flatten
+from mailparser.serialization import bounded_flatten, stored_text
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +89,63 @@ _MSGCONVERT_TIMEOUT = 60
 # What a codec named by the sender raises when it cannot be applied: an
 # unknown or non-text codec, an octet it refuses, a NUL in its name.
 _CHARSET_ERRORS = (LookupError, UnicodeError, ValueError)
+
+
+class InvalidCharsetName(LookupError):
+    """A sender-chosen charset name outside RFC 2978 section 2.3.
+
+    It is a ``LookupError``: every path that recovers from a charset
+    that names no codec recovers from this one, and none reaches the
+    codec registry, which reads ``utf-8\u00e9`` as ``utf-8``.
+    """
+
+
+class PunycodeCharset(InvalidCharsetName):
+    """A sender-chosen charset that resolves to the punycode codec.
+
+    It is an ``InvalidCharsetName``, so every recovery for a charset
+    that names no codec applies (the body is read as the email package
+    reads an unknown charset, never decoded with punycode), but it
+    keeps its own type: the defect detail names the reason. Decoding
+    with punycode is quadratic in the length of the text (CWE-407).
+    """
+
+
+def checked_charset(name):
+    """Return a charset name that is safe to give to a codec lookup.
+
+    Args:
+        name (str): sender-chosen charset name, without language suffix
+
+    Returns:
+        str: the same name
+
+    Raises:
+        InvalidCharsetName: if the name is empty, longer than 40
+            characters or holds a character outside RFC 2978 section 2.3
+        PunycodeCharset: if the name, an alias included, is punycode
+    """
+    if not is_charset_name(name):
+        raise InvalidCharsetName(f"ill-formed charset name: {name[:41]!r}")
+    if is_punycode(name):
+        raise PunycodeCharset("punycode is no charset for message text")
+    return name
+
+
+def _checked_param(value):
+    """Check the charset of an RFC 2231 parameter before it is decoded.
+
+    Args:
+        value: what ``get_param()`` returned: a str or, for an RFC 2231
+            value, a ``(charset, language, text)`` tuple
+
+    Raises:
+        InvalidCharsetName: if the tuple names an ill-formed charset
+    """
+    if isinstance(value, tuple) and value[0]:
+        checked_charset(value[0])
+
+
 # What a generator raises for a part it cannot write: a charset that
 # refuses the octets, or a header it will not fold. ``Header.encode()``
 # takes a form feed for a line break, which the feed parser does not.
@@ -92,6 +164,10 @@ _FLATTEN_CODE = Generator.flatten.__code__
 
 # The headers whose parameters the parser reads.
 _PARAMETER_HEADERS = ("content-type", "content-disposition")
+
+# Headers the email package reads to classify a part and decode its
+# payload.
+_READING_HEADERS = (*_PARAMETER_HEADERS, "content-transfer-encoding")
 
 # Header values whose decoded parameters are kept while a message is
 # parsed.  A part is asked for the same two values by several accessors
@@ -130,6 +206,64 @@ def _getaddresses(fieldvalues: list[str]) -> list[tuple[str, str]]:
     return email.utils.getaddresses(fieldvalues)
 
 
+def raw_header_text(value: str) -> str:
+    """Return the text a raw header value carries.
+
+    ``BytesParser`` stores every header as ASCII and keeps the original
+    octets as surrogate escapes, valid UTF-8 included. Reading the octets
+    back turns ``Caf\\udcc3\\udca9`` into ``Café``, while an octet that is
+    not UTF-8 stays a visible ``\\udcXX`` surrogate for the scanners to
+    report. A value parsed from a ``str`` can hold a surrogate that stands
+    for no octet, such as ``\\ud800``, or a non-ASCII character next to an
+    escape; ``surrogateescape`` refuses both, and the text is returned as
+    the caller wrote it. RFC 6532 section 3.2 requires valid UTF-8, so
+    the surrogate remains evidence either way.
+
+    Args:
+        value: raw header value, as ``Message.raw_items()`` returns it.
+
+    Returns:
+        str: the header text with its valid UTF-8 octets decoded.
+    """
+    try:
+        octets = value.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return value
+    return octets.decode("utf-8", "surrogateescape")
+
+
+def _header_text(header: email.header.Header) -> str:
+    """Return the text of a ``Header`` with invalid octets kept visible.
+
+    Address identity must not pass through ported_string's NFC
+    normalization, decode errors="ignore", or Unicode whitespace
+    stripping. Keep invalid octets as surrogates for the scanner to
+    flag, rather than joining their neighbours into a new mailbox.
+    """
+    try:
+        encoded = header.encode()
+    except UnicodeEncodeError:
+        # ``Header.encode()`` reads every surrogate as an escaped octet.
+        # The ``unknown-8bit`` Header the email package builds for a str
+        # holding a surrogate outside U+DC80..U+DCFF, or a non-ASCII
+        # character next to one, therefore refuses to encode, as does
+        # ``str()`` on it: read the text the Header holds instead.
+        chunks = header._chunks  # type: ignore[attr-defined]
+        return raw_header_text("".join(text for text, _ in chunks))
+    chunks = []
+    for data, charset in decode_header(encoded):
+        if isinstance(data, bytes):
+            charset = charset if charset != "unknown-8bit" else "utf-8"
+            try:
+                data = data.decode(
+                    checked_charset(charset or "utf-8"), "surrogateescape"
+                )
+            except (LookupError, UnicodeError):
+                data = data.decode("utf-8", "surrogateescape")
+        chunks.append(data)
+    return "".join(chunks)
+
+
 def get_addresses(
     raw_header: str | email.header.Header | None,
     *,
@@ -156,22 +290,9 @@ def get_addresses(
     if raw_header is None:
         return []
     if isinstance(raw_header, email.header.Header):
-        # Address identity must not pass through ported_string's NFC
-        # normalization, decode errors="ignore", or Unicode whitespace
-        # stripping. Keep invalid octets as surrogates for the scanner to
-        # flag, rather than joining their neighbours into a new mailbox.
-        chunks = []
-        for data, charset in decode_header(raw_header.encode()):
-            if isinstance(data, bytes):
-                charset = charset if charset != "unknown-8bit" else "utf-8"
-                try:
-                    data = data.decode(charset or "utf-8", "surrogateescape")
-                except (LookupError, UnicodeError):
-                    data = data.decode("utf-8", "surrogateescape")
-            chunks.append(data)
-        raw_header = "".join(chunks)
-    elif not isinstance(raw_header, str):
-        raw_header = str(raw_header)
+        raw_header = _header_text(raw_header)
+    else:
+        raw_header = raw_header_text(str(raw_header))
     if not raw_header.strip(" \t\r\n"):
         return _getaddresses([raw_header])
     parsed, diagnostics = parse_address_header(
@@ -254,19 +375,82 @@ def ported_string(raw_data, encoding="utf-8", errors="ignore"):
         return str(raw_data, "utf-8", errors)
 
 
-def _header_text_chunks(source):
-    """Decode encoded tokens without recoding their literal Unicode spans."""
+HeaderDiagnostic = namedtuple("HeaderDiagnostic", "reason raw detail failed")
+HeaderDiagnostic.__doc__ = (
+    "Evidence about the encoded words of one header value. ``failed`` is "
+    "true when the value could not be decoded and stays literal."
+)
+
+# Text kept around a glued encoded word in a diagnostic, per side.
+_GLUE_CONTEXT = 16
+
+
+def _glued_span(source, start, end):
+    """Return an encoded word with the text glued to it, bounded."""
+    left, right = start, end
+    while (
+        left > max(0, start - _GLUE_CONTEXT) and not source[left - 1].isspace()
+    ):
+        left -= 1
+    while (
+        right < min(len(source), end + _GLUE_CONTEXT)
+        and not source[right].isspace()
+    ):
+        right += 1
+    return source[left:right]
+
+
+def _encoded_word_flaws(source):
+    """Find encoded words that break RFC 2047 without stopping decoding.
+
+    One diagnostic per reason, for the first offending span, so a value
+    made of many of them costs no more evidence than one.
+
+    Args:
+        source: header text
+
+    Returns:
+        dict: reason to the text of its first span, in order of finding
+    """
+    flaws = {}
+    for match in _SPACED_ENCODED_WORD_RE.finditer(source):
+        if has_spaced_encoded_text(match):
+            flaws.setdefault("invalid-encoded-word", match.group())
+        elif "undelimited-encoded-word" not in flaws and not is_delimited(
+            source, match.start(), match.end(), comment=True, quoted=True
+        ):
+            flaws["undelimited-encoded-word"] = _glued_span(
+                source, match.start(), match.end()
+            )
+    return flaws
+
+
+def _header_text_chunks(source, flaws=None):
+    """Decode encoded tokens without recoding their literal Unicode spans.
+
+    Args:
+        source: header text
+        flaws: optional dict that receives, per reason, the first word
+            whose decoded text holds a control character
+    """
     position = 0
     for match in _ENCODED_WORD_RE.finditer(source):
         literal = source[position : match.start()]
         # Only ASCII folding whitespace between encoded words disappears.
         if not position or literal.strip(" \t\r\n"):
             yield literal
+        if has_invalid_encoded_text(match):
+            raise ValueError("invalid base64 payload in encoded word")
+        checked_charset(encoded_word_charset(match))
         for data, charset in decode_header(match.group()):
             if isinstance(data, bytes):
                 # RFC 2231 language metadata is not part of the codec name.
                 encoding = (charset or "utf-8").split("*", 1)[0]
                 data = data.decode(encoding)
+            if flaws is not None and has_control_characters(data):
+                flaws.setdefault(
+                    "control-characters-in-encoded-word", match.group()
+                )
             yield data
         position = match.end()
     yield source[position:]
@@ -285,7 +469,7 @@ def literal_text(value):
     Returns:
         str: text that encodes as UTF-8
     """
-    text = str(value)
+    text = stored_text(value)
     try:
         octets = text.encode("utf-8", "surrogateescape")
     except UnicodeEncodeError:
@@ -294,13 +478,156 @@ def literal_text(value):
     return octets.decode("utf-8", "backslashreplace")
 
 
+# Bounds of the text a failed unit reports: the raw value and the
+# exception message are both chosen by the sender.
+PARSER_ERROR_RAW_LIMIT = 1024
+PARSER_ERROR_DETAIL_LIMIT = 200
+# A failure that is a decision of the parser, not a bug confined to one
+# unit: the hierarchy, the stack and the memory keep their own handling.
+PASS_THROUGH_ERRORS = (MailParserError, RecursionError, MemoryError)
+
+
+class BoundedText(str):
+    """Text already bounded by its builder, with the cut it made.
+
+    Attributes:
+        truncated (bool): whether the builder cut the evidence
+    """
+
+    truncated = False
+
+
+def bounded_lines(lines, limit):
+    """Join lines, each shown with at most ``limit`` characters.
+
+    Every line is escaped by ``literal_text()`` and then bounded, so
+    the bound holds for what is reported, not for what was read.  A cut
+    never leaves a fragment of an escape.
+
+    Args:
+        lines (list of str): the lines to show
+        limit (int): maximum length of a shown line
+
+    Returns:
+        BoundedText: the lines joined by line breaks
+    """
+    shown = []
+    cut = False
+    for line in lines:
+        # Escaping only lengthens text: cutting the input first is safe.
+        text = literal_text(line[:limit])
+        if len(text) > limit or len(line) > limit:
+            cut = True
+        if len(text) > limit:
+            text = text[:limit]
+            start = text.rfind("\\")
+            if start > limit - 6:
+                text = text[:start]
+        shown.append(text)
+    result = BoundedText("\n".join(shown))
+    result.truncated = cut
+    return result
+
+
+class UnitGuard:
+    """Context manager that turns an unexpected failure into a defect.
+
+    One guard covers one unit of the message: a header occurrence, a
+    Received hop, a MIME part.  An ``Exception`` raised inside it is
+    logged with its traceback, reported to ``sink`` as a defect dict and
+    swallowed, so the neighbouring units still parse.  ``MailParserError``,
+    ``RecursionError`` and ``MemoryError`` are never caught, and neither
+    is anything that is not an ``Exception``.
+
+    Attributes:
+        failed (bool): whether the unit raised and was swallowed
+    """
+
+    def __init__(
+        self, unit, sink, *, header=None, occurrence=None, part=None, raw=""
+    ):
+        """Describe the unit.
+
+        Args:
+            unit (str): kind of unit, such as ``"address-header"``
+            sink (callable): receives the defect dict of a failure; None
+                disables the guard and every exception propagates
+            header (str): lowercased header name, when the unit has one
+            occurrence (int): zero-based occurrence of the header
+            part (int): index of the MIME part, when the unit has one
+            raw (str): wire text of the unit, kept as evidence
+        """
+        self.unit = unit
+        self.sink = sink
+        self.header = header
+        self.occurrence = occurrence
+        self.part = part
+        self.raw = raw
+        self.failed = False
+
+    def __enter__(self):
+        """Start guarding the unit."""
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        """Report an unexpected failure and swallow it.
+
+        Returns:
+            bool: True when the exception was reported and swallowed
+        """
+        if (
+            self.sink is None
+            or exc is None
+            or not isinstance(exc, Exception)
+            or isinstance(exc, PASS_THROUGH_ERRORS)
+        ):
+            return False
+        self.failed = True
+        # The raw value is attacker-sized: it goes to the defect, never
+        # to the log.
+        log.error(
+            "Unexpected %s in unit %s (header %r, occurrence %r, part %r)",
+            exc_type.__name__,
+            self.unit,
+            self.header,
+            self.occurrence,
+            self.part,
+            exc_info=(exc_type, exc, traceback),
+        )
+        text = str(self.raw)
+        truncated = len(text) > PARSER_ERROR_RAW_LIMIT or getattr(
+            self.raw, "truncated", False
+        )
+        self.sink(
+            {
+                "reason": "unexpected-parser-error",
+                "unit": self.unit,
+                "header": self.header,
+                "occurrence": self.occurrence,
+                "part": self.part,
+                "raw": literal_text(text[:PARSER_ERROR_RAW_LIMIT])[
+                    :PARSER_ERROR_RAW_LIMIT
+                ],
+                "truncated": truncated,
+                "recovered": False,
+                "exception": exc_type.__name__,
+                "detail": literal_text(str(exc)[:PARSER_ERROR_DETAIL_LIMIT])[
+                    :PARSER_ERROR_DETAIL_LIMIT
+                ],
+            }
+        )
+        return True
+
+
 def decode_header_part(header, *, defects=None):
     """
     Given a raw header returns a decoded header
 
     Args:
         header (string): header to decode
-        defects (list): optional destination for unsafe decoded text evidence
+        defects (list): optional destination for ``HeaderDiagnostic``
+            evidence: a value that cannot be decoded (``failed``), and
+            encoded words that break RFC 2047 but are still read
 
     Returns:
         str
@@ -308,6 +635,7 @@ def decode_header_part(header, *, defects=None):
     if not header:
         return str()
 
+    flaws = {}
     try:
         source = header
         if isinstance(source, str):
@@ -316,13 +644,28 @@ def decode_header_part(header, *, defects=None):
             source = source.encode("utf-8", "surrogateescape").decode("utf-8")
         elif isinstance(source, email.header.Header):
             source = source.encode()
-        output = ported_string("".join(_header_text_chunks(source)))
+        if defects is not None:
+            flaws = _encoded_word_flaws(source)
+        decoded_flaws = {}
+        output = ported_string(
+            "".join(_header_text_chunks(source, decoded_flaws))
+        )
         output.encode("utf-8")
     except (HeaderParseError, LookupError, UnicodeError, ValueError) as exc:
         if defects is not None:
-            defects.append(
-                f"invalid-encoded-word: {type(exc).__name__}; raw={header!r}"
-            )
+            reason = "invalid-encoded-word"
+            raw = str(header).encode("utf-8", "backslashreplace").decode()
+            if isinstance(exc, PunycodeCharset):
+                cause = "punycode-charset"
+            elif isinstance(exc, InvalidCharsetName):
+                cause = "invalid-charset-name"
+            else:
+                cause = type(exc).__name__
+            detail = f"{reason}: {cause}; raw={header!r}"
+            # The literal value is the evidence of the failure itself.
+            flaws.pop(reason, None)
+            defects.append(HeaderDiagnostic(reason, raw, detail, True))
+            defects.extend(_flaw_diagnostics(flaws))
         # Return the whole literal value, never a decoded prefix plus the
         # original. Escape surrogates so JSON/CLI sinks remain usable.
         return (
@@ -331,7 +674,22 @@ def decode_header_part(header, *, defects=None):
             .decode("utf-8")
             .strip()
         )
+    if defects is not None:
+        defects.extend(_flaw_diagnostics({**flaws, **decoded_flaws}))
     return output.strip()
+
+
+def _flaw_diagnostics(flaws):
+    """Turn found flaws into diagnostics of a value that was decoded."""
+    return [
+        HeaderDiagnostic(
+            reason,
+            raw.encode("utf-8", "backslashreplace").decode("utf-8"),
+            f"{reason}; raw={raw!r}",
+            False,
+        )
+        for reason, raw in flaws.items()
+    ]
 
 
 def _renumbered(pairs):
@@ -446,10 +804,14 @@ def _decoded_boundary(part, failobj=None, *, defects=None):
     Returns:
         The boundary, or failobj.
     """
+    missing = object()
+    value = part.get_param("boundary", missing)
+    if value is missing:
+        return failobj
     try:
-        return Message.get_boundary(part, failobj)
+        _checked_param(value)
+        return email.utils.collapse_rfc2231_value(value).rstrip()
     except _CHARSET_ERRORS:
-        value = part.get_param("boundary")
         if defects is not None:
             defects.append(f"invalid-boundary-parameter: raw={value!r}")
         return email.utils.unquote(value[2]).rstrip()
@@ -483,6 +845,212 @@ def _keeping_empty_boundaries():
         _FLATTENING.reset(token)
 
 
+class _TextHeader(email.header.Header):
+    """``unknown-8bit`` Header whose ``str()`` is the text it was built from.
+
+    ``Header.__str__()`` reads every surrogate of such a Header as an
+    escaped octet and raises ``UnicodeEncodeError`` on one that is none.
+    """
+
+    def __init__(self, text: str, name: str):
+        super().__init__(
+            text, charset=email.charset.UNKNOWN8BIT, header_name=name
+        )
+        self._text = text
+
+    def __str__(self):
+        return self._text
+
+
+# The line breaks the feed parser recognises (RFC 5322 section 2.2.3).
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+# The ASCII characters ``str.splitlines()`` breaks at that the feed
+# parser does not.
+_SPLITLINES_ONLY_RE = re.compile("[\x0b\x0c\x1c-\x1e]")
+
+
+def _compat_lines(lines):
+    """Return the lines of an ASCII value as ``Compat32`` writes them
+    when it does not fold.
+
+    ``email.header.Header`` drops one space that ends a line, except at
+    the end of a single-line value, drops a continuation line that is
+    nothing else, and appends a continuation line of other white space
+    to the line before it.  Its cost is quadratic in the number of
+    words of a line, which is why the lines are rebuilt here.
+
+    Args:
+        lines: lines of the value, split at CRLF, CR and LF.
+
+    Returns:
+        the lines to join with the line separator.
+    """
+    written = []
+    for number, line in enumerate(lines):
+        if (
+            len(lines) > 1
+            and line.endswith(" ")
+            and not line.endswith(("  ", "\t "))
+        ):
+            line = line[:-1]
+        if number == 0 or line and not line.isspace():
+            written.append(line)
+        elif line:
+            written[-1] += line
+    return written
+
+
+class RecoveringPolicy(Compat32):
+    """``compat32`` whose fetched headers never refuse a lone surrogate.
+
+    ``Compat32.header_fetch_parse()`` wraps a str value holding surrogates
+    in an ``unknown-8bit`` ``Header``, whose ``str()`` and ``encode()``
+    read every surrogate as an escaped octet and raise
+    ``UnicodeEncodeError`` on a surrogate outside U+DC80..U+DCFF, or on a
+    non-ASCII character next to one.  Only a str given to
+    ``parse_from_string()`` can hold either.  The email package calls
+    ``str()`` on the fetched value itself, in ``get_content_type()``
+    while it parses and in ``get_payload()`` and ``get_params()`` while
+    it reads, where no caller can catch it.  Such a value is fetched as a
+    Header whose ``str()`` is the text, so the surrogate stays visible
+    evidence; its ``encode()`` still raises, which the flattening
+    fallback of ``as_string_safe()`` handles as before.  Every message
+    the parser builds carries ``RECOVERING_POLICY``, so that the parts of
+    one message share the policy object ``_refusing_parts()`` compares.
+    """
+
+    def header_fetch_parse(self, name, value):
+        header = super().header_fetch_parse(name, value)
+        if isinstance(header, email.header.Header) and isinstance(value, str):
+            try:
+                value.encode("ascii", "surrogateescape")
+            except UnicodeEncodeError:
+                return _TextHeader(value, name)
+        return header
+
+    def fold(self, name, value):
+        """Write a str value as it is stored, where ``Compat32`` is slow.
+
+        ``Compat32`` builds an ``email.header.Header`` from the value
+        and encodes it.  Without a line length limit (the flattening of
+        an attached container, ``as_string()``) that is quadratic in the
+        length of the value, and a non-ASCII value comes out as encoded
+        words the sender did not send.  A value is written as stored
+        when it is non-ASCII, when no line length limit applies or when
+        it holds a character ``str.splitlines()`` breaks at and the feed
+        parser does not (form feed, U+001C..U+001E): the line breaks the
+        parser recognises (CRLF, CR, LF) are replaced by the line
+        separator of the policy, and nothing else is a break.  Without a
+        limit an ASCII value keeps what ``Compat32`` does to it besides
+        folding: see ``_compat_lines()``.  With a limit, an ASCII value
+        is folded by ``Compat32`` as before.  A ``Header`` object goes
+        through ``Compat32``.  A line break that is not followed by
+        white space cannot be stored by the parser, but a caller-built
+        message holds one: the line becomes a continuation of the value
+        (a space is put in front of it), so that it is never a header
+        of its own, a blank line or a delimiter.
+
+        Args:
+            name: header name.
+            value: stored header value.
+
+        Returns:
+            The folded header, line separator included.
+        """
+        if not isinstance(value, str):
+            return super().fold(name, value)
+        ascii_value = value.isascii() and not _SPLITLINES_ONLY_RE.search(value)
+        lines = _LINE_BREAK_RE.split(value)
+        if any(line[:1] not in (" ", "\t") for line in lines[1:]):
+            lines[1:] = [
+                line if line[:1] in (" ", "\t") else f" {line}"
+                for line in lines[1:]
+            ]
+            value = "\n".join(lines)
+        if ascii_value and self.max_line_length:
+            return super().fold(name, value)
+        if ascii_value:
+            lines = _compat_lines(lines)
+        return f"{name}: {self.linesep.join(lines)}{self.linesep}"
+
+    def fold_binary(self, name, value):
+        """Write a str value as ``fold()`` does, as UTF-8 octets.
+
+        A message parsed from bytes holds its 8-bit octets as surrogate
+        escapes, which become the wire octets again; a str parsed with
+        real text gives the UTF-8 octets.  A lone surrogate outside the
+        escape range raises ``UnicodeEncodeError``, which refuses the
+        pass as it did.
+        """
+        if not isinstance(value, str):
+            return super().fold_binary(name, value)
+        return self.fold(name, value).encode("utf-8", "surrogateescape")
+
+
+RECOVERING_POLICY = RecoveringPolicy()
+
+
+class _RawPolicy(Compat32):
+    """``compat32`` that fetches a header value exactly as stored."""
+
+    def header_fetch_parse(self, name, value):
+        return value
+
+
+_RAW_POLICY = _RawPolicy()
+_REPLACEMENT = "\ufffd"
+_ESCAPES_RE = re.compile("[\udc80-\udcff]")
+
+
+def text_items(part):
+    """Yield the header fields of a part with every value as text.
+
+    A part of the caller can store an ``email.header.Header`` where the
+    feed parser stores a str; the readers of raw values take text.
+
+    Args:
+        part (email.message.Message): the part to read
+
+    Yields:
+        tuple: (name, ``stored_text()`` of the stored value), in order
+    """
+    for name, value in part.raw_items():
+        yield name, stored_text(value)
+
+
+def fetch_header(policy, name, raw):
+    """Fetch one header value through ``policy`` without raising.
+
+    Only a message of the caller can hold a value that its policy
+    refuses: a lone surrogate, either when the value is fetched
+    (``email.policy.default``) or in the ``str()`` of the fetched value
+    (``compat32``, which defers the error to the reader), or a header
+    the header registry cannot parse (``From: "`` raises ``IndexError``
+    from the stdlib).  The policy is the caller's code, so whatever it
+    raises, the value is fetched through ``RECOVERING_POLICY`` instead:
+    the text stays visible and no reader of the value raises.
+
+    Args:
+        policy (email.policy.Policy): policy of the message
+        name (string): header name
+        raw (string): raw header value as stored in the message
+
+    Returns:
+        the value as ``policy`` fetches it, or as ``RECOVERING_POLICY``
+        fetches it when ``policy`` refuses it; the text of it when that
+        is an ``email.header.Header``, through ``stored_text()``
+    """
+    try:
+        value = policy.header_fetch_parse(name, raw)
+        str(value)
+    except Exception:
+        value = RECOVERING_POLICY.header_fetch_parse(name, raw)
+    if isinstance(value, email.header.Header):
+        # A caller stores a Header where the parser stores a str.
+        return stored_text(value)
+    return value
+
+
 class RecoveringMessage(Message):
     """Message whose parameters the email package can always use.
 
@@ -499,21 +1067,91 @@ class RecoveringMessage(Message):
 
     @classmethod
     def reading(cls, part):
-        """Return a message of this class with the parameters of a part.
+        """Return a message of this class that reads like a part.
+
+        The email package calls ``str()`` on the value of a header it
+        reads. A policy of the caller can make that raise for a lone
+        surrogate, so a part of the caller is read through a copy that
+        carries ``RECOVERING_POLICY``, never through the part.
 
         Args:
             part (email.message.Message): a part of any message class.
 
         Returns:
             RecoveringMessage: the part itself, or for a plain message
-            of the caller a copy of its headers that carry parameters
+            of the caller a copy of the headers that carry parameters
+            or the transfer encoding, with its default type and a
+            reference to its payload. The part is not changed.
         """
         if isinstance(part, cls):
             return part
-        copy = cls()
-        for name, value in part.raw_items():
-            if name.lower() in _PARAMETER_HEADERS:
-                copy[name] = value
+        return cls._reading_copy(part)
+
+    @classmethod
+    def flattening_copy(cls, part):
+        """Return a copy of a subtree that the generator can flatten.
+
+        The generator reads parameters of the parts it writes, and
+        stores the boundary it invents for an empty one with
+        ``set_boundary()``.  Run on a plain message of the caller it can
+        raise out of the stdlib, and it rewrites the caller's header.
+        The copy is made of this class under ``RECOVERING_POLICY``: the
+        headers are copied as they are, the default type, preamble and
+        epilogue too, a leaf shares its payload and a container gets a
+        new list of converted sub-parts.  No part of the caller is
+        changed.
+
+        The conversion is iterative, because the nesting depth is chosen
+        by the sender, and visits each part once: its cost is the order
+        of the flattening pass that follows, never a new amplification.
+
+        Args:
+            part (email.message.Message): root of the subtree.
+
+        Returns:
+            RecoveringMessage: the part itself when it is of this class,
+            otherwise the root of the converted copy.
+        """
+        if isinstance(part, cls):
+            return part
+        root = cls._copy(part)
+        stack = [(part, root)]
+        while stack:
+            source, copy = stack.pop()
+            payload = source._payload  # type: ignore[attr-defined]
+            if not isinstance(payload, list):
+                continue
+            children = [(child, cls._copy(child)) for child in payload]
+            copy._payload = [  # type: ignore[attr-defined]
+                child_copy for _, child_copy in children
+            ]
+            stack.extend(children)
+        return root
+
+    @classmethod
+    def _reading_copy(cls, part):
+        """Return a copy of the headers a reader needs, sharing the payload."""
+        return cls._copy(part, _READING_HEADERS)
+
+    @classmethod
+    def _copy(cls, part, names=None):
+        """Copy a part under ``RECOVERING_POLICY``, sharing its payload.
+
+        Args:
+            part (email.message.Message): the part to copy.
+            names: lowercase names of the headers to keep, or None for
+                every header.
+        """
+        copy = cls(policy=RECOVERING_POLICY)
+        copy.set_default_type(part.get_default_type())
+        copy._headers = [  # type: ignore[attr-defined]
+            (name, value)
+            for name, value in part.raw_items()
+            if names is None or name.lower() in names
+        ]
+        copy._payload = part._payload  # type: ignore[attr-defined]
+        copy.preamble = part.preamble
+        copy.epilogue = part.epilogue
         return copy
 
     def _get_params_preserve(self, failobj, header):
@@ -529,8 +1167,17 @@ class RecoveringMessage(Message):
         """Return the boundary, also when its charset cannot decode it.
 
         While ``as_string_safe()`` flattens the message, an empty
-        boundary is returned as a string that is true: the generator
-        would otherwise replace it in the header of the part.
+        boundary, and the missing one of a multipart whose payload is
+        a list (only a message of the caller holds one), is returned as
+        a string that is true: the generator would otherwise invent a
+        random boundary and store it in the header of the part, and the
+        text would differ on every read.  The
+        octets of a non-ASCII boundary are kept in every pass, as the
+        header is written as stored (see ``RecoveringPolicy.fold()``),
+        so that the delimiters are the ones of the header and of the
+        body, and the pass over the bytes can write them; the same
+        read splits the message alike for the bytes and the str entry
+        points (see ``_octet_boundary()``).
 
         Args:
             failobj: value returned when the part declares no boundary.
@@ -539,16 +1186,140 @@ class RecoveringMessage(Message):
             The boundary, or failobj.
         """
         boundary = _decoded_boundary(self, failobj)
-        if boundary == "" and _FLATTENING.get():
+        if boundary and _REPLACEMENT in boundary:
+            boundary = self._octet_boundary(boundary)
+        if _FLATTENING.get() and (boundary == "" or self._is_boundaryless()):
             return _DeclaredEmptyBoundary()
         return boundary
 
-    def get_payload(self, i=None, decode=False):  # type: ignore[override]
-        """Return the payload, also for an RFC 2231 charset.
+    def _is_boundaryless(self):
+        """Tell whether this is a multipart of parts with no boundary.
+
+        Returns:
+            bool: True for a ``multipart/*`` part whose payload is a
+            list of sub-parts and whose Content-Type has no boundary
+            parameter (RFC 2046 section 5.1.1 requires one).
+        """
+        return (
+            isinstance(self._payload, list)  # type: ignore[attr-defined]
+            and self.get_content_maintype() == "multipart"
+            and self.get_param("boundary") is None
+        )
+
+    def _octet_boundary(self, boundary):
+        """Return the boundary with the octets the fetched header lost.
+
+        ``BytesParser`` stores 8-bit octets as surrogate escapes, in the
+        header and in the body alike.  ``compat32`` fetches such a
+        header as an ``unknown-8bit`` Header whose ``str()`` replaces
+        every escape with U+FFFD, so the delimiter ``--`` + boundary
+        would never match a line of the body, which keeps its escapes:
+        the parts behind it would stay hidden from the bytes entry point
+        only.  The first Content-Type is read again as stored, with the
+        parameter code of the fetched one, so that both entry points
+        split the message in the same places.
+
+        Args:
+            boundary: what the fetched header yields, holding U+FFFD.
+
+        Returns:
+            The boundary read from the stored value when that holds
+            surrogate escapes, otherwise ``boundary``.
+        """
+        stored = self._stored_content_type()
+        if stored is None:
+            return boundary
+        return _decoded_boundary(stored)
+
+    def _stored_content_type(self):
+        """Return the first Content-Type as stored, when it holds escapes.
+
+        Returns:
+            A message whose only header is the first Content-Type, read
+            without the fetch that turns each surrogate escape into
+            U+FFFD, or None when there is none or it holds no escape.
+        """
+        for name, raw in self._headers:  # type: ignore[attr-defined]
+            if name.lower() == "content-type":
+                break
+        else:
+            return None
+        if not isinstance(raw, str) or not _ESCAPES_RE.search(raw):
+            return None
+        stored = RecoveringMessage(policy=_RAW_POLICY)
+        stored["Content-Type"] = raw
+        return stored
+
+    def get_content_charset(self, failobj=None):
+        """Return the charset, refusing an ill-formed name.
+
+        ``Message`` hands the name to the codec registry, which reads
+        ``utf-8\u00e9`` as ``utf-8`` and, from Python 3.15, warns about
+        a non-ASCII name.  A name outside RFC 2978 section 2.3, written
+        directly or as the RFC 2231 charset of the parameter or decoded
+        from it, is refused as a charset that names no codec.
+
+        Args:
+            failobj: value returned when there is no readable charset.
+
+        Returns:
+            The lowercased charset name, or failobj.
+
+        Raises:
+            InvalidCharsetName: if the declared name is ill formed.
+        """
+        value = self.get_param("charset")
+        if value is None:
+            return failobj
+        if isinstance(value, tuple):
+            # RFC 2231: the text is decoded with the charset it names.
+            _checked_param(value)
+            octets = value[2].encode("raw-unicode-escape")
+            try:
+                value = str(octets, value[0] or "us-ascii")
+            except (LookupError, UnicodeError):
+                value = value[2]
+            if not value.isascii():
+                # Nothing was declared that can be read: as ``Message``.
+                return failobj
+        return checked_charset(value).lower()
+
+    def get_filename(self, failobj=None):
+        """Return the filename, refusing an ill-formed RFC 2231 charset.
+
+        Args:
+            failobj: value returned when there is no filename.
+
+        Returns:
+            The filename, or failobj.
+
+        Raises:
+            InvalidCharsetName: if the parameter names an ill-formed
+                charset.
+        """
+        value = self.get_param("filename", None, "content-disposition")
+        if value is None:
+            value = self.get_param("name", None, "content-type")
+        if value is None:
+            return failobj
+        _checked_param(value)
+        return email.utils.collapse_rfc2231_value(value).strip()
+
+    def get_payload(  # type: ignore[override]
+        self, i=None, decode=False
+    ) -> Any:
+        """Return the payload, also for an RFC 2231 charset or a surrogate.
 
         Up to Python 3.11 the text of an 8-bit payload is decoded with
         what ``get_param()`` returns, a tuple for an RFC 2231 charset:
         ``TypeError``.  Later versions use ``get_content_charset()``.
+
+        Up to Python 3.10 a str payload is encoded with
+        ``surrogateescape``, which raises ``UnicodeEncodeError`` on a
+        surrogate that stands for no octet, or on a non-ASCII character
+        next to one; only a str given to ``parse_from_string()`` can
+        hold either.  Later versions fall back to ``raw-unicode-escape``,
+        and the body is read here as they read it.
 
         Args:
             i: index of a sub-part.
@@ -557,8 +1328,42 @@ class RecoveringMessage(Message):
         Returns:
             The payload, as ``Message.get_payload()`` returns it.
         """
+        if not decode and i is None and self._ill_formed_charset():
+            # The read of ``Message`` for a charset that names no codec.
+            text = self._payload  # type: ignore[attr-defined]
+            try:
+                return text.encode("ascii", "surrogateescape").decode(
+                    "ascii", "replace"
+                )
+            except UnicodeEncodeError:
+                return text
         try:
             return super().get_payload(i, decode)
+        except UnicodeEncodeError:  # pragma: no cover - Python 3.9, 3.10
+            payload = self._payload  # type: ignore[attr-defined]
+            if i is not None or not isinstance(payload, str):
+                raise
+            if not decode:
+                # Later releases return the text as it is.
+                return payload
+            copy = self._reading_copy(self)
+            copy._payload = (  # type: ignore[attr-defined]
+                payload.encode("raw-unicode-escape").decode(
+                    "ascii", "surrogateescape"
+                )
+            )
+            return copy.get_payload(i, decode)
+        except binascii.Error:  # pragma: no cover - Python 3.9, 3.10
+            payload = self._payload  # type: ignore[attr-defined]
+            if i is not None or not decode or not isinstance(payload, str):
+                raise
+            # ``uu.decode()`` raises this for an illegal character, which
+            # ``Message`` does not catch before 3.11. Later releases return
+            # the body as it is, as for a ``uu.Error``.
+            try:
+                return payload.encode("ascii", "surrogateescape")
+            except UnicodeEncodeError:
+                return payload.encode("raw-unicode-escape")
         except TypeError:
             if i is not None or decode:
                 raise
@@ -570,6 +1375,24 @@ class RecoveringMessage(Message):
             except LookupError:
                 return octets.decode("ascii", "replace")
 
+    def _ill_formed_charset(self):
+        """Tell whether a text body is read with an ill-formed charset.
+
+        Only a str payload holding surrogate escapes is decoded with the
+        charset parameter when it is read; every other body is not.
+
+        Returns:
+            bool: True when ``get_payload()`` would look the name up
+        """
+        payload = self._payload  # type: ignore[attr-defined]
+        if not isinstance(payload, str) or payload.isascii():
+            return False
+        try:
+            self.get_content_charset()
+        except InvalidCharsetName:
+            return True
+        return False
+
     def set_payload(self, payload, charset=None):
         """Set the payload, also for an RFC 2231 charset.
 
@@ -577,12 +1400,20 @@ class RecoveringMessage(Message):
         copy of a part with an 8-bit body.  ``Message.set_payload()``
         needs the name of the codec, which is the charset of that copy.
 
+        ``punycode`` is refused as a charset that names no codec: its
+        encoder costs the length of the text times its distinct code
+        points (RFC 3492 is no text transfer encoding), which a sender
+        chooses.  ``as_string_safe()`` then writes the octets as they
+        are, without encoding.
+
         Args:
             payload: the new payload.
             charset: a charset, its name, or its RFC 2231 tuple.
 
         Raises:
-            LookupError: if the tuple names no codec.
+            LookupError: if the tuple names no codec, the name is ill
+                formed (RFC 2978 section 2.3), or the codec is
+                ``punycode``.
         """
         if isinstance(charset, tuple):
             charset = self.get_content_charset()
@@ -590,7 +1421,130 @@ class RecoveringMessage(Message):
                 # Without a charset the payload would be stored as it
                 # is, and written with an empty transfer encoding.
                 raise LookupError("RFC 2231 charset is not a codec name")
+        if isinstance(charset, str):
+            checked_charset(charset)
         super().set_payload(payload, charset)
+
+
+class BytesMessage(RecoveringMessage):
+    """Message parsed from octets: its body lines hold surrogate escapes.
+
+    ``BytesParser`` stores each 8-bit octet of the body as a surrogate
+    escape (U+DC80..U+DCFF), so the delimiter ``--`` + boundary matches
+    a line only when the boundary is written the same way.  Every part
+    of a message built by ``parse_from_bytes()`` and ``parse_from_file()``
+    is of this class, so that all of them read the boundary alike; the
+    parts of a str message are of ``RecoveringMessage``.
+    """
+
+    def get_boundary(self, failobj=None):
+        """Return the boundary as the lines of the body spell it.
+
+        An RFC 2231 boundary (``boundary*=iso-8859-1''%E9``) is decoded
+        by ``Message`` with the charset the sender names, which turns
+        the wire octets of a delimiter into text the escaped body lines
+        never match: the parts behind it stayed hidden from the bytes
+        entry point only.  The percent-decoded octets are returned as
+        ``octets.decode("ascii", "surrogateescape")``, which is what
+        the body lines hold, and re-encodes to the octets of the wire.
+        ``mime_boundary()`` still reports the declared value.  Trailing
+        white space is stripped as the text path strips it (see
+        ``_without_trailing_space()``).  A boundary that is empty as text
+        (``boundary*=utf-8''``, ``boundary*=utf-7''+ACA-``) keeps the
+        value of the parent, which is the declared empty boundary the
+        generator must not replace with an invented one, and whose
+        delimiter is ``--`` whatever its octets are.
+
+        Args:
+            failobj: value returned when the part declares no boundary.
+
+        Returns:
+            The boundary, or failobj.
+        """
+        boundary = super().get_boundary(failobj)
+        if not boundary or boundary == "":
+            # Missing, or declared empty: ``_DeclaredEmptyBoundary`` is
+            # true and equals ``""``. The octets of a boundary that is
+            # empty as text (``utf-7''+ACA-``) are no delimiter of it.
+            return boundary
+        declared = self.get_param("boundary")
+        if isinstance(declared, tuple) and _REPLACEMENT in declared[2]:
+            stored = self._stored_content_type()
+            if stored is not None:
+                declared = stored.get_param("boundary")
+        if not isinstance(declared, tuple):
+            return boundary
+        try:
+            octets = declared[2].encode("latin-1", "surrogateescape")
+        except UnicodeEncodeError:
+            return boundary
+        octets = _without_trailing_space(octets, declared[0])
+        return octets.decode("ascii", "surrogateescape")
+
+
+def boundary_codec(charset):
+    """Name the codec that reads the octets of an RFC 2231 boundary.
+
+    The decision of ``_decoded_boundary()`` (str entry point), taken
+    once for the octet path of ``BytesMessage`` too, so that both read
+    the same text. ``Message`` reads a boundary that declares no
+    charset as ``us-ascii``, and one whose charset names no codec
+    as Latin-1 text: the empty name, a name outside RFC 2978 section
+    2.3 (which the codec registry would fold into another name),
+    punycode and an unknown name.
+
+    Args:
+        charset (str): the declared charset, None when it is absent.
+
+    Returns:
+        str: ``us-ascii`` for None, the charset when it is a codec,
+        otherwise ``latin-1``.
+    """
+    if charset is None:
+        return "us-ascii"
+    try:
+        codecs.lookup(checked_charset(charset))
+    except LookupError:
+        return "latin-1"
+    return charset
+
+
+def _without_trailing_space(octets, charset):
+    """Strip from octets what the text path strips from their text.
+
+    ``_decoded_boundary()`` decodes the octets with the declared charset
+    (Latin-1 when that charset refuses them) and calls ``str.rstrip()``,
+    which removes Unicode white space (U+00A0, U+0085, U+2003,
+    U+3000).  The same suffix, encoded again, is cut from the octets,
+    so that both entry points name one delimiter.  A suffix that does
+    not encode again or does not end the octets (a codec that does not
+    round-trip) leaves ASCII white space as the only thing stripped.
+
+    Args:
+        octets (bytes): the percent-decoded octets of the boundary.
+        charset (str): the charset the sender declares, or empty.
+
+    Returns:
+        bytes: the octets without the trailing white space.
+    """
+    charset = boundary_codec(charset)
+    try:
+        text = octets.decode(charset, "replace")
+    except (LookupError, ValueError):
+        # A codec that does not decode text (``rot13``, ``hex``,
+        # ``undefined``).
+        charset = "latin-1"
+        text = octets.decode(charset)
+    suffix = text[len(text.rstrip()) :]
+    if not suffix:
+        return octets
+    try:
+        tail = suffix.encode(charset)
+    except (UnicodeEncodeError, LookupError, ValueError):
+        return octets.rstrip()
+    if octets.endswith(tail):
+        return octets[: -len(tail)]
+    return octets.rstrip()
 
 
 def mime_header_view(part: Message) -> tuple[Message, list[str]]:
@@ -622,7 +1576,7 @@ def mime_header_view(part: Message) -> tuple[Message, list[str]]:
             continue
         occurrence = occurrences[header]
         occurrences[header] += 1
-        value = str(raw)
+        value = stored_text(raw)
         try:
             octets = value.encode("utf-8", "surrogateescape")
         except UnicodeEncodeError:
@@ -677,17 +1631,71 @@ def mime_filename(part, *, defects=None):
         return value
 
 
-def mime_boundary(part, *, defects=None):
+_BOUNDARY_MAX_LENGTH = 70
+
+
+def _boundary_violations(declared):
+    """Name how a boundary breaks the ``boundary`` grammar of RFC 2046.
+
+    Section 5.1.1 allows 1 to 70 ``bchars`` (DIGIT, ALPHA, ``'()+_,-./:=?``
+    and space) and forbids a trailing space.  Parameter syntax (RFC 2045
+    section 5.1, RFC 2231) is not checked here: the value is the one
+    the sender declared, quoting and encoding removed.  One linear pass.
+
+    Args:
+        declared: boundary text with its trailing whitespace, which
+            ``Message.get_boundary()`` strips.
+
+    Returns:
+        The violated rules, in a fixed order; empty when it conforms.
+    """
+    violations = []
+    if BOUNDARY_NOT_BCHARS_RE.search(declared):
+        violations.append("characters outside RFC 2046 bchars")
+    if len(declared.rstrip()) > _BOUNDARY_MAX_LENGTH:
+        violations.append("longer than 70 characters")
+    if declared.endswith(" "):
+        violations.append("trailing space")
+    return violations
+
+
+def _declared_boundary(part, boundary):
+    """Return the boundary text as declared, trailing whitespace kept.
+
+    Args:
+        part: MIME part or metadata view.
+        boundary: what ``_decoded_boundary()`` read, the value for a
+            charset that refuses the octets.
+
+    Returns:
+        The decoded parameter, or boundary when it cannot be decoded.
+    """
+    declared = part.get_param("boundary")
+    if not isinstance(declared, tuple):
+        return declared
+    try:
+        _checked_param(declared)
+        return email.utils.collapse_rfc2231_value(declared)
+    except _CHARSET_ERRORS:
+        return boundary
+
+
+def mime_boundary(part, *, defects=None, container=False):
     """Read a multipart boundary as text that is safe to serialize.
 
     An RFC 2231 boundary is decoded with the charset the sender names, and
     some codecs (``utf-7``, ``unicode_escape``) produce lone surrogates:
     a value that is not Unicode text and breaks UTF-8 JSON and CLI sinks.
-    An empty boundary is returned as it is and reported as a defect.
+    An empty boundary is returned as it is and reported as a defect, and
+    so is one outside the grammar of RFC 2046 section 5.1.1, which the
+    str and bytes entry points split differently.
 
     Args:
         part: MIME part or metadata view.
-        defects: optional destination for the diagnostic.
+        defects: optional destination for the diagnostics.
+        container: True when the part holds a list of sub-parts, which
+            makes a missing boundary a defect (a str payload is the
+            stdlib's own recovery and keeps its parser defect).
 
     Returns:
         The boundary, with any surrogate shown as a ``\\udXXX`` escape,
@@ -696,10 +1704,23 @@ def mime_boundary(part, *, defects=None):
     """
     part = RecoveringMessage.reading(part)
     boundary = _decoded_boundary(part, defects=defects)
-    if boundary == "" and defects is not None:
+    if boundary is None and container and defects is not None:
+        # RFC 2046 section 5.1.1: a multipart has a boundary parameter.
+        defects.append("invalid-boundary-parameter: missing")
+    elif boundary == "" and defects is not None:
         # RFC 2046 section 5.1.1: a boundary is 1 to 70 characters.
         raw = part.get_param("boundary")
         defects.append(f"invalid-boundary-parameter: empty; raw={raw!r}")
+    elif boundary and defects is not None:
+        declared = _declared_boundary(part, boundary)
+        violations = _boundary_violations(declared)
+        if violations:
+            # One defect that names every rule: the declared value is
+            # attacker-sized and is quoted once, not once per rule.
+            defects.append(
+                "invalid-boundary-parameter: "
+                f"{', '.join(violations)}; raw={declared!r}"
+            )
     if boundary is None or boundary.isascii():
         return boundary
     escaped = boundary.encode("utf-8", "backslashreplace").decode("utf-8")
@@ -1100,7 +2121,9 @@ def parse_received(received, *, defects=None):
     return values_by_clause
 
 
-def receiveds_parsing(receiveds, *, defects=None, date_defects=None):
+def receiveds_parsing(
+    receiveds, *, defects=None, date_defects=None, on_error=None
+):
     """
     This function parses the receiveds headers.
 
@@ -1108,6 +2131,9 @@ def receiveds_parsing(receiveds, *, defects=None, date_defects=None):
         receiveds (list): list of raw receiveds headers
         defects (list): optional destination for occurrence diagnostics.
         date_defects (list): optional destination for timestamp diagnostics.
+        on_error (callable): receives the defect dict of a header that
+            failed unexpectedly; that hop is kept as its raw text and the
+            others are parsed as usual. Without it the failure propagates.
 
     Returns:
         a list of parsed receiveds headers with first hop in first position
@@ -1124,33 +2150,46 @@ def receiveds_parsing(receiveds, *, defects=None, date_defects=None):
         raw_evidence = received.encode("utf-8", "backslashreplace").decode(
             "utf-8"
         )
-        try:
-            # BytesParser stores raw octets using surrogateescape. Decode
-            # valid UTF-8 for display, retaining malformed octets losslessly.
-            value = received.encode("utf-8", "surrogateescape").decode(
-                "utf-8", "surrogateescape"
-            )
-        except UnicodeEncodeError:
-            value = received
-        try:
-            values_by_clause = parse_received(value, defects=diagnostics)
-        except MailParserReceivedParsingError as error:
-            # Preserve original folding and delimiters, not normalized text.
-            parsed.append({"raw": raw_evidence})
-            reason = str(error)
-            # Unrecognized but balanced obsolete trace tokens are not
-            # necessarily invalid (RFC 5322 section 4.5.7).
-            if not reason.startswith("Unable to match any clauses"):
-                diagnostics.append({"reason": reason, "recovered": False})
-        else:
-            parsed.append(
-                {
+        value = received
+        hop = {"raw": raw_evidence}
+        with UnitGuard(
+            "received-header",
+            on_error,
+            header="received",
+            occurrence=idx,
+            raw=received,
+        ) as unit:
+            try:
+                # BytesParser stores raw octets using surrogateescape.
+                # Decode valid UTF-8 for display, retaining malformed
+                # octets losslessly.
+                value = received.encode("utf-8", "surrogateescape").decode(
+                    "utf-8", "surrogateescape"
+                )
+            except UnicodeEncodeError:
+                pass
+            try:
+                values_by_clause = parse_received(value, defects=diagnostics)
+            except MailParserReceivedParsingError as error:
+                # Preserve original folding and delimiters, not
+                # normalized text.
+                reason = str(error)
+                # Unrecognized but balanced obsolete trace tokens are not
+                # necessarily invalid (RFC 5322 section 4.5.7).
+                if not reason.startswith("Unable to match any clauses"):
+                    diagnostics.append({"reason": reason, "recovered": False})
+            else:
+                hop = {
                     key: item.encode("utf-8", "backslashreplace").decode(
                         "utf-8"
                     )
                     for key, item in values_by_clause.items()
                 }
-            )
+        if unit.failed:
+            # Only the unit's own evidence survives: the raw hop.
+            hop = {"raw": raw_evidence}
+            diagnostics.clear()
+        parsed.append(hop)
         if any(0xD800 <= ord(char) <= 0xDFFF for char in value):
             diagnostics.append(
                 {
@@ -1182,7 +2221,10 @@ def receiveds_parsing(receiveds, *, defects=None, date_defects=None):
     else:
         # all's good! we have parsed or raw receiveds for each received header
         return receiveds_format(
-            parsed, raw_headers=receiveds, date_defects=date_defects
+            parsed,
+            raw_headers=receiveds,
+            date_defects=date_defects,
+            on_error=on_error,
         )
 
 
@@ -1232,7 +2274,9 @@ def receiveds_not_parsed(receiveds):
     return output
 
 
-def receiveds_format(receiveds, *, raw_headers=None, date_defects=None):
+def receiveds_format(
+    receiveds, *, raw_headers=None, date_defects=None, on_error=None
+):
     """
     Given a list of receiveds hop, adds metadata and reformat
     field values
@@ -1241,6 +2285,10 @@ def receiveds_format(receiveds, *, raw_headers=None, date_defects=None):
         receiveds (list): list of receiveds hops already formatted
         raw_headers (list): optional original fields in wire order.
         date_defects (list): optional destination for timestamp diagnostics.
+        on_error (callable): receives the defect dict of a hop whose date
+            failed unexpectedly; that hop is kept as its raw text with no
+            parsed date and the others are formatted as usual. Without it
+            the failure propagates.
 
     Returns:
         list of receiveds reformated and with new fields
@@ -1260,13 +2308,32 @@ def receiveds_format(receiveds, *, raw_headers=None, date_defects=None):
 
         # Add UTC date
         if "date" in i:
-            result = parse_mail_date(i["date"])
-            j["date_utc"] = result.value
-            if date_defects is not None:
-                raw = raw_headers[occurrence] if raw_headers else i["date"]
-                date_defects.extend(
+            raw = raw_headers[occurrence] if raw_headers else i["date"]
+            with UnitGuard(
+                "received-header",
+                on_error,
+                header="received",
+                occurrence=occurrence,
+                raw=raw,
+            ) as unit:
+                result = parse_mail_date(i["date"])
+                diagnostics = (
                     date_diagnostics(result, raw, "received", occurrence)
+                    if date_defects is not None
+                    else ()
                 )
+            if unit.failed:
+                # Only the unit's own evidence survives: the raw hop.
+                j = {
+                    "raw": raw.encode("utf-8", "backslashreplace").decode(
+                        "utf-8"
+                    ),
+                    "hop": j["hop"],
+                }
+            else:
+                j["date_utc"] = result.value
+                if date_defects is not None:
+                    date_defects.extend(diagnostics)
 
         # Add delay
         size = len(output)
@@ -1342,7 +2409,12 @@ def get_header(message, name):
         list if there are more than one
     """
 
-    headers = message.get_all(name)
+    name = name.lower()
+    headers = [
+        fetch_header(message.policy, key, raw)
+        for key, raw in message.raw_items()
+        if key.lower() == name
+    ]
     log.debug(f"Getting header {name!r}: {headers!r}")
     return decode_headers(headers)
 
@@ -1396,11 +2468,11 @@ def raw_payload(part):
     outright: ``charset="undefined"`` raises a bare ``UnicodeError``, which
     would abort the parse of the whole message.
 
-    ``TypeError`` is caught for a plain ``Message`` of the caller only;
-    a ``RecoveringMessage`` does not raise it.  Up to Python 3.11 the
-    charset comes from ``get_param()``, a tuple for an RFC 2231 value,
-    and before 3.13.18, 3.14.10 and 3.15.2 reading the parameters at all
-    raises it for sections with and without a number.
+    A part of the caller is read through ``RecoveringMessage.reading()``:
+    its own accessors raise ``TypeError`` for an RFC 2231 charset (up to
+    Python 3.11) or for parameter sections with and without a number
+    (before 3.13.18, 3.14.10 and 3.15.2), and ``UnicodeEncodeError`` when
+    its policy fetches a transfer encoding holding a lone surrogate.
 
     Args:
         part (email.message.Message): part to read
@@ -1409,9 +2481,10 @@ def raw_payload(part):
         the payload as the email package returns it, or the undecoded bytes
         when the declared charset cannot be applied
     """
+    part = RecoveringMessage.reading(part)
     try:
         return part.get_payload(decode=False)
-    except (*_CHARSET_ERRORS, TypeError):
+    except _CHARSET_ERRORS:
         log.warning("Cannot apply the declared charset, reading raw bytes")
         return part.get_payload(decode=True)
 
@@ -1451,7 +2524,7 @@ def _refusing_parts(error, root):
     ]
     if not passes:
         return set()
-    any_length = type(root.policy) is Compat32
+    any_length = isinstance(root.policy, Compat32)
     root_length = passes[0][1]
     return {
         part
@@ -1460,6 +2533,80 @@ def _refusing_parts(error, root):
         and getattr(part, "policy", None) is root.policy
         and (any_length or (length is not None and length == root_length))
     }
+
+
+def _folded_header(policy, name, value):
+    """Write one header of the hand-written flattening.
+
+    Through ``policy.fold()``, as the generator writes it, and checked as
+    the generator checks it: the text must end with a line break and
+    every further line must be a continuation, or the value would hold a
+    header of its own, a blank line or a delimiter.  A policy that
+    raises or fails the check (``Compat32`` breaks a line at a form feed,
+    which the feed parser does not) gives way to ``RECOVERING_POLICY``,
+    which writes the value as stored and turns every break that is no
+    continuation into one.  A value that is not a str (an
+    ``email.header.Header`` of the caller) is read through
+    ``stored_text()`` first, so a break inside it is turned into a
+    continuation the same way.
+
+    Args:
+        policy (email.policy.Policy): policy of the part
+        name (str): header name
+        value: stored header value
+
+    Returns:
+        str: the header with its line separator
+    """
+    try:
+        folded = policy.fold(name, value)
+        lines = _LINE_BREAK_RE.split(folded)
+        if (
+            len(lines) > 1
+            and all(line[:1] in (" ", "\t") for line in lines[1:-1])
+            and not lines[-1]
+        ):
+            return folded
+    except _FLATTEN_ERRORS:
+        pass
+    if not isinstance(value, str):
+        value = stored_text(value)
+    return RECOVERING_POLICY.fold(name, value)
+
+
+def _delimited(part, texts):
+    """Join the flattened sub-parts of a multipart as the generator does.
+
+    The preamble, ``--boundary`` before each sub-part, ``--boundary--``
+    and the epilogue (RFC 2046 section 5.1.1): without them a reader of
+    the text sees no sub-part at all.  An empty boundary is written as
+    it is (``--`` and ``----``), as the generator does in
+    ``_keeping_empty_boundaries()``, and so is the missing boundary of
+    a multipart of the caller (``RecoveringMessage.get_boundary()``),
+    so that every pass writes the same delimiters and nothing is
+    stored.  A part that is no multipart has none to write: the
+    sub-parts follow one another.
+
+    Args:
+        part (email.message.Message): the multipart
+        texts (list of str): the flattened sub-parts
+
+    Returns:
+        str: the body of the multipart
+    """
+    with _keeping_empty_boundaries():
+        boundary = part.get_boundary()
+    if boundary is None:
+        return "".join(texts)
+    preamble = part.preamble
+    epilogue = part.epilogue
+    return (
+        (f"{preamble}\n" if isinstance(preamble, str) else "")
+        + f"--{boundary}\n"
+        + f"\n--{boundary}\n".join(texts)
+        + f"\n--{boundary}--\n"
+        + (epilogue if isinstance(epilogue, str) else "")
+    )
 
 
 def as_string_safe(part, *, budget=None, _known=None):
@@ -1473,7 +2620,9 @@ def as_string_safe(part, *, budget=None, _known=None):
     survives, rather than losing the whole message.
 
     Args:
-        part (email.message.Message): part to flatten
+        part (email.message.Message): part to flatten; a plain message
+            of the caller is flattened through a converted copy, and
+            never changed
         budget: optional per-parse budget for container representations
         _known: private, for the calls this function makes to itself
             on the sub-parts: the parts already known to refuse
@@ -1483,6 +2632,7 @@ def as_string_safe(part, *, budget=None, _known=None):
     Returns:
         the flattened part as a string
     """
+    part = RecoveringMessage.flattening_copy(part)
     if _known is None:
         _known = (set(), set())
     text_refusing, bytes_refusing = _known
@@ -1532,15 +2682,7 @@ def as_string_safe(part, *, budget=None, _known=None):
     log.warning("Cannot flatten part, using its raw headers and body")
     header_chunks = []
     for k, v in part.raw_items():
-        try:
-            chunk = f"{k}: {part.policy.header_fetch_parse(k, v)}\n"
-        except UnicodeEncodeError:
-            # A value with surrogates comes back as an unknown-8bit Header,
-            # whose str() reads them as escaped octets. A lone surrogate
-            # outside that range, or a non-ASCII character next to one,
-            # can only come from a str: write the value as it was parsed,
-            # as the body is.
-            chunk = f"{k}: {v}\n"
+        chunk = _folded_header(part.policy, k, v)
         if budget is not None:
             budget.spend(characters=len(chunk))
         header_chunks.append(chunk)
@@ -1549,8 +2691,12 @@ def as_string_safe(part, *, budget=None, _known=None):
     if isinstance(body, list):
         # A conforming multipart: flatten each sub-part the same way, since
         # the one that refused its charset may be nested any depth down.
-        body = "".join(
-            as_string_safe(sub, budget=budget, _known=_known) for sub in body
+        body = _delimited(
+            part,
+            [
+                as_string_safe(sub, budget=budget, _known=_known)
+                for sub in body
+            ],
         )
     elif isinstance(body, bytes):
         # The charset was refused above, so raw_payload() fell back to the
@@ -1590,7 +2736,16 @@ def decode_base64_payload(payload):
     return base64.b64decode(data + b"=" * (-len(data) % 4))
 
 
-def print_attachments(attachments, flag_hash):  # pragma: no cover
+def print_attachments(
+    attachments, flag_hash, emit=safe_print
+):  # pragma: no cover
+    """Print each attachment as JSON, with its hashes when asked.
+
+    Args:
+        attachments (list): attachments as returned by MailParser
+        flag_hash (bool): add the fingerprints of each payload
+        emit: function that prints one JSON document
+    """
     if flag_hash:
         for i in attachments:
             if i.get("content_transfer_encoding") == "base64":
@@ -1603,7 +2758,7 @@ def print_attachments(attachments, flag_hash):  # pragma: no cover
             )
 
     for i in attachments:
-        safe_print(json.dumps(i, ensure_ascii=False, indent=4))
+        emit(json.dumps(i, ensure_ascii=False, indent=4))
 
 
 def write_attachments(attachments, base_path):  # pragma: no cover

@@ -271,7 +271,12 @@ def test_repeated_charset_section_names_no_charset(factory, tmp_path):
 
     assert mail.mime_tree[0]["charset"] is None
     assert mail.text_plain == ["café"]
-    assert mail.mime_tree[0]["defects"] == ["MimeHeaderDefect"]
+    # A str body with a non-ASCII character is rewritten by the email
+    # package as an escape: that report is the one of the string route.
+    rewritten = ["MimeHeaderDefect"] + (
+        ["PayloadEncodingDefect"] if factory == "string" else []
+    )
+    assert mail.mime_tree[0]["defects"] == rewritten
     assert _mime_details(mail) == _continuation_details(
         0, "content-type", value
     )
@@ -630,10 +635,12 @@ def test_wrong_use_of_get_payload_still_raises():
 def test_rfc2231_charset_that_names_no_codec_flattens_as_bytes(
     charset, factory, tmp_path
 ):
-    """No header is made up and no octet is replaced.
+    """No header is made up and no octet is lost.
 
     Without a codec the generator would store the text it could not
-    decode and write an empty ``Content-Transfer-Encoding``.
+    decode and write an empty ``Content-Transfer-Encoding``.  The
+    payload is UTF-8 and shows the octet as ``\\xe9``; the octet itself
+    remains in the message.
     """
     raw = (
         b"Content-Type: message/rfc822\r\n"
@@ -642,22 +649,42 @@ def test_rfc2231_charset_that_names_no_codec_flattens_as_bytes(
         b"Content-Transfer-Encoding: 8bit\r\n\r\ncaf\xe9"
     )
     mail = _parse(raw, factory, tmp_path)
-    payload = mail.attachments[0]["payload"]
-
-    assert "Content-Transfer-Encoding: 8bit\n" in payload
-    assert "Content-Transfer-Encoding: \n" not in payload
-    assert "\ufffd" not in payload
-    assert payload.encode("utf-8", "surrogateescape").endswith(b"\n\ncaf\xe9")
+    attachment = mail.attachments[0]
+    payload = attachment["payload"]
+    payload.encode("utf-8")
+    # The octet that is not UTF-8 makes the container a binary attachment:
+    # the base64 of the text the generator refused, octets kept.
+    assert attachment["binary"] is True
+    assert attachment["content_transfer_encoding"] == "base64"
+    text = base64.b64decode(payload)
+    assert b"Content-Transfer-Encoding: 8bit\n" in text
+    assert b"Content-Transfer-Encoding: \n" not in text
+    assert "\ufffd".encode("utf-8") not in text
+    assert text.endswith(b"\n\ncaf\xe9")
+    assert "PayloadEncodingDefect" in mail.defects_categories
+    assert mail.has_defects is True
+    message = mail.message
+    assert message is not None
+    sub_part = message.get_payload()[0]
+    assert sub_part.get_payload(decode=True) == b"caf\xe9"
+    assert mail.message_as_string.encode("utf-8", "surrogateescape").endswith(
+        b"\n\ncaf\xe9"
+    )
 
 
 def test_rfc2231_charset_of_a_text_string_is_left_as_written():
-    """Nothing is re-encoded when the body holds no undecoded octet."""
+    """The attachment is the text as written; the sub-part body is reported.
+
+    The container is published as the text of its sub-parts, whatever
+    they hold.  The body text of the sub-part is a str with a non-ASCII
+    character, which the email package rewrites as an escape to decode.
+    """
     child = "Content-Type: text/plain; charset*=us-ascii'en'utf-8"
     raw = _container(child[14:].encode(), "café".encode()).decode()
     mail = mailparser.parse_from_string(raw)
 
     assert mail.attachments[0]["payload"] == f"{child}\n\ncafé"
-    assert mail.has_defects is False
+    assert mail.defects_categories == {"PayloadEncodingDefect"}
 
 
 @pytest.mark.parametrize("as_bytes", [False, True], ids=["string", "bytes"])

@@ -402,6 +402,63 @@ class TestUtilsEdgeCases(unittest.TestCase):
         self.assertIsInstance(result, list)
         self.assertEqual(len(result), 2)
 
+    def test_get_header_matches_header_name_case_insensitively(self):
+        """get_header reads every occurrence whatever the name's case"""
+        import email
+
+        from mailparser.utils import get_header
+
+        msg = email.message_from_string(
+            "Subject: one\r\nSUBJECT: two\r\n\r\nbody"
+        )
+        self.assertEqual(get_header(msg, "subject"), ["one", "two"])
+        self.assertEqual(get_header(msg, "SuBjEcT"), ["one", "two"])
+        self.assertEqual(get_header(msg, "x-none"), "")
+
+    def test_get_header_reads_lone_surrogates_of_a_caller_message(self):
+        """A message of the caller whose policy refuses a surrogate is read
+
+        ``email.policy.default`` raises when the header is fetched,
+        ``compat32`` when the fetched value becomes text.
+        """
+        import email
+        import email.policy
+
+        from mailparser.utils import get_header
+
+        expected = {
+            "\ud800 x": "\\ud800 x",
+            "Caf\u00e9\udcff": None,
+        }
+        for policy in (email.policy.default, email.policy.compat32):
+            for surrogate, escaped in expected.items():
+                with self.subTest(
+                    policy=type(policy).__name__, surrogate=ascii(surrogate)
+                ):
+                    msg = email.message_from_string(
+                        f"Subject: {surrogate}\r\n\r\nbody", policy=policy
+                    )
+                    result = get_header(msg, "subject")
+                    assert isinstance(result, str)
+                    result.encode("utf-8")
+                    if escaped is not None:
+                        self.assertEqual(result, escaped)
+                    else:
+                        self.assertTrue(result.startswith("Caf\u00e9"))
+
+    def test_fetch_header_returns_what_the_policy_fetches(self):
+        """fetch_header does not touch a value its policy accepts"""
+        import email.policy
+
+        from mailparser.utils import fetch_header
+
+        for policy in (email.policy.default, email.policy.compat32):
+            with self.subTest(policy=type(policy).__name__):
+                self.assertEqual(
+                    str(fetch_header(policy, "Subject", "caf\u00e9")),
+                    "caf\u00e9",
+                )
+
     def test_get_mail_keys_complete_true(self):
         """Test get_mail_keys with complete=True"""
         from email.message import Message
@@ -858,6 +915,47 @@ class TestUtilsEdgeCases(unittest.TestCase):
 
         result = get_addresses(header_obj)
         self.assertEqual(result, [("Álpám Longsom", "recipient@example.com")])
+
+    def test_get_addresses_header_object_with_lone_surrogate(self):
+        """
+        GHSA-62rp-xp3j-hv8g: the unknown-8bit Header the email package
+        builds for a str value holding a lone surrogate refuses to encode.
+        The text it holds is read instead and the surrogate stays evidence.
+        """
+        import email
+        from email.header import Header
+
+        message = email.message_from_string(
+            "From: \ud800 <a@b.example>\r\n\r\n"
+        )
+        header_obj = message["From"]
+        self.assertIsInstance(header_obj, Header)
+        with self.assertRaises(UnicodeEncodeError):
+            str(header_obj)
+
+        defects = []
+        result = get_addresses(header_obj, defects=defects)
+        self.assertEqual(result, [("\\ud800", "a@b.example")])
+        self.assertEqual(defects[0]["reason"], "invalid-utf8")
+        self.assertEqual(defects[0]["raw"], "\\ud800 <a@b.example>")
+
+    def test_get_addresses_reads_surrogateescaped_octets(self):
+        """
+        A raw value from BytesParser carries valid UTF-8 as escaped octets;
+        they decode, while an octet that is not UTF-8 stays visible.
+        """
+        defects = []
+        result = get_addresses(
+            "Caf\udcc3\udca9 <a@b.example>, Bad\udcff <c@d.example>",
+            defects=defects,
+        )
+        self.assertEqual(
+            result, [("Café", "a@b.example"), ("Bad\\udcff", "c@d.example")]
+        )
+        self.assertEqual(
+            [(d["reason"], d["raw"]) for d in defects],
+            [("invalid-utf8", " Bad\\udcff <c@d.example>")],
+        )
 
     def test_get_addresses_handles_none(self):
         """

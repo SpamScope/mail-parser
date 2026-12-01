@@ -20,6 +20,20 @@ import re
 
 # Each component stops at a question mark, keeping token scans bounded.
 _ENCODED_WORD_RE = re.compile(r"=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=")
+# The same token with whitespace allowed in the encoded-text, which the
+# standard library accepts. The payload stops at a question mark too, so
+# a failed attempt never reads past the next one.
+_SPACED_ENCODED_WORD_RE = re.compile(r"=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?=")
+_WHITESPACE_RE = re.compile(r"\s")
+# RFC 2978 section 2.3: a charset name is 1 to 40 mime-charset-chars.
+_CHARSET_NAME_RE = re.compile(r"[A-Za-z0-9!#$%&'+^_`{}~-]{1,40}")
+
+# A character that RFC 2046 section 5.1.1 does not allow in a boundary:
+# anything but DIGIT, ALPHA and ' ( ) + _ , - . / : = ? and space.
+BOUNDARY_NOT_BCHARS_RE = re.compile(r"[^0-9A-Za-z'()+_,\-./:=? ]")
+# RFC 2045 section 6.8 alphabet, with padding only at the end. A single
+# class followed by one bounded run cannot backtrack.
+_BASE64_PAYLOAD_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 
 # IPv4 pattern - validates octet range (0-255) per RFC 791
 REGXIP = re.compile(
