@@ -415,11 +415,16 @@ the clashes before the recovery (`clashes`, one `_enter_enclosing()` walk) and
 `_recover_close_clashes()` reads the epilogue of that ancestor (`.epilogue` of part N, the root's
 included, which the equal-boundary recovery then skips): the sub-parts delimited by `--B--` lines up
 to the first `--B----` line (a single regex search; the whole epilogue when it is missing), built
-into one text with a synthetic multipart header (boundary quoted, a boundary with CR or LF never
-matches a line) and parsed once by `_recover_part()`, the `epilogue-recovery` unit of part N. The
-rebuilt container and its descendants are entries of the tree (`_listed_subparts`, so no `sub-part`
-report is repeated), parent the inner part. Each ancestor is clashed at most once, since its parse
-ends there: the epilogues read add up to the message. `message.epilogue` is never rewritten.
+into one text with a synthetic header, the first Content-Type of the inner part as stored
+(`_container_type()`: subtype and parameters are the wire's; only when a line break in it has no
+white space after it, or it is empty, the header is `multipart/mixed` with the boundary quoted; a
+boundary with CR or LF never matches a line) and parsed once by `_recover_part()`, the
+`epilogue-recovery` unit of part N. The rebuilt container and its descendants are entries of the
+tree (`_listed_subparts`, so no `sub-part` report is repeated), parent the inner part. An ancestor
+is clashed by any number of siblings that declare `ancestor--`: its epilogue is read once, by the
+last of them (the close delimiter ended the ancestor inside that one), or N siblings would multiply
+body and attachments by N (CWE-405). The epilogues read add up to the message. `message.epilogue` is
+never rewritten.
 
 **Received header parsing**: `utils.receiveds_parsing()` uses the shared scanner in
 `received.py` for RFC 5321 clause keywords and the timestamp separator. Delimiters

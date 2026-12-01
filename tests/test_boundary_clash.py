@@ -9,11 +9,12 @@ reported on the inner part and names the enclosing one.
 """
 
 import time
+from email.message import Message
 
 import pytest
 
 import mailparser
-from mailparser.core import _EnclosingBoundaries
+from mailparser.core import MailParser, _EnclosingBoundaries
 
 _HEADERS = (
     "From: sender@example.com\r\nTo: victim@example.com\r\n"
@@ -101,10 +102,14 @@ def test_trailing_whitespace_of_the_declared_value(factory):
     """The email package strips it, so the delimiters still clash."""
     mail = _parse(_nested("a--  "), factory)
 
+    # Part 3 is the container rebuilt from the epilogue with the
+    # Content-Type of part 2 as sent, so it carries that violation too.
     assert _mime_defects(mail) == [
         "MimeHeaderDefect: part 2, invalid-boundary-parameter: "
         "trailing space; raw='a--  '",
         _clash("a--", 2, 0),
+        "MimeHeaderDefect: part 3, invalid-boundary-parameter: "
+        "trailing space; raw='a--  '",
     ]
 
 
@@ -531,3 +536,30 @@ def test_deep_chain_ending_in_a_clash_is_clean():
     assert "ParserErrorDefect" not in mail.defects_categories
     assert mail.parser_error_defects == []
     assert _filenames(mail) == ["evil.exe"]
+
+
+@_FACTORIES
+def test_recovered_container_keeps_the_declared_subtype(factory):
+    """The rebuilt container has the Content-Type the inner part sent."""
+    raw = _closing_clash().replace(
+        'Content-Type: multipart/mixed; boundary="a--"',
+        'Content-Type: multipart/alternative; boundary="a--"; x=1',
+    )
+    mail = _parse(raw, factory)
+
+    assert _filenames(mail) == ["evil.exe"]
+    recovered = [e for e in mail.mime_tree if e["recovered"]]
+    assert recovered[0]["content_type"] == "multipart/alternative"
+    assert recovered[0]["parent"] == 1
+    assert mail.parser_error_defects == []
+
+
+def test_unusable_declared_type_is_quoted_by_hand():
+    """A Content-Type with a bare line break is not copied."""
+    part = Message()
+    part["Content-Type"] = "multipart/mixed; boundary=a--\nX: y"
+
+    assert (
+        MailParser._container_type(part, 'a"--')
+        == 'multipart/mixed; boundary="a\\"--"'
+    )

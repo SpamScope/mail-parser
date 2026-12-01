@@ -87,6 +87,8 @@ from mailparser.utils import (
 log = logging.getLogger(__name__)
 
 _SURROGATES = re.compile("[\ud800-\udfff]")
+# A line break that no white space follows: it would end a header.
+_BARE_BREAK = re.compile(r"[\r\n](?![ \t])")
 
 
 class _PartRecord:
@@ -1777,15 +1779,38 @@ class MailParser:
                 r"(?:\r\n|\r|\n|\Z)"
             ).search(epilogue)
             hidden = epilogue if close is None else epilogue[: close.end()]
-            quoted = inner.replace("\\", "\\\\").replace('"', '\\"')
             text = (
-                f'Content-Type: multipart/mixed; boundary="{quoted}"\n\n'
-                f"--{inner}\n{hidden}"
+                f"Content-Type: {self._container_type(parts[i][0], inner)}"
+                f"\n\n--{inner}\n{hidden}"
             )
             self._recover_part(
                 parts, serialization_parts, text, clash, i, hidden, True
             )
         return read
+
+    @staticmethod
+    def _container_type(part, boundary):
+        """Return the Content-Type the rebuilt container is read with.
+
+        The first Content-Type of the inner part as stored, so that the
+        subtype and the parameters are the ones of the wire and the
+        boundary is read as the part reads it.  It is copied only when
+        every line break of it is followed by white space, so that no
+        caller-built value can end the header or open a part.  Otherwise
+        the boundary is quoted by hand, with the subtype ``mixed``.
+
+        Args:
+            part (email.message.Message): the inner part
+            boundary (str): its boundary
+
+        Returns:
+            str: the value of the Content-Type header
+        """
+        declared = stored_text(_declared_content_type(part))
+        if declared and not _BARE_BREAK.search(declared):
+            return declared
+        quoted = boundary.replace("\\", "\\\\").replace('"', '\\"')
+        return f'multipart/mixed; boundary="{quoted}"'
 
     def _enter_enclosing(self, i, p, enclosing):
         """Open a container part in the walk of enclosing boundaries.
