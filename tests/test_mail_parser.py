@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -47,6 +48,7 @@ from mailparser.exceptions import (
 )
 from mailparser.serialization import SerializationBudget
 from mailparser.utils import (
+    RecoveringMessage,
     _deduplicate_filename,
     _safe_attachment_filename,
     _truncate_filename,
@@ -2598,7 +2600,8 @@ def test_message_as_string_flattens_again_under_another_policy():
         (
             "From: a@b.example\r\n"
             + _multipart("A", _multipart("B", _REFUSED_TEXT))
-        ).encode("ascii", "surrogateescape")
+        ).encode("ascii", "surrogateescape"),
+        _class=RecoveringMessage,
     )
     message.policy = email.policy.compat32.clone(cte_type="7bit")
 
@@ -2637,6 +2640,7 @@ def test_message_as_string_flattens_again_below_a_signed_part():
         ("From: a@b.example\r\n" + _multipart("A", signed)).encode(
             "ascii", "surrogateescape"
         ),
+        _class=RecoveringMessage,
         policy=_RefusesUnfoldedHeader(),
     )
 
@@ -2667,7 +2671,7 @@ def test_message_as_string_with_a_wrapped_generator(monkeypatch):
     assert mail.message_as_string == expected
 
 
-class _FlattensItself(Message):
+class _FlattensItself(RecoveringMessage):
     """A part with a text of its own, whatever its charset."""
 
     def as_string(self, unixfrom=False, maxheaderlen=0, policy=None):
@@ -2682,7 +2686,8 @@ def test_message_as_string_flattens_again_a_part_of_another_class():
     message = email.message_from_bytes(
         (
             "From: a@b.example\r\n" + _multipart("A", _PLAIN_TEXT.format("x"))
-        ).encode()
+        ).encode(),
+        _class=RecoveringMessage,
     )
     message.set_payload(
         [
@@ -3256,8 +3261,8 @@ def test_message_as_string_gives_a_caller_built_multipart_a_boundary():
     """
     A multipart the caller builds without a boundary, as a plain
     ``MIMEMultipart()`` is, has no delimiter to keep: the generator
-    must invent one to write it, and stores it in the message of the
-    caller.  The next read uses that boundary.
+    must invent one to write it.  It is invented in a copy: the message
+    of the caller keeps having none.
     """
     message = Message()
     message["Content-Type"] = "multipart/mixed"
@@ -3265,17 +3270,18 @@ def test_message_as_string_gives_a_caller_built_multipart_a_boundary():
     part.set_payload("inside")
     message.attach(part)
     mail = mailparser.MailParser(message)
-    assert message.get_boundary() is None
 
     text = mail.message_as_string
 
-    boundary = message.get_boundary()
-    assert boundary
+    assert message.get_boundary() is None
+    assert message["Content-Type"] == "multipart/mixed"
+    found = re.match(r'Content-Type: multipart/mixed; boundary="(.+)"\n', text)
+    assert found
+    boundary = found.group(1)
     assert text == (
         f'Content-Type: multipart/mixed; boundary="{boundary}"\n\n'
         f"--{boundary}\n\ninside\n--{boundary}--\n"
     )
-    assert mail.message_as_string == text
 
 
 def _text_message_returning(undecoded_payload):

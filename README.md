@@ -1018,7 +1018,10 @@ surrogateescape representation. The string API accepts text already decoded
 by its caller.
 
 `MailParser(message)` also accepts a message the caller parsed with the
-`email` package, under any policy, and reads it without changing it. One
+`email` package, under any policy, and reads it without changing it:
+`message_as_string` and the attached containers are flattened through a
+copy, so an RFC 2231 charset raises nothing and an empty boundary is not
+replaced in the caller's headers. One
 limit lies in the `email` package itself: with the default `compat32` policy,
 `email.message_from_string()` raises `UnicodeEncodeError` before mail-parser
 is involved when a `Content-Type` or `Content-Transfer-Encoding` header holds

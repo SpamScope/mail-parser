@@ -273,9 +273,12 @@ when that raises `UnicodeEncodeError` (also in the `str()` of the value, which c
 through `RECOVERING_POLICY`; `get_server_ipaddress()` and `received_raw` read the index, never
 `get_all()`. `raw_payload()` reads through `RecoveringMessage.reading()` too, whose
 `get_payload()` handles the `TypeError` the plain accessor raises for an RFC 2231 charset on an
-8-bit body. `as_string_safe()` still runs the generator on the caller's parts and must not use
-the raw-bytes fallback for a charset error: that fallback is not text, and a charset that could
-have been applied must never reach it.
+8-bit body. `as_string_safe()` never runs the generator on a plain `Message` of the caller: it flattens
+`RecoveringMessage.flattening_copy()` of it, an iterative O(parts) copy of the subtree (raw headers,
+default type, preamble and epilogue copied, a leaf's payload shared, a container's payload a new
+list) under `RECOVERING_POLICY`, so the caller's parts are never changed and no
+`TypeError` leaves the stdlib generator. It must not use the raw-bytes fallback for a charset
+error: that fallback is not text, and a charset that could have been applied must never reach it.
 
 **Flattening fallback**: when a part refuses its charset, `as_string_safe()` writes the containers
 around it by hand and flattens their sub-parts one by one. A pass that fails must not be repeated
@@ -308,7 +311,8 @@ container. Run every generator pass inside `_keeping_empty_boundaries()`: there
 delimiters written are the `--` and `----` the message has, and outside a pass it returns the
 plain `""`. Do not save and restore headers around a pass instead (finding the parts is a scan
 of the subtree at every call, and the text holds a random boundary); a plain `Message` of the
-caller has no such accessor and is still rewritten. Keeping the empty boundary is recovery, not
+caller is flattened through its `RecoveringMessage` copy, so the invented boundary of a part
+without one lands in the copy and is a new random value on every read. Keeping the empty boundary is recovery, not
 compliance: `mime_boundary()` reports it as `invalid-boundary-parameter: empty` on that part
 (RFC 2046 section 5.1.1), and only for a `multipart/*` part. It also reports a non-empty
 boundary outside that grammar (`_boundary_violations()`: characters outside bchars, more than 70

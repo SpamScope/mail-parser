@@ -745,14 +745,70 @@ class RecoveringMessage(Message):
         return cls._reading_copy(part)
 
     @classmethod
+    def flattening_copy(cls, part):
+        """Return a copy of a subtree that the generator can flatten.
+
+        The generator reads parameters of the parts it writes, and
+        stores the boundary it invents for an empty one with
+        ``set_boundary()``.  Run on a plain message of the caller it can
+        raise out of the stdlib, and it rewrites the caller's header.
+        The copy is made of this class under ``RECOVERING_POLICY``: the
+        headers are copied as they are, the default type, preamble and
+        epilogue too, a leaf shares its payload and a container gets a
+        new list of converted sub-parts.  No part of the caller is
+        changed.
+
+        The conversion is iterative, because the nesting depth is chosen
+        by the sender, and visits each part once: its cost is the order
+        of the flattening pass that follows, never a new amplification.
+
+        Args:
+            part (email.message.Message): root of the subtree.
+
+        Returns:
+            RecoveringMessage: the part itself when it is of this class,
+            otherwise the root of the converted copy.
+        """
+        if isinstance(part, cls):
+            return part
+        root = cls._copy(part)
+        stack = [(part, root)]
+        while stack:
+            source, copy = stack.pop()
+            payload = source._payload  # type: ignore[attr-defined]
+            if not isinstance(payload, list):
+                continue
+            children = [(child, cls._copy(child)) for child in payload]
+            copy._payload = [  # type: ignore[attr-defined]
+                child_copy for _, child_copy in children
+            ]
+            stack.extend(children)
+        return root
+
+    @classmethod
     def _reading_copy(cls, part):
         """Return a copy of the headers a reader needs, sharing the payload."""
+        return cls._copy(part, _READING_HEADERS)
+
+    @classmethod
+    def _copy(cls, part, names=None):
+        """Copy a part under ``RECOVERING_POLICY``, sharing its payload.
+
+        Args:
+            part (email.message.Message): the part to copy.
+            names: lowercase names of the headers to keep, or None for
+                every header.
+        """
         copy = cls(policy=RECOVERING_POLICY)
         copy.set_default_type(part.get_default_type())
-        for name, value in part.raw_items():
-            if name.lower() in _READING_HEADERS:
-                copy[name] = value
+        copy._headers = [  # type: ignore[attr-defined]
+            (name, value)
+            for name, value in part.raw_items()
+            if names is None or name.lower() in names
+        ]
         copy._payload = part._payload  # type: ignore[attr-defined]
+        copy.preamble = part.preamble
+        copy.epilogue = part.epilogue
         return copy
 
     def _get_params_preserve(self, failobj, header):
@@ -1801,7 +1857,9 @@ def as_string_safe(part, *, budget=None, _known=None):
     survives, rather than losing the whole message.
 
     Args:
-        part (email.message.Message): part to flatten
+        part (email.message.Message): part to flatten; a plain message
+            of the caller is flattened through a converted copy, and
+            never changed
         budget: optional per-parse budget for container representations
         _known: private, for the calls this function makes to itself
             on the sub-parts: the parts already known to refuse
@@ -1811,6 +1869,7 @@ def as_string_safe(part, *, budget=None, _known=None):
     Returns:
         the flattened part as a string
     """
+    part = RecoveringMessage.flattening_copy(part)
     if _known is None:
         _known = (set(), set())
     text_refusing, bytes_refusing = _known
