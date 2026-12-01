@@ -291,3 +291,42 @@ def test_attached_container_with_empty_rfc2231_boundary_is_stable(declared):
 
     assert payloads[0] == payloads[1]
     assert payloads[0] and "===" not in payloads[0][0]
+
+
+def _white_space_boundary(declared, wire):
+    """``alt.exe`` sits behind ``--a``, ``wire.exe`` behind ``--wire``."""
+    return (
+        _HEAD
+        + b"Content-Type: multipart/mixed; "
+        + declared
+        + b"\r\n\r\n--"
+        + wire
+        + b"\r\nContent-Type: text/plain\r\n\r\nvisible\r\n"
+        b"--a\r\nContent-Type: application/octet-stream; name=alt.exe\r\n"
+        b"\r\nALT\r\n--"
+        + wire
+        + b"\r\nContent-Type: application/octet-stream; name=wire.exe\r\n"
+        b"\r\nWIRE\r\n--" + wire + b"--\r\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "declared, wire",
+    [
+        (b"boundary*=utf-8''a%C2%A0", b"a\xc2\xa0"),
+        (b"boundary*=utf-8''a%E2%80%83", b"a\xe2\x80\x83"),
+        (b"boundary*=utf-8''a%E3%80%80", b"a\xe3\x80\x80"),
+        (b"boundary*=iso-8859-1''a%85", b"a\x85"),
+        (b"boundary*=utf-8''a%20%C2%A0%20", b"a \xc2\xa0 "),
+    ],
+)
+def test_trailing_unicode_white_space_is_stripped_alike(declared, wire):
+    """Bytes and str strip the same suffix, so both name ``--a``."""
+    raw = _white_space_boundary(declared, wire)
+    from_bytes = mailparser.parse_from_bytes(raw)
+    charset = "utf-8" if b"utf-8" in declared else "latin-1"
+    from_str = mailparser.parse_from_string(raw.decode(charset))
+    names = [item["filename"] for item in from_bytes.attachments]
+
+    assert names == ["alt.exe"]
+    assert [item["filename"] for item in from_str.attachments] == names

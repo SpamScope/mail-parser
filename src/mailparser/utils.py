@@ -1428,10 +1428,12 @@ class BytesMessage(RecoveringMessage):
         entry point only.  The percent-decoded octets are returned as
         ``octets.decode("ascii", "surrogateescape")``, which is what
         the body lines hold, and re-encodes to the octets of the wire.
-        ``mime_boundary()`` still reports the declared value.  An octet
-        form that is empty once stripped (``boundary*=utf-8''``) keeps
-        the value of the parent, which is the declared empty boundary
-        the generator must not replace with an invented one.
+        ``mime_boundary()`` still reports the declared value.  Trailing
+        white space is stripped as the text path strips it (see
+        ``_without_trailing_space()``).  An octet form that is empty
+        once stripped (``boundary*=utf-8''``) keeps the value of the
+        parent, which is the declared empty boundary the generator must
+        not replace with an invented one.
 
         Args:
             failobj: value returned when the part declares no boundary.
@@ -1453,7 +1455,46 @@ class BytesMessage(RecoveringMessage):
             octets = declared[2].encode("latin-1", "surrogateescape")
         except UnicodeEncodeError:
             return boundary
-        return octets.decode("ascii", "surrogateescape").rstrip() or boundary
+        octets = _without_trailing_space(octets, declared[0])
+        if not octets:
+            return boundary
+        return octets.decode("ascii", "surrogateescape")
+
+
+def _without_trailing_space(octets, charset):
+    """Strip from octets what the text path strips from their text.
+
+    ``_decoded_boundary()`` decodes the octets with the declared charset
+    (Latin-1 when that charset refuses them) and calls ``str.rstrip()``,
+    which removes Unicode white space (U+00A0, U+0085, U+2003,
+    U+3000).  The same suffix, encoded again, is cut from the octets,
+    so that both entry points name one delimiter.  A suffix that does
+    not encode again or does not end the octets (a codec that does not
+    round-trip) leaves ASCII white space as the only thing stripped.
+
+    Args:
+        octets (bytes): the percent-decoded octets of the boundary.
+        charset (str): the charset the sender declares, or empty.
+
+    Returns:
+        bytes: the octets without the trailing white space.
+    """
+    charset = charset or "us-ascii"
+    try:
+        text = octets.decode(charset, "replace")
+    except (LookupError, ValueError):
+        charset = "latin-1"
+        text = octets.decode(charset)
+    suffix = text[len(text.rstrip()) :]
+    if not suffix:
+        return octets
+    try:
+        tail = suffix.encode(charset)
+    except (UnicodeEncodeError, LookupError, ValueError):
+        return octets.rstrip()
+    if octets.endswith(tail):
+        return octets[: -len(tail)]
+    return octets.rstrip()
 
 
 def _is_punycode(charset):
