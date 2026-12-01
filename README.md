@@ -393,6 +393,13 @@ than TAB (`=?utf-8?b?AAAAAA==?=`) stays literal in display names, so the
 structural parser never receives it, is decoded in unstructured headers, and
 is reported as `control-characters-in-encoded-word` in both.
 
+A complete encoded word inside a quoted display name
+(`"=?utf-8?q?PayPal_Billing?=" <x@evil.example>`) must not be there (RFC 2047
+section 5 (3)) and a reader need not decode it (section 6.2): the name stays
+literal, `from_` is unchanged and `address_header_defects` gets one entry per
+header occurrence with the reason `encoded-word-in-quoted-string`. Comments
+may hold encoded words (section 5 (2)) and are not reported.
+
 ### Trace recovery
 
 `Received` clause boundaries and the timestamp separator respect comments,

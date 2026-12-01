@@ -175,7 +175,9 @@ encoded word (RFC 2047 section 2): `Pay=?utf-8?b?==?=Pal` must not read as `PayP
 for both paths, built on the linear `const._BASE64_PAYLOAD_RE`; the same holds for
 `addresses.is_delimited()` (RFC 2047 section 5: a glued word is reported as
 `undelimited-encoded-word`, never decoded into the address path) and for the
-whitespace-tolerant `const._SPACED_ENCODED_WORD_RE` (`invalid-encoded-word`), whose
+whitespace-tolerant `const._SPACED_ENCODED_WORD_RE` (`invalid-encoded-word`, and
+`encoded-word-in-quoted-string` for a complete word inside a quoted display name, kept
+literal and found by one anchored match per `=` in `_display_source()`), whose
 payload stops at `?` so a failed attempt never reads past the next one; a decoded
 control character (TAB excepted) keeps the address word literal and is reported in
 both paths, and the unstructured path reports one entry per reason and header;

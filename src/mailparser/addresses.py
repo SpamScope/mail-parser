@@ -386,6 +386,12 @@ def _display_source(value: str, phrase: bool, problems: set[str]) -> str:
     be decoded in a phrase or comment, never inside quotes or addr-specs.
     Escape the rendered text before the conventional-name parser sees it,
     so decoded commas, angles and comments cannot become delimiters.
+    A complete encoded word inside a quoted display name stays literal
+    (RFC 2047 sections 5 (3) and 6.2) and is reported as
+    ``encoded-word-in-quoted-string``: one anchored match per ``=``, so
+    the scan stays linear. The spaced pattern is used because it also
+    finds the word whose encoded-text holds white space, which the
+    standard library would still decode.
     """
     value = _FOLD.sub(" ", value)
     output = []
@@ -406,6 +412,13 @@ def _display_source(value: str, phrase: bool, problems: set[str]) -> str:
             quoted = not quoted
         elif not quoted and not comment and ch == "<":
             phrase = False
+        elif quoted and phrase and ch == "=":
+            spaced = _SPACED_WORD.match(value, i)
+            if spaced:
+                problems.add("encoded-word-in-quoted-string")
+                output.append(spaced.group())
+                i = spaced.end()
+                continue
         elif not quoted and (comment or phrase) and ch == "=":
             word = _decoded_word(value, i, bool(comment), problems)
             if word:

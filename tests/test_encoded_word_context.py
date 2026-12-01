@@ -52,7 +52,12 @@ def test_display_words_preserve_quote_context(name, expected, factory):
         raw_json = mail.from_raw
         assert isinstance(raw_json, str)
         assert json.loads(raw_json) == [value]
-    assert mail.address_header_defects == []
+    # RFC 2047 section 5 (3): the quoted word stays literal and is
+    # reported on the first member only.
+    reasons = [d["reason"] for d in mail.address_header_defects]
+    in_quotes = name.startswith('"') and "=?" in name
+    assert reasons == (["encoded-word-in-quoted-string"] if in_quotes else [])
+    assert all(d["occurrence"] == 0 for d in mail.address_header_defects)
 
 
 @pytest.mark.parametrize(
@@ -96,7 +101,9 @@ def test_recovery_keeps_raw_name_evidence_and_a_valid_neighbor():
         ("Bob", "bob@example.com"),
     ]
     assert mail.has_defects
-    assert mail.address_header_defects[0]["reason"] == "invalid-display-name"
+    assert mail.address_header_defects[0]["reason"] == (
+        "invalid-display-name,encoded-word-in-quoted-string"
+    )
     assert mail.address_header_defects[0]["raw"] == value.split(", ")[0]
     assert mail.address_header_defects[0]["recovered"] is True
 
@@ -141,7 +148,7 @@ def test_encoded_names_do_not_hide_invalid_utf8_evidence():
     mail = mailparser.parse_from_bytes(b"From: " + value + b"\r\n\r\n")
     assert mail.from_ == [("Bob", "bob@example.com")]
     defect = mail.address_header_defects[0]
-    assert defect["reason"] == "invalid-utf8"
+    assert defect["reason"] == ("invalid-utf8,encoded-word-in-quoted-string")
     assert "\\udcff" in defect["raw"]
     assert defect["recovered"] is False
     assert defect["header"] == "from"
@@ -204,7 +211,9 @@ def test_overlong_quoted_encoded_looking_text_remains_literal():
         f'From: "{word}" <alice@example.com>\r\n\r\n'
     )
     assert mail.from_ == [(word, "alice@example.com")]
-    assert not mail.has_defects
+    assert [d["reason"] for d in mail.address_header_defects] == [
+        "encoded-word-in-quoted-string"
+    ]
 
 
 @pytest.mark.parametrize("terminated", [True, False])
@@ -452,3 +461,112 @@ def test_empty_encoded_text_is_no_encoded_word(word, factory):
     assert mail.has_defects
     assert mail.address_header_defects[0]["reason"] == "invalid-encoded-word"
     assert mail.address_header_defects[0]["recovered"] is True
+
+
+def _quoted(name, address="x@evil.example"):
+    """Return the expected entry for a quoted display ``name``."""
+    return {
+        "reason": "encoded-word-in-quoted-string",
+        "raw": f'"{name}" <{address}>',
+        "recovered": True,
+        "candidates": [{"display_name": name, "address": address}],
+        "header": "from",
+        "occurrence": 0,
+    }
+
+
+@pytest.mark.parametrize("factory", ["string", "bytes"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "=?utf-8?q?PayPal_Billing?=",
+        "a =?utf-8?b?UGF5UGFs?= b",
+        "=?utf-8?b?QU JD?=",
+    ],
+)
+def test_quoted_encoded_word_stays_literal_and_is_reported(name, factory):
+    """RFC 2047 sections 5 (3) and 6.2; the neighbours are untouched."""
+    raw = (
+        f'From: "{name}" <x@evil.example>, Good Name <c@d.example>\r\n'
+        f'To: "{name}" <y@example.com>\r\n\r\n'
+    )
+    mail = (
+        mailparser.parse_from_bytes(raw.encode())
+        if factory == "bytes"
+        else mailparser.parse_from_string(raw)
+    )
+    assert mail.from_ == [
+        (name, "x@evil.example"),
+        ("Good Name", "c@d.example"),
+    ]
+    assert mail.has_defects is True
+    assert [
+        (d["header"], d["occurrence"], d["reason"], d["raw"])
+        for d in mail.address_header_defects
+    ] == [
+        (
+            "from",
+            0,
+            "encoded-word-in-quoted-string",
+            f'"{name}" <x@evil.example>',
+        ),
+        (
+            "to",
+            0,
+            "encoded-word-in-quoted-string",
+            f'"{name}" <y@example.com>',
+        ),
+    ]
+    assert mail.address_header_defects[0] == _quoted(name)
+
+
+def test_quoted_encoded_word_in_second_member_and_second_header():
+    """Occurrence context is kept and the first member stays intact."""
+    mail = mailparser.parse_from_string(
+        "From: Good <a@b.example>\r\n"
+        'From: Fine <c@d.example>, "=?utf-8?q?x?=" <e@f.example>\r\n\r\n'
+    )
+    assert [d["occurrence"] for d in mail.address_header_defects] == [1]
+    assert mail.address_header_defects[0]["candidates"] == [
+        {"display_name": "=?utf-8?q?x?=", "address": "e@f.example"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '"plain =?utf-8 text" <a@example.com>',
+        '"=?utf-8?q?unterminated" <a@example.com>',
+        "(=?utf-8?q?x?=) <a@example.com>",
+        'Name <"=?utf-8?q?x?="@example.com>',
+        "=?utf-8?q?x?= <a@example.com>",
+    ],
+)
+def test_other_contexts_are_not_the_quoted_defect(value):
+    """Comments, phrases, local parts and partial words are not reported."""
+    mail = mailparser.parse_from_string(f"From: {value}\r\n\r\n")
+    assert "encoded-word-in-quoted-string" not in json.dumps(
+        mail.address_header_defects
+    )
+
+
+def test_quoted_equals_signs_are_matched_once_each(monkeypatch):
+    """One anchored match per ``=``, however many the string holds."""
+    from mailparser import addresses
+
+    count = 100_000
+    attempts = []
+    pattern = addresses._SPACED_WORD
+
+    class CountedPattern:
+        def match(self, *args):
+            attempts.append(1)
+            return pattern.match(*args)
+
+    monkeypatch.setattr(addresses, "_SPACED_WORD", CountedPattern())
+    value = '"' + "=" * count + '" <alice@example.com>'
+    with bounded_address_work(len(value)):
+        mail = mailparser.parse_from_string(f"From: {value}\r\n\r\n")
+    assert mail.from_ == [("=" * count, "alice@example.com")]
+    assert not mail.address_header_defects
+    assert 0 < len(attempts) <= 2 * count
