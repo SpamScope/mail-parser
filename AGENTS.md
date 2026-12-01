@@ -408,6 +408,11 @@ It is used in every pass, `_FLATTENING` included, so `message_as_string` writes 
 through `_utf8_payload()` as before. `mime_boundary()` still reports the declared value, and
 `_EnclosingBoundaries` compares the same form for every part. A plain `Message` of the caller carries no
 marker (its entry point is unknown) and keeps the decoded text.
+The octets are read with the one codec `utils.boundary_codec()` names, shared with the str
+path: `us-ascii` when no charset is declared, the charset when it is a codec, and Latin-1 for the
+empty charset, a name outside RFC 2978 section 2.3, punycode and an unknown name.
+`_without_trailing_space()` uses it and never the codec registry directly, which reads `utf-8@`
+as `utf-8`.
 
 A nested boundary that `--B` or `--B--` matches against the delimiter of an enclosing multipart (the
 inner boundary equals an ancestor's, or an ancestor's plus `--`) ends that ancestor at the first

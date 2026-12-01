@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import codecs
 import contextlib
 import contextvars
 import email
@@ -1479,6 +1480,33 @@ class BytesMessage(RecoveringMessage):
         return octets.decode("ascii", "surrogateescape")
 
 
+def boundary_codec(charset):
+    """Name the codec that reads the octets of an RFC 2231 boundary.
+
+    The decision of ``_decoded_boundary()`` (str entry point), taken
+    once for the octet path of ``BytesMessage`` too, so that both read
+    the same text. ``Message`` reads a boundary that declares no
+    charset as ``us-ascii``, and one whose charset names no codec
+    as Latin-1 text: the empty name, a name outside RFC 2978 section
+    2.3 (which the codec registry would fold into another name),
+    punycode and an unknown name.
+
+    Args:
+        charset (str): the declared charset, None when it is absent.
+
+    Returns:
+        str: ``us-ascii`` for None, the charset when it is a codec,
+        otherwise ``latin-1``.
+    """
+    if charset is None:
+        return "us-ascii"
+    try:
+        codecs.lookup(checked_charset(charset))
+    except LookupError:
+        return "latin-1"
+    return charset
+
+
 def _without_trailing_space(octets, charset):
     """Strip from octets what the text path strips from their text.
 
@@ -1497,10 +1525,12 @@ def _without_trailing_space(octets, charset):
     Returns:
         bytes: the octets without the trailing white space.
     """
-    charset = charset or "us-ascii"
+    charset = boundary_codec(charset)
     try:
-        text = octets.decode(checked_charset(charset), "replace")
+        text = octets.decode(charset, "replace")
     except (LookupError, ValueError):
+        # A codec that does not decode text (``rot13``, ``hex``,
+        # ``undefined``).
         charset = "latin-1"
         text = octets.decode(charset)
     suffix = text[len(text.rstrip()) :]
