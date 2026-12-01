@@ -570,3 +570,34 @@ def test_quoted_equals_signs_are_matched_once_each(monkeypatch):
     assert mail.from_ == [("=" * count, "alice@example.com")]
     assert not mail.address_header_defects
     assert 0 < len(attempts) <= 2 * count
+
+
+@pytest.mark.parametrize("factory", ["string", "bytes"])
+def test_word_match_running_past_the_quote_keeps_the_quote_state(factory):
+    """A spaced word never decodes a word of the next quoted string.
+
+    ``"=?utf-8?q?a" ?= " =?utf-8?q?PayPal?= " <x@evil.example>`` holds
+    one quoted string that closes at the second quote, a stray ``?=``
+    and a second quoted string; a match consumed past the first closing
+    quote flipped the state and decoded the word of the second one as
+    phrase (RFC 5322 section 3.2.4, RFC 2047 sections 5 (3) and 6.2).
+    """
+    raw = (
+        'From: "=?utf-8?q?a" ?= " =?utf-8?q?PayPal?= " <x@evil.example>'
+        "\r\n\r\n"
+    )
+    mail = (
+        mailparser.parse_from_bytes(raw.encode())
+        if factory == "bytes"
+        else mailparser.parse_from_string(raw)
+    )
+
+    assert [address for _, address in mail.from_] == ["x@evil.example"]
+    # The word stays as sent; it is not decoded into ``PayPal``.
+    assert "=?utf-8?q?PayPal?=" in mail.from_[0][0]
+    assert "PayPal" not in mail.from_[0][0].replace("=?utf-8?q?PayPal?=", "")
+    assert mail.has_defects is True
+    assert any(
+        "encoded-word-in-quoted-string" in d["reason"]
+        for d in mail.address_header_defects
+    )

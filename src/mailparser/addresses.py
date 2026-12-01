@@ -436,7 +436,10 @@ def _display_source(value: str, phrase: bool, problems: set[str]) -> str:
     ``encoded-word-in-quoted-string``: one anchored match per ``=``, so
     the scan stays linear. The spaced pattern is used because it also
     finds the word whose encoded-text holds white space, which the
-    standard library would still decode.
+    standard library would still decode. A match that holds a quote
+    or a backslash runs past the end of the quoted string or over an
+    escape: it is not consumed, so the scan keeps the state of the
+    quotes and a word in a later quoted string is not read as phrase.
     """
     value = _FOLD.sub(" ", value)
     output = []
@@ -459,7 +462,7 @@ def _display_source(value: str, phrase: bool, problems: set[str]) -> str:
             phrase = False
         elif quoted and phrase and ch == "=":
             spaced = _SPACED_WORD.match(value, i)
-            if spaced:
+            if spaced and not {'"', "\\"} & set(spaced.group()):
                 problems.add("encoded-word-in-quoted-string")
                 output.append(spaced.group())
                 i = spaced.end()
