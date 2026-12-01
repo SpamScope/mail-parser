@@ -446,6 +446,48 @@ PARSER_ERROR_DETAIL_LIMIT = 200
 PASS_THROUGH_ERRORS = (MailParserError, RecursionError, MemoryError)
 
 
+class BoundedText(str):
+    """Text already bounded by its builder, with the cut it made.
+
+    Attributes:
+        truncated (bool): whether the builder cut the evidence
+    """
+
+    truncated = False
+
+
+def bounded_lines(lines, limit):
+    """Join lines, each shown with at most ``limit`` characters.
+
+    Every line is escaped by ``literal_text()`` and then bounded, so
+    the bound holds for what is reported, not for what was read.  A cut
+    never leaves a fragment of an escape.
+
+    Args:
+        lines (list of str): the lines to show
+        limit (int): maximum length of a shown line
+
+    Returns:
+        BoundedText: the lines joined by line breaks
+    """
+    shown = []
+    cut = False
+    for line in lines:
+        # Escaping only lengthens text: cutting the input first is safe.
+        text = literal_text(line[:limit])
+        if len(text) > limit or len(line) > limit:
+            cut = True
+        if len(text) > limit:
+            text = text[:limit]
+            start = text.rfind("\\")
+            if start > limit - 6:
+                text = text[:start]
+        shown.append(text)
+    result = BoundedText("\n".join(shown))
+    result.truncated = cut
+    return result
+
+
 class UnitGuard:
     """Context manager that turns an unexpected failure into a defect.
 
@@ -512,7 +554,9 @@ class UnitGuard:
             exc_info=(exc_type, exc, traceback),
         )
         text = str(self.raw)
-        truncated = len(text) > PARSER_ERROR_RAW_LIMIT
+        truncated = len(text) > PARSER_ERROR_RAW_LIMIT or getattr(
+            self.raw, "truncated", False
+        )
         self.sink(
             {
                 "reason": "unexpected-parser-error",

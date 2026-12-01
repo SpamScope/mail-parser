@@ -167,3 +167,53 @@ def test_header_object_break_is_no_header_or_delimiter(value):
     ]
     assert list(again.walk())[3].get_filename() == "x.bin"
     assert "x-evil" not in [k.lower() for k in again.keys()]
+
+
+def _failing_boom_part(monkeypatch):
+    original = core.mime_filename
+
+    def failing(part, *args, **kwargs):
+        if "x-boom" in str(part.get("content-type", "")):
+            raise KeyError("injected")
+        return original(part, *args, **kwargs)
+
+    monkeypatch.setattr(core, "mime_filename", failing)
+
+
+def _boom_message(content_type_tail, disposition):
+    return (
+        b"Content-Type: multipart/mixed; boundary=B\r\n\r\n"
+        b"--B\r\nContent-Type: application/x-boom; name="
+        + content_type_tail
+        + b"\r\nContent-Disposition: "
+        + disposition
+        + b"\r\nContent-Transfer-Encoding: base64\r\n\r\nQUJD\r\n--B--\r\n"
+    )
+
+
+def test_cut_evidence_is_reported_as_truncated(monkeypatch):
+    _failing_boom_part(monkeypatch)
+    raw = _boom_message(
+        b"n" * 2000, b"attachment; filename=" + b"f" * 2000 + b".exe"
+    )
+    mail = mailparser.parse_from_bytes(raw)
+    (entry,) = mail.parser_error_defects
+    assert entry["truncated"] is True
+    assert len(entry["raw"]) <= 1024
+
+
+@pytest.mark.parametrize("from_bytes", [True, False])
+def test_escaped_content_type_keeps_the_filename(monkeypatch, from_bytes):
+    _failing_boom_part(monkeypatch)
+    raw = _boom_message(b"\xe9" * 600, b"attachment; filename=evil.exe")
+    if from_bytes:
+        mail = mailparser.parse_from_bytes(raw)
+    else:
+        raw = raw.replace(b"\xe9", "\ud800".encode("utf-8", "surrogatepass"))
+        mail = mailparser.parse_from_string(
+            raw.decode("utf-8", "surrogatepass")
+        )
+    (entry,) = mail.parser_error_defects
+    assert "filename=evil.exe" in entry["raw"]
+    assert entry["truncated"] is True
+    assert not entry["raw"].split("\n")[0].endswith(("\\x", "\\xe", "\\ud8"))

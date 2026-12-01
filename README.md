@@ -751,7 +751,8 @@ root, owns the epilogue). Each entry has
 `header`, `occurrence` and
 `part` (`None` when they do not apply), `raw` (the wire text, at most 1024
 characters, with `truncated` stating a cut; for a MIME part its Content-Type
-and its Content-Disposition, where the filename is, each cut at 511 characters), `recovered` (always `False`),
+and its Content-Disposition, where the filename is, each cut at 511 characters after
+escaping, with `truncated` true), `recovered` (always `False`),
 `exception` (the class name) and `detail` (at most 200 characters). The traceback
 is logged. `MailParserError`, `RecursionError` and `MemoryError` are never turned
 into a defect: a hidden part nested too deep for the stack ends the parse with

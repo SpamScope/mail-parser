@@ -58,6 +58,7 @@ from mailparser.utils import (
     _safe_attachment_filename,
     _safe_remove,
     as_string_safe,
+    bounded_lines,
     decode_header_part,
     extract_msg_convert,
     fetch_header,
@@ -367,22 +368,26 @@ def _declared_headers(part):
         part (email.message.Message): the part
 
     Returns:
-        str: the Content-Type value, then a ``Content-Disposition: ...``
-        line when the part has one, each only when present
+        BoundedText: the Content-Type value, then a
+        ``Content-Disposition: ...`` line when the part has one, each
+        only when present, escaped and bounded after escaping
     """
     found = {}
     for name, value in part.raw_items():
         found.setdefault(name.lower(), value)
     disposition = found.get("content-disposition")
-    return "\n".join(
-        stored_text(line)[:_DECLARED_LINE_LIMIT]
-        for line in (
-            found.get("content-type"),
-            None
-            if disposition is None
-            else f"Content-Disposition: {stored_text(disposition)}",
-        )
-        if line is not None
+    return bounded_lines(
+        [
+            stored_text(line)
+            for line in (
+                found.get("content-type"),
+                None
+                if disposition is None
+                else f"Content-Disposition: {stored_text(disposition)}",
+            )
+            if line is not None
+        ],
+        _DECLARED_LINE_LIMIT,
     )
 
 

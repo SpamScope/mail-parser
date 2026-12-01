@@ -428,9 +428,10 @@ maps it (`_nesting_guarded`), so `MailParser(message)` and a direct `parse()` ra
 only `_parse_guarded()`. The walk of
 `_EnclosingBoundaries` (`_enter_enclosing()`) runs outside the guarded unit, so a failed container
 cannot desynchronise it. Each entry of `_build_mime_tree()` is a unit too (`mime-part`, `raw` the declared
-Content-Type and Content-Disposition from `_declared_headers()`, each bounded on its own so a long
-Content-Type cannot push the filename out, read through `stored_text()` because it runs outside the
-guard and must never raise on a `Header` of the caller): a failure gives `_minimal_entry()`,
+Content-Type and Content-Disposition from `_declared_headers()`, each escaped and bounded on its
+own (`bounded_lines()`, which also sets `truncated`) so a long Content-Type cannot push the
+filename out, read through `stored_text()` because it runs outside the guard and must never raise
+on a `Header` of the caller): a failure gives `_minimal_entry()`,
 and `_PartRecord.failed` (set by either walk of `parse()` and by the sink of the tree, which a
 rebuild after a pass-through error repeats) keeps the failure from being recorded a second time.
 A failure only the tree has is recorded on first read of `mime_tree`, and `_record_parser_error()`
