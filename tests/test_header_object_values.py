@@ -316,3 +316,15 @@ def test_caller_header_object_in_from_keeps_the_address():
     mail = mailparser.MailParser(message)
     assert mail.from_ == [("A", "a@example.com")]
     assert mail.parser_error_defects == []
+
+
+def test_header_without_chunks_reads_as_placeholder():
+    """A Header that refuses str() and keeps no chunks never raises."""
+
+    class Refusing(Header):
+        def __str__(self):
+            raise UnicodeEncodeError("ascii", "\u00e9", 0, 1, "refused")
+
+    header = Refusing("\u00e9", charset="unknown-8bit")
+    delattr(header, "_chunks")
+    assert stored_text(header) == "<unreadable Refusing>"

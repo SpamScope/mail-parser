@@ -29,10 +29,11 @@ def stored_text(value):
     try:
         return str(value)
     except UnicodeError:
-        if isinstance(value, email.header.Header):
-            # ``_chunks`` is private, but the one place a Header keeps
-            # its text; ``encode()`` raises for the same characters.
-            chunks = value._chunks  # type: ignore[attr-defined]
+        # ``_chunks`` is private, but the one place a Header keeps its
+        # text; ``encode()`` raises for the same characters.  A Header
+        # without it (another Python) reads as the placeholder.
+        chunks = getattr(value, "_chunks", None)
+        if isinstance(value, email.header.Header) and chunks is not None:
             return "".join(text for text, _ in chunks)
         return f"<unreadable {type(value).__name__}>"
 
