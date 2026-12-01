@@ -236,20 +236,38 @@ def test_flattening_never_looks_the_name_up():
 
 
 @pytest.mark.parametrize("factory", ["string", "bytes"])
-def test_adversarial_length_is_linear(factory):
-    """A 1 MB charset token is neither copied nor rescanned per check."""
-    token = "x" * 1_000_000
-    for raw in (
+def _token_messages(size):
+    token = "x" * size
+    return (
         f"{HEAD}Subject: =?{token}?q?hi?=\r\n\r\nb",
         f'{HEAD}Content-Type: text/plain; charset="{token}"\r\n\r\nb',
         f"{HEAD}Content-Type: text/plain; name*={token}''x\r\n"
         "Content-Disposition: attachment\r\n\r\nAAAA",
-    ):
-        start = time.perf_counter()
-        mail = _parse(raw, factory)
-        assert time.perf_counter() - start < 5
-        assert mail.has_defects is True
-        _no_parser_error(mail)
+    )
+
+
+def _elapsed(raw, factory):
+    start = time.perf_counter()
+    mail = _parse(raw, factory)
+    assert mail.has_defects is True
+    _no_parser_error(mail)
+    return time.perf_counter() - start
+
+
+@pytest.mark.parametrize("factory", ["string", "bytes"])
+def test_adversarial_length_is_linear(factory):
+    """A charset token is neither copied nor rescanned per check.
+
+    Doubling the token from 500 KB to 1 MB costs about twice; only the
+    ratio is checked, since the time one size takes depends on the
+    interpreter and on the coverage tracer.
+    """
+    halves = _token_messages(500_000)
+    fulls = _token_messages(1_000_000)
+    for half, full in zip(halves, fulls):
+        small = _elapsed(half, factory)
+        big = _elapsed(full, factory)
+        assert big < max(small, 0.05) * 3
 
 
 def test_helper_checks_before_lookup():

@@ -8,6 +8,7 @@ charset that names no codec, in every position, with its aliases.
 """
 
 import base64
+import encodings.punycode
 import time
 import urllib.parse
 
@@ -104,11 +105,34 @@ BUILDERS = {
 @pytest.mark.parametrize("entry", ["bytes", "str"])
 @pytest.mark.parametrize("position", sorted(BUILDERS))
 def test_cost_does_not_grow_with_a_punycode_charset(position, entry):
+    """Doubling the value costs about twice, never the square.
+
+    Only the ratio is checked: the time one size takes depends on the
+    interpreter and on the coverage tracer, which multiplies the cost
+    of the header scans several times in CI.
+    """
     build = BUILDERS[position]
     _, small = _timed(build(SMALL), entry)
     _, big = _timed(build(BIG), entry)
-    assert big < 1
     assert big < max(small, 0.05) * 3
+
+
+@pytest.mark.parametrize("entry", ["bytes", "str"])
+@pytest.mark.parametrize("position", sorted(BUILDERS))
+def test_punycode_decoder_is_never_called(position, entry, monkeypatch):
+    """The quadratic stdlib decoder never sees a sender-chosen value."""
+    calls = []
+
+    def counting(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("punycode_decode was called")
+
+    monkeypatch.setattr(encodings.punycode, "punycode_decode", counting)
+    mail = _parse(BUILDERS[position](SMALL), entry)
+    mail.mail_json
+    mail.message_as_string
+    assert calls == []
+    assert mail.parser_error_defects == []
 
 
 def _details(mail, key):
@@ -208,11 +232,13 @@ def test_other_codecs_still_pass():
         assert checked_charset(name) == name
 
 
-def test_idna_still_decodes_in_linear_time():
-    label = "xn--" + "a" * 60
+def test_idna_still_decodes():
+    """Refusing punycode leaves the idna codec, which is linear, usable."""
+    label = "caf\u00e9".encode("idna").decode("ascii")
     raw = (
         f"From: a@example.com\r\nSubject: =?idna?q?{label}?=\r\n\r\nx\r\n"
     ).encode()
-    started = time.perf_counter()
-    _parse(raw, "str").mail_json
-    assert time.perf_counter() - started < 1
+    mail = _parse(raw, "str")
+    assert mail.subject == "caf\u00e9"
+    assert mail.parser_error_defects == []
+    assert "invalid-encoded-word" not in mail.mail_json
