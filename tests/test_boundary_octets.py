@@ -253,3 +253,44 @@ def test_command_line_reads_the_file_as_bytes():
 
     assert [item["filename"] for item in data["attachments"]] == ["x.bin"]
     assert data["body"] == "visible"
+
+
+@pytest.mark.parametrize("boundary", [b"\xe9", b"B", b"B\xe9\xe9"])
+def test_flattened_container_keeps_its_delimiters_below_a_refusing_part(
+    boundary,
+):
+    """
+    Regression: a part that refuses its charset sends the export to the
+    bytes pass, which could not write the replacement character the text
+    pass used for an octet of the boundary.  The hand-built fallback then
+    wrote the sub-parts without delimiters, preamble or epilogue, and a
+    second parse found one part and no ``evil.exe``.  Both passes now
+    write the octets of the header, so the delimiters are the ones the
+    header declares (RFC 2046 section 5.1.1).
+    """
+    raw = (
+        b'From: a@b.c\r\nContent-Type: multipart/mixed; boundary="'
+        + boundary
+        + b'"\r\n\r\npreamble\r\n--'
+        + boundary
+        + b'\r\nContent-Type: text/plain; charset="undefined"\r\n'
+        b"Content-Transfer-Encoding: 8bit\r\n\r\n\xff\xfe text\r\n--"
+        + boundary
+        + b"\r\nContent-Type: application/x-msdownload\r\n"
+        b'Content-Disposition: attachment; filename="evil.exe"\r\n'
+        b"Content-Transfer-Encoding: base64\r\n\r\nTVqQAA==\r\n--"
+        + boundary
+        + b"--\r\nepilogue\r\n"
+    )
+    mail = mailparser.parse_from_bytes(raw)
+
+    wire = mail.message_as_string.encode("utf-8", "surrogateescape")
+    reparsed = mailparser.parse_from_bytes(wire)
+
+    assert [item["filename"] for item in mail.attachments] == ["evil.exe"]
+    assert b"\n--" + boundary + b"\n" in wire
+    assert b"\n--" + boundary + b"--\n" in wire
+    assert b"preamble\n" in wire
+    assert wire.endswith(b"epilogue\n")
+    assert len(reparsed.mime_tree) == len(mail.mime_tree) == 3
+    assert [item["filename"] for item in reparsed.attachments] == ["evil.exe"]
