@@ -75,7 +75,7 @@ from mailparser.exceptions import (
     MailParserRecursionError,
 )
 from mailparser.received import extract_envelope_address, split_received
-from mailparser.serialization import bounded_flatten
+from mailparser.serialization import bounded_flatten, stored_text
 
 log = logging.getLogger(__name__)
 
@@ -406,34 +406,13 @@ def literal_text(value):
     Returns:
         str: text that encodes as UTF-8
     """
-    text = str(value)
+    text = stored_text(value)
     try:
         octets = text.encode("utf-8", "surrogateescape")
     except UnicodeEncodeError:
         # A caller parsing a str can supply surrogates that are not octets.
         return text.encode("utf-8", "backslashreplace").decode("utf-8")
     return octets.decode("utf-8", "backslashreplace")
-
-
-def stored_text(value):
-    """Return the text of a stored header value of any type.
-
-    A caller can store an ``email.header.Header`` where the parser reads
-    a str, and ``str()`` of one holding a character its charset cannot
-    encode raises ``UnicodeError``.  The evidence builders must never
-    raise, so such a value reads as a placeholder naming its type.
-
-    Args:
-        value: stored header value
-
-    Returns:
-        str: ``str(value)``, or ``<unreadable TYPE>`` when that raises
-        ``UnicodeError``
-    """
-    try:
-        return str(value)
-    except UnicodeError:
-        return f"<unreadable {type(value).__name__}>"
 
 
 # Bounds of the text a failed unit reports: the raw value and the
@@ -950,6 +929,22 @@ _REPLACEMENT = "\ufffd"
 _ESCAPES_RE = re.compile("[\udc80-\udcff]")
 
 
+def text_items(part):
+    """Yield the header fields of a part with every value as text.
+
+    A part of the caller can store an ``email.header.Header`` where the
+    feed parser stores a str; the readers of raw values take text.
+
+    Args:
+        part (email.message.Message): the part to read
+
+    Yields:
+        tuple: (name, ``stored_text()`` of the stored value), in order
+    """
+    for name, value in part.raw_items():
+        yield name, stored_text(value)
+
+
 def fetch_header(policy, name, raw):
     """Fetch one header value through ``policy`` without raising.
 
@@ -969,13 +964,17 @@ def fetch_header(policy, name, raw):
 
     Returns:
         the value as ``policy`` fetches it, or as ``RECOVERING_POLICY``
-        fetches it when ``policy`` refuses it
+        fetches it when ``policy`` refuses it; the text of it when that
+        is an ``email.header.Header``, through ``stored_text()``
     """
     try:
         value = policy.header_fetch_parse(name, raw)
         str(value)
     except Exception:
         value = RECOVERING_POLICY.header_fetch_parse(name, raw)
+    if isinstance(value, email.header.Header):
+        # A caller stores a Header where the parser stores a str.
+        return stored_text(value)
     return value
 
 
@@ -1344,7 +1343,7 @@ def mime_header_view(part: Message) -> tuple[Message, list[str]]:
             continue
         occurrence = occurrences[header]
         occurrences[header] += 1
-        value = str(raw)
+        value = stored_text(raw)
         try:
             octets = value.encode("utf-8", "surrogateescape")
         except UnicodeEncodeError:

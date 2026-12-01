@@ -2,9 +2,39 @@
 
 from __future__ import annotations
 
+import email.header
 from email.generator import BytesGenerator, Generator
 from io import BytesIO, StringIO
 from typing import Literal, overload
+
+
+def stored_text(value):
+    """Return the text of a stored header value of any type.
+
+    A caller can store an ``email.header.Header`` where the parser reads
+    a str, and ``str()`` of one holding a character its charset cannot
+    encode (``unknown-8bit``) raises ``UnicodeError``.  The evidence
+    builders must never raise, so such a Header reads as the text of its
+    chunks, which is what the caller built it from, and any other value
+    that refuses ``str()`` reads as a placeholder naming its type.
+
+    Args:
+        value: stored header value
+
+    Returns:
+        str: ``str(value)``, the text of the chunks of a ``Header`` that
+        refuses it, or ``<unreadable TYPE>`` when that raises
+        ``UnicodeError``
+    """
+    try:
+        return str(value)
+    except UnicodeError:
+        if isinstance(value, email.header.Header):
+            # ``_chunks`` is private, but the one place a Header keeps
+            # its text; ``encode()`` raises for the same characters.
+            chunks = value._chunks  # type: ignore[attr-defined]
+            return "".join(text for text, _ in chunks)
+        return f"<unreadable {type(value).__name__}>"
 
 
 class SerializationLimitError(Exception):
@@ -27,7 +57,7 @@ class SerializationBudget:
         for part in reversed(parts):
             size = 256
             for name, value in part.raw_items():
-                size += len(name) + len(str(value)) + 4
+                size += len(name) + len(stored_text(value)) + 4
             size += len(part.preamble or "") + len(part.epilogue or "")
             payload = part._payload
             if isinstance(payload, str):

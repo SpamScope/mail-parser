@@ -310,6 +310,14 @@ continuation line, never a header, blank line or delimiter. `fold_binary()` writ
 raises and refuses the bytes pass. The octet boundary of `get_boundary()` is used in every pass, so
 the delimiters are those of the header written.
 
+**Header objects of the caller**: a compat32 message of the caller stores an `email.header.Header`
+where the feed parser stores a str, and `str()` of an `unknown-8bit` one raises. Every reader of a
+stored value takes text through `stored_text()` (the text of the chunks when `str()` raises,
+a placeholder for any other value that refuses it): `fetch_header()` (so the header index, `headers`
+and `mail_json` hold str), `text_items()` for the loops over `raw_items()`, `literal_text()`,
+`mime_header_view()` and `SerializationBudget`. Never call `str()` on a value taken from
+`raw_items()`.
+
 **Flattening fallback**: when a part refuses its charset, `as_string_safe()` writes the containers
 around it by hand and flattens their sub-parts one by one. The container is written as the generator
 writes it (`_delimited()`: preamble, `--boundary` before each sub-part, `--boundary--`, epilogue; an

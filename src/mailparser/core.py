@@ -80,6 +80,7 @@ from mailparser.utils import (
     raw_payload,
     receiveds_parsing,
     stored_text,
+    text_items,
     write_attachments,
 )
 
@@ -733,7 +734,7 @@ class MailParser:
         # address headers from the raw values, as the Date and Received
         # loops below do; ``get_addresses()`` decodes the octets itself.
         raw_values = {}
-        for name, raw in self.message.raw_items() if self.message else []:
+        for name, raw in text_items(self.message) if self.message else []:
             header = name.lower()
             if header in ADDRESSES_HEADERS:
                 raw_values.setdefault(header, []).append(raw)
@@ -775,7 +776,7 @@ class MailParser:
         self._timezone = 0
         self._date_header_defects = []
         occurrences = {}
-        for name, raw in self.message.raw_items() if self.message else []:
+        for name, raw in text_items(self.message) if self.message else []:
             header = name.lower()
             if header not in {"date", "resent-date"}:
                 continue
@@ -798,7 +799,7 @@ class MailParser:
         self._received = receiveds_parsing(
             [
                 value
-                for name, value in self.message.raw_items()
+                for name, value in text_items(self.message)
                 if name.lower() == "received"
             ]
             if self.message
@@ -979,7 +980,7 @@ class MailParser:
     def _decode_part_headers(self, part, part_index):
         """Inspect each header occurrence once, retaining literal failures."""
         occurrences = {}
-        for name, value in part.raw_items():
+        for name, value in text_items(part):
             header = name.lower()
             occurrence = occurrences.get(header, 0)
             occurrences[header] = occurrence + 1
