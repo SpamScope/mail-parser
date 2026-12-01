@@ -50,11 +50,15 @@ from typing import Any
 from unicodedata import normalize
 
 from mailparser.addresses import (
+    has_control_characters,
     has_invalid_encoded_text,
+    has_spaced_encoded_text,
+    is_delimited,
     parse_address_header,
 )
 from mailparser.const import (
     _ENCODED_WORD_RE,
+    _SPACED_ENCODED_WORD_RE,
     ADDRESSES_HEADERS,
     BOUNDARY_NOT_BCHARS_RE,
     OTHERS_PARTS,
@@ -307,8 +311,65 @@ def ported_string(raw_data, encoding="utf-8", errors="ignore"):
         return str(raw_data, "utf-8", errors)
 
 
-def _header_text_chunks(source):
-    """Decode encoded tokens without recoding their literal Unicode spans."""
+HeaderDiagnostic = namedtuple("HeaderDiagnostic", "reason raw detail failed")
+HeaderDiagnostic.__doc__ = (
+    "Evidence about the encoded words of one header value. ``failed`` is "
+    "true when the value could not be decoded and stays literal."
+)
+
+# Text kept around a glued encoded word in a diagnostic, per side.
+_GLUE_CONTEXT = 16
+
+
+def _glued_span(source, start, end):
+    """Return an encoded word with the text glued to it, bounded."""
+    left, right = start, end
+    while (
+        left > max(0, start - _GLUE_CONTEXT) and not source[left - 1].isspace()
+    ):
+        left -= 1
+    while (
+        right < min(len(source), end + _GLUE_CONTEXT)
+        and not source[right].isspace()
+    ):
+        right += 1
+    return source[left:right]
+
+
+def _encoded_word_flaws(source):
+    """Find encoded words that break RFC 2047 without stopping decoding.
+
+    One diagnostic per reason, for the first offending span, so a value
+    made of many of them costs no more evidence than one.
+
+    Args:
+        source: header text
+
+    Returns:
+        dict: reason to the text of its first span, in order of finding
+    """
+    flaws = {}
+    for match in _SPACED_ENCODED_WORD_RE.finditer(source):
+        if has_spaced_encoded_text(match):
+            flaws.setdefault("invalid-encoded-word", match.group())
+        elif not is_delimited(
+            source, match.start(), match.end(), comment=True, quoted=True
+        ):
+            flaws.setdefault(
+                "undelimited-encoded-word",
+                _glued_span(source, match.start(), match.end()),
+            )
+    return flaws
+
+
+def _header_text_chunks(source, flaws=None):
+    """Decode encoded tokens without recoding their literal Unicode spans.
+
+    Args:
+        source: header text
+        flaws: optional dict that receives, per reason, the first word
+            whose decoded text holds a control character
+    """
     position = 0
     for match in _ENCODED_WORD_RE.finditer(source):
         literal = source[position : match.start()]
@@ -322,6 +383,10 @@ def _header_text_chunks(source):
                 # RFC 2231 language metadata is not part of the codec name.
                 encoding = (charset or "utf-8").split("*", 1)[0]
                 data = data.decode(encoding)
+            if flaws is not None and has_control_characters(data):
+                flaws.setdefault(
+                    "control-characters-in-encoded-word", match.group()
+                )
             yield data
         position = match.end()
     yield source[position:]
@@ -355,7 +420,9 @@ def decode_header_part(header, *, defects=None):
 
     Args:
         header (string): header to decode
-        defects (list): optional destination for unsafe decoded text evidence
+        defects (list): optional destination for ``HeaderDiagnostic``
+            evidence: a value that cannot be decoded (``failed``), and
+            encoded words that break RFC 2047 but are still read
 
     Returns:
         str
@@ -363,6 +430,7 @@ def decode_header_part(header, *, defects=None):
     if not header:
         return str()
 
+    flaws = {}
     try:
         source = header
         if isinstance(source, str):
@@ -371,13 +439,22 @@ def decode_header_part(header, *, defects=None):
             source = source.encode("utf-8", "surrogateescape").decode("utf-8")
         elif isinstance(source, email.header.Header):
             source = source.encode()
-        output = ported_string("".join(_header_text_chunks(source)))
+        if defects is not None:
+            flaws = _encoded_word_flaws(source)
+        decoded_flaws = {}
+        output = ported_string(
+            "".join(_header_text_chunks(source, decoded_flaws))
+        )
         output.encode("utf-8")
     except (HeaderParseError, LookupError, UnicodeError, ValueError) as exc:
         if defects is not None:
-            defects.append(
-                f"invalid-encoded-word: {type(exc).__name__}; raw={header!r}"
-            )
+            reason = "invalid-encoded-word"
+            raw = str(header).encode("utf-8", "backslashreplace").decode()
+            detail = f"{reason}: {type(exc).__name__}; raw={header!r}"
+            # The literal value is the evidence of the failure itself.
+            flaws.pop(reason, None)
+            defects.append(HeaderDiagnostic(reason, raw, detail, True))
+            defects.extend(_flaw_diagnostics(flaws))
         # Return the whole literal value, never a decoded prefix plus the
         # original. Escape surrogates so JSON/CLI sinks remain usable.
         return (
@@ -386,7 +463,22 @@ def decode_header_part(header, *, defects=None):
             .decode("utf-8")
             .strip()
         )
+    if defects is not None:
+        defects.extend(_flaw_diagnostics({**flaws, **decoded_flaws}))
     return output.strip()
+
+
+def _flaw_diagnostics(flaws):
+    """Turn found flaws into diagnostics of a value that was decoded."""
+    return [
+        HeaderDiagnostic(
+            reason,
+            raw.encode("utf-8", "backslashreplace").decode("utf-8"),
+            f"{reason}; raw={raw!r}",
+            False,
+        )
+        for reason, raw in flaws.items()
+    ]
 
 
 def _renumbered(pairs):

@@ -20,6 +20,11 @@ import re
 
 # Each component stops at a question mark, keeping token scans bounded.
 _ENCODED_WORD_RE = re.compile(r"=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=")
+# The same token with whitespace allowed in the encoded-text, which the
+# standard library accepts. The payload stops at a question mark too, so
+# a failed attempt never reads past the next one.
+_SPACED_ENCODED_WORD_RE = re.compile(r"=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?=")
+_WHITESPACE_RE = re.compile(r"\s")
 
 # A character that RFC 2046 section 5.1.1 does not allow in a boundary:
 # anything but DIGIT, ALPHA and ' ( ) + _ , - . / : = ? and space.

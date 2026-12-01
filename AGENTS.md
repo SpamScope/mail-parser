@@ -172,7 +172,13 @@ path (`_decoded_word`) and in the unstructured path (`utils._header_text_chunks`
 `base64.b64decode` silently drops characters outside the alphabet, so a word like `=?utf-8?b?!!!!?=`
 would vanish with no defect, and an empty encoded-text (`=?utf-8?b?==?=`, `=?utf-8?q??=`) is no
 encoded word (RFC 2047 section 2): `Pay=?utf-8?b?==?=Pal` must not read as `PayPal`. Keep one check
-for both paths, built on the linear `const._BASE64_PAYLOAD_RE`;
+for both paths, built on the linear `const._BASE64_PAYLOAD_RE`; the same holds for
+`addresses.is_delimited()` (RFC 2047 section 5: a glued word is reported as
+`undelimited-encoded-word`, never decoded into the address path) and for the
+whitespace-tolerant `const._SPACED_ENCODED_WORD_RE` (`invalid-encoded-word`), whose
+payload stops at `?` so a failed attempt never reads past the next one; a decoded
+control character (TAB excepted) keeps the address word literal and is reported in
+both paths, and the unstructured path reports one entry per reason and header;
 `binascii.a2b_base64(strict_mode=True)` is not available on Python 3.9 and 3.10.
 
 **MIME tree and drawing**: `mime_tree` is a flat list; entry `i` is the `part N` of defect

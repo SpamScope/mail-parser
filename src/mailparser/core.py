@@ -676,19 +676,17 @@ class MailParser:
                 # Before decoding: encoded newlines are not wire folds.
                 source = re.sub(r"\r?\n(?=[ \t])", "", value)
             decoded = decode_header_part(source, defects=diagnostics)
-            if diagnostics and source != value:
+            if source != value and any(d.failed for d in diagnostics):
                 # Failed decoding retains the complete original evidence.
                 diagnostics.clear()
                 decoded = decode_header_part(value, defects=diagnostics)
             if part_index == 0:
                 self._decoded_headers.setdefault(header, []).append(decoded)
-            for detail in diagnostics:
+            for diagnostic in diagnostics:
                 self._header_decoding_defects.append(
                     {
-                        "reason": "invalid-encoded-word",
-                        "raw": str(value)
-                        .encode("utf-8", "backslashreplace")
-                        .decode("utf-8"),
+                        "reason": diagnostic.reason,
+                        "raw": diagnostic.raw,
                         "header": header,
                         "occurrence": occurrence,
                         "part": part_index,
@@ -701,7 +699,7 @@ class MailParser:
                     {
                         "header-decoding": [
                             f"HeaderDecodeDefect: part {part_index}, "
-                            f"{header}[{occurrence}]: {detail}"
+                            f"{header}[{occurrence}]: {diagnostic.detail}"
                         ]
                     }
                 )

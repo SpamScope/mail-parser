@@ -380,6 +380,19 @@ and unstructured headers such as `Subject`, and is reported as
 is no encoded word either (RFC 2047 section 2): `Pay=?utf-8?b?==?=Pal` stays
 literal and is reported, instead of reading as `PayPal`.
 
+Three more encoded-word flaws are reported in `address_header_defects` and in
+`header_decoding_defects` (one entry per reason and header occurrence, with the
+first offending span as `raw`). Whitespace inside the encoded-text
+(`=?utf-8?b?QU JD?=`) makes the token no encoded word (RFC 2047 sections 2 and
+6.2): it stays literal and is reported as `invalid-encoded-word`, because the
+standard library would read it as `ABC`. An encoded word glued to adjacent text
+(`Pay=?utf-8?b?UGF5?=Pal`) breaks RFC 2047 section 5; display names keep it
+literal and unstructured headers decode it as before, and both report
+`undelimited-encoded-word`. A word that decodes to a control character other
+than TAB (`=?utf-8?b?AAAAAA==?=`) stays literal in display names, so the
+structural parser never receives it, is decoded in unstructured headers, and
+is reported as `control-characters-in-encoded-word` in both.
+
 ### Trace recovery
 
 `Received` clause boundaries and the timestamp separator respect comments,

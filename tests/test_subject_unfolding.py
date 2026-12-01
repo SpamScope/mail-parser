@@ -27,8 +27,6 @@ import mailparser
         ("a \n \t b", "a  \t b"),
         ("a\n \r\n b", "a  b"),
         ("a\r b", "a\r b"),
-        ("=?utf-8?q?a=0D=0A_b?=", "a\r\n b"),
-        ("=?utf-8?q?a=0A_b?=", "a\n b"),
     ],
 )
 def test_subject_unfolding(route, value, expected, tmp_path):
@@ -60,6 +58,30 @@ def test_subject_unfolding(route, value, expected, tmp_path):
     assert parsed.body == "body"
     assert not parsed.has_defects
     assert parsed.header_decoding_defects == []
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("=?utf-8?q?a=0D=0A_b?=", "a\r\n b"),
+        ("=?utf-8?q?a=0A_b?=", "a\n b"),
+    ],
+)
+def test_encoded_newline_is_decoded_and_reported(value, expected):
+    """An encoded line break is no wire fold: it stays, with a defect."""
+    parsed = mailparser.parse_from_string(f"Subject: {value}\r\n\r\nbody")
+    assert parsed.subject == expected
+    assert parsed.has_defects
+    assert parsed.header_decoding_defects == [
+        {
+            "reason": "control-characters-in-encoded-word",
+            "raw": value,
+            "header": "subject",
+            "occurrence": 0,
+            "part": 0,
+            "recovered": True,
+        }
+    ]
 
 
 @pytest.mark.parametrize("newline", ["\r\n", "\n"])
@@ -150,13 +172,11 @@ def test_subject_base64_word_outside_alphabet_stays_literal(word, factory):
     [
         ("=?utf-8?b?QUJD?=", "ABC"),
         ("=?utf-8?b?QUJ?=", "AB"),
-        ("=?utf-8?b?QU JD?=", "=?utf-8?b?QU JD?="),
         ("=?utf-8?q?=ZZ?=", "=ZZ"),
-        ("=?utf-8?q?a b?=", "=?utf-8?q?a b?="),
     ],
 )
 def test_subject_valid_or_unmatched_words_have_no_defect(word, expected):
-    """Empty, unpadded and spaced payloads decode or stay as before."""
+    """Unpadded and unmatched payloads decode or stay as before."""
     parsed = mailparser.parse_from_string(f"Subject: {word}\r\n\r\nb\r\n")
     assert parsed.subject == expected
     assert not parsed.has_defects

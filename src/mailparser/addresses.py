@@ -13,8 +13,9 @@ from dataclasses import dataclass, field
 from email.errors import HeaderParseError
 from email.header import decode_header
 
-from mailparser.const import _BASE64_PAYLOAD_RE
+from mailparser.const import _BASE64_PAYLOAD_RE, _WHITESPACE_RE
 from mailparser.const import _ENCODED_WORD_RE as _ENCODED_WORD
+from mailparser.const import _SPACED_ENCODED_WORD_RE as _SPACED_WORD
 
 _FOLD = re.compile(r"\r?\n[ \t]+")
 # Anchored grammar checks: atom, quote and delimiter character sets do not
@@ -270,21 +271,82 @@ def has_invalid_encoded_text(word: re.Match[str]) -> bool:
     )
 
 
+def has_spaced_encoded_text(word: re.Match[str]) -> bool:
+    """Report an encoded word whose encoded-text holds whitespace.
+
+    RFC 2047 section 2 excludes SPACE from encoded-text, so such a token
+    is no encoded word and section 6.2 shows it as text. The standard
+    library decodes it anyway, which makes the readings differ.
+
+    Args:
+        word: a match of the whitespace-tolerant encoded-word expression.
+
+    Returns:
+        True when the payload holds whitespace.
+    """
+    return bool(_WHITESPACE_RE.search(word[3]))
+
+
+def is_delimited(
+    value: str,
+    start: int,
+    end: int,
+    *,
+    comment: bool = False,
+    quoted: bool = False,
+) -> bool:
+    """Tell whether an encoded word is set off from the text around it.
+
+    RFC 2047 section 5 requires linear white space between an encoded
+    word and adjacent text, and section 6.2 lets a reader show a word
+    that breaks the rule as text. Both the address and the unstructured
+    paths ask this one question.
+
+    Args:
+        value: the header text.
+        start: index of the word's first character.
+        end: index just past the word.
+        comment: also accept a parenthesis, as inside a comment.
+        quoted: also accept a double quote.
+
+    Returns:
+        True when the neighbours of the word, if any, are delimiters.
+    """
+    opening = closing = " \t\r\n"
+    if comment:
+        opening, closing = opening + "(", closing + ")"
+    if quoted:
+        opening, closing = opening + '"', closing + '"'
+    return (start == 0 or value[start - 1] in opening) and (
+        end == len(value) or value[end] in closing
+    )
+
+
+def has_control_characters(text: str) -> bool:
+    """Report decoded text holding a control character other than TAB."""
+    return any(ord(ch) < 32 and ch != "\t" for ch in text)
+
+
 def _decoded_word(
     value: str, start: int, comment: bool, problems: set[str]
 ) -> tuple[str, int] | None:
-    """Recover one lexical word, reporting RFC 2047 length and decoding
-    violations.
+    """Recover one lexical word, reporting RFC 2047 violations.
 
-    Each regex component stops at whitespace or a question mark. Attempts
-    only start at word boundaries, so even a failed match scans its token
-    a constant number of times, rather than rescanning the whole suffix.
+    Each regex component stops at a question mark. Attempts only start
+    at an equals sign, so even a failed match scans its token a constant
+    number of times, rather than rescanning the whole suffix. A word
+    glued to adjacent text stays literal, because the structural parser
+    must never receive decoded text from inside an atom.
     """
     match = _ENCODED_WORD.match(value, start)
     if not match:
+        spaced = _SPACED_WORD.match(value, start)
+        if spaced and has_spaced_encoded_text(spaced):
+            problems.add("invalid-encoded-word")
         return None
     end = match.end()
-    if end < len(value) and value[end] not in (" \t)" if comment else " \t"):
+    if not is_delimited(value, start, end, comment=comment):
+        problems.add("undelimited-encoded-word")
         return None
     if end - start > 75:
         problems.add("overlong-encoded-word")
@@ -303,7 +365,8 @@ def _decoded_word(
                 problems.add("invalid-encoded-word")
                 return None
             # Never inject control characters into the structural parser.
-            if any(ord(ch) < 32 and ch != "\t" for ch in data):
+            if has_control_characters(data):
+                problems.add("control-characters-in-encoded-word")
                 return None
             pieces.append(data)
     except (HeaderParseError, LookupError, UnicodeError, ValueError):
@@ -343,12 +406,7 @@ def _display_source(value: str, phrase: bool, problems: set[str]) -> str:
             quoted = not quoted
         elif not quoted and not comment and ch == "<":
             phrase = False
-        elif (
-            not quoted
-            and (comment or phrase)
-            and ch == "="
-            and (i == 0 or value[i - 1] in (" \t(" if comment else " \t"))
-        ):
+        elif not quoted and (comment or phrase) and ch == "=":
             word = _decoded_word(value, i, bool(comment), problems)
             if word:
                 pieces = [word[0]]
