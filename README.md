@@ -400,6 +400,18 @@ literal, `from_` is unchanged and `address_header_defects` gets one entry per
 header occurrence with the reason `encoded-word-in-quoted-string`. Comments
 may hold encoded words (section 5 (2)) and are not reported.
 
+A charset name is looked up only when it is well formed (RFC 2978 section
+2.3: 1 to 40 of ASCII letters, digits and `` !#$%&'+-^_`{}~ ``, which RFC 2047
+section 2 and RFC 2231 section 4 use too). Python's codec lookup folds every
+other character into `_`, so `utf-8é` would read as `utf-8` and newer Python
+releases warn about it, then refuse it. An ill-formed name is treated as a
+charset that names no codec, on every Python: an encoded word stays literal
+and is reported as `invalid-encoded-word` (detail `invalid-charset-name`, where
+a well-formed unknown name reports `LookupError`), a body is decoded as UTF-8
+as for an unknown charset and the part reports `invalid-charset-parameter`,
+and an RFC 2231 filename or boundary is recovered as text, with
+`invalid-filename-charset` or `invalid-boundary-parameter` on that part.
+
 ### Trace recovery
 
 `Received` clause boundaries and the timestamp separator respect comments,

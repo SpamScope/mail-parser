@@ -52,9 +52,11 @@ from typing import Any
 from unicodedata import normalize
 
 from mailparser.addresses import (
+    encoded_word_charset,
     has_control_characters,
     has_invalid_encoded_text,
     has_spaced_encoded_text,
+    is_charset_name,
     is_delimited,
     parse_address_header,
 )
@@ -86,6 +88,49 @@ _MSGCONVERT_TIMEOUT = 60
 # What a codec named by the sender raises when it cannot be applied: an
 # unknown or non-text codec, an octet it refuses, a NUL in its name.
 _CHARSET_ERRORS = (LookupError, UnicodeError, ValueError)
+
+
+class InvalidCharsetName(LookupError):
+    """A sender-chosen charset name outside RFC 2978 section 2.3.
+
+    It is a ``LookupError``: every path that recovers from a charset
+    that names no codec recovers from this one, and none reaches the
+    codec registry, which reads ``utf-8\u00e9`` as ``utf-8``.
+    """
+
+
+def checked_charset(name):
+    """Return a charset name that is safe to give to a codec lookup.
+
+    Args:
+        name (str): sender-chosen charset name, without language suffix
+
+    Returns:
+        str: the same name
+
+    Raises:
+        InvalidCharsetName: if the name is empty, longer than 40
+            characters or holds a character outside RFC 2978 section 2.3
+    """
+    if not is_charset_name(name):
+        raise InvalidCharsetName(f"ill-formed charset name: {name[:41]!r}")
+    return name
+
+
+def _checked_param(value):
+    """Check the charset of an RFC 2231 parameter before it is decoded.
+
+    Args:
+        value: what ``get_param()`` returned: a str or, for an RFC 2231
+            value, a ``(charset, language, text)`` tuple
+
+    Raises:
+        InvalidCharsetName: if the tuple names an ill-formed charset
+    """
+    if isinstance(value, tuple) and value[0]:
+        checked_charset(value[0])
+
+
 # What a generator raises for a part it cannot write: a charset that
 # refuses the octets, or a header it will not fold. ``Header.encode()``
 # takes a form feed for a line break, which the feed parser does not.
@@ -195,7 +240,9 @@ def _header_text(header: email.header.Header) -> str:
         if isinstance(data, bytes):
             charset = charset if charset != "unknown-8bit" else "utf-8"
             try:
-                data = data.decode(charset or "utf-8", "surrogateescape")
+                data = data.decode(
+                    checked_charset(charset or "utf-8"), "surrogateescape"
+                )
             except (LookupError, UnicodeError):
                 data = data.decode("utf-8", "surrogateescape")
         chunks.append(data)
@@ -379,6 +426,7 @@ def _header_text_chunks(source, flaws=None):
             yield literal
         if has_invalid_encoded_text(match):
             raise ValueError("invalid base64 payload in encoded word")
+        checked_charset(encoded_word_charset(match))
         for data, charset in decode_header(match.group()):
             if isinstance(data, bytes):
                 # RFC 2231 language metadata is not part of the codec name.
@@ -591,20 +639,20 @@ def decode_header_part(header, *, defects=None):
     except (HeaderParseError, LookupError, UnicodeError, ValueError) as exc:
         if defects is not None:
             reason = "invalid-encoded-word"
-            raw = str(header).encode("utf-8", "backslashreplace").decode()
-            detail = f"{reason}: {type(exc).__name__}; raw={header!r}"
+            raw = literal_text(header)
+            cause = (
+                "invalid-charset-name"
+                if isinstance(exc, InvalidCharsetName)
+                else type(exc).__name__
+            )
+            detail = f"{reason}: {cause}; raw={header!r}"
             # The literal value is the evidence of the failure itself.
             flaws.pop(reason, None)
             defects.append(HeaderDiagnostic(reason, raw, detail, True))
             defects.extend(_flaw_diagnostics(flaws))
         # Return the whole literal value, never a decoded prefix plus the
         # original. Escape surrogates so JSON/CLI sinks remain usable.
-        return (
-            str(header)
-            .encode("utf-8", "backslashreplace")
-            .decode("utf-8")
-            .strip()
-        )
+        return literal_text(header).strip()
     if defects is not None:
         defects.extend(_flaw_diagnostics({**flaws, **decoded_flaws}))
     return output.strip()
@@ -735,10 +783,14 @@ def _decoded_boundary(part, failobj=None, *, defects=None):
     Returns:
         The boundary, or failobj.
     """
+    missing = object()
+    value = part.get_param("boundary", missing)
+    if value is missing:
+        return failobj
     try:
-        return Message.get_boundary(part, failobj)
+        _checked_param(value)
+        return email.utils.collapse_rfc2231_value(value).rstrip()
     except _CHARSET_ERRORS:
-        value = part.get_param("boundary")
         if defects is not None:
             defects.append(f"invalid-boundary-parameter: raw={value!r}")
         return email.utils.unquote(value[2]).rstrip()
@@ -1177,6 +1229,61 @@ class RecoveringMessage(Message):
         stored["Content-Type"] = raw
         return stored
 
+    def get_content_charset(self, failobj=None):
+        """Return the charset, refusing an ill-formed name.
+
+        ``Message`` hands the name to the codec registry, which reads
+        ``utf-8\u00e9`` as ``utf-8`` and, from Python 3.15, warns about
+        a non-ASCII name.  A name outside RFC 2978 section 2.3, written
+        directly or as the RFC 2231 charset of the parameter or decoded
+        from it, is refused as a charset that names no codec.
+
+        Args:
+            failobj: value returned when there is no readable charset.
+
+        Returns:
+            The lowercased charset name, or failobj.
+
+        Raises:
+            InvalidCharsetName: if the declared name is ill formed.
+        """
+        value = self.get_param("charset")
+        if value is None:
+            return failobj
+        if isinstance(value, tuple):
+            # RFC 2231: the text is decoded with the charset it names.
+            _checked_param(value)
+            octets = value[2].encode("raw-unicode-escape")
+            try:
+                value = str(octets, value[0] or "us-ascii")
+            except (LookupError, UnicodeError):
+                value = value[2]
+            if not value.isascii():
+                # Nothing was declared that can be read: as ``Message``.
+                return failobj
+        return checked_charset(value).lower()
+
+    def get_filename(self, failobj=None):
+        """Return the filename, refusing an ill-formed RFC 2231 charset.
+
+        Args:
+            failobj: value returned when there is no filename.
+
+        Returns:
+            The filename, or failobj.
+
+        Raises:
+            InvalidCharsetName: if the parameter names an ill-formed
+                charset.
+        """
+        value = self.get_param("filename", None, "content-disposition")
+        if value is None:
+            value = self.get_param("name", None, "content-type")
+        if value is None:
+            return failobj
+        _checked_param(value)
+        return email.utils.collapse_rfc2231_value(value).strip()
+
     def get_payload(  # type: ignore[override]
         self, i=None, decode=False
     ) -> Any:
@@ -1200,6 +1307,15 @@ class RecoveringMessage(Message):
         Returns:
             The payload, as ``Message.get_payload()`` returns it.
         """
+        if not decode and i is None and self._ill_formed_charset():
+            # The read of ``Message`` for a charset that names no codec.
+            text = self._payload  # type: ignore[attr-defined]
+            try:
+                return text.encode("ascii", "surrogateescape").decode(
+                    "ascii", "replace"
+                )
+            except UnicodeEncodeError:
+                return text
         try:
             return super().get_payload(i, decode)
         except UnicodeEncodeError:  # pragma: no cover - Python 3.9, 3.10
@@ -1238,6 +1354,24 @@ class RecoveringMessage(Message):
             except LookupError:
                 return octets.decode("ascii", "replace")
 
+    def _ill_formed_charset(self):
+        """Tell whether a text body is read with an ill-formed charset.
+
+        Only a str payload holding surrogate escapes is decoded with the
+        charset parameter when it is read; every other body is not.
+
+        Returns:
+            bool: True when ``get_payload()`` would look the name up
+        """
+        payload = self._payload  # type: ignore[attr-defined]
+        if not isinstance(payload, str) or payload.isascii():
+            return False
+        try:
+            self.get_content_charset()
+        except InvalidCharsetName:
+            return True
+        return False
+
     def set_payload(self, payload, charset=None):
         """Set the payload, also for an RFC 2231 charset.
 
@@ -1256,7 +1390,8 @@ class RecoveringMessage(Message):
             charset: a charset, its name, or its RFC 2231 tuple.
 
         Raises:
-            LookupError: if the tuple names no codec, or the codec is
+            LookupError: if the tuple names no codec, the name is ill
+                formed (RFC 2978 section 2.3), or the codec is
                 ``punycode``.
         """
         if isinstance(charset, tuple):
@@ -1265,8 +1400,10 @@ class RecoveringMessage(Message):
                 # Without a charset the payload would be stored as it
                 # is, and written with an empty transfer encoding.
                 raise LookupError("RFC 2231 charset is not a codec name")
-        if isinstance(charset, str) and _is_punycode(charset):
-            raise LookupError("punycode is no charset for message text")
+        if isinstance(charset, str):
+            checked_charset(charset)
+            if _is_punycode(charset):
+                raise LookupError("punycode is no charset for message text")
         super().set_payload(payload, charset)
 
 
@@ -1458,6 +1595,7 @@ def _declared_boundary(part, boundary):
     if not isinstance(declared, tuple):
         return declared
     try:
+        _checked_param(declared)
         return email.utils.collapse_rfc2231_value(declared)
     except _CHARSET_ERRORS:
         return boundary

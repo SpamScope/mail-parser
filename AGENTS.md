@@ -182,6 +182,19 @@ payload stops at `?` so a failed attempt never reads past the next one; a decode
 control character (TAB excepted) keeps the address word literal and is reported in
 both paths, and the unstructured path reports one entry per reason and header;
 `binascii.a2b_base64(strict_mode=True)` is not available on Python 3.9 and 3.10.
+A charset name taken from the message reaches a codec only through
+`addresses.is_charset_name()` (RFC 2978 section 2.3: 1 to 40
+`mime-charset-chars`, no registry lookup, linear), for an encoded word in
+both paths (`encoded_word_charset()` copies at most 41 characters of the
+token) and through `utils.checked_charset()`, which raises
+`InvalidCharsetName` (a `LookupError`) so that every recovery for an unknown
+charset applies: `codecs.lookup()` folds any other character into `_`
+(`utf-8é` is `utf-8`) and Python 3.15 warns about a non-ASCII name
+(a `ParserErrorDefect` under `-W error`). `RecoveringMessage` overrides
+`get_content_charset()` and `get_filename()` for this, and checks the charset
+of an RFC 2231 boundary, of `set_payload()` and of a surrogate-escaped body;
+the unstructured path reports `invalid-encoded-word: invalid-charset-name`
+and keeps the well-formed unknown name on `LookupError`.
 
 **MIME tree and drawing**: `mime_tree` is a flat list; entry `i` is the `part N` of defect
 messages and names its `parent` (ADR 0002). `parse()` keeps one small `_PartRecord` per part
