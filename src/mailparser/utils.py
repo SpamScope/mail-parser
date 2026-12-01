@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import codecs
 import contextlib
 import contextvars
 import email
@@ -1151,12 +1152,19 @@ class RecoveringMessage(Message):
         copy of a part with an 8-bit body.  ``Message.set_payload()``
         needs the name of the codec, which is the charset of that copy.
 
+        ``punycode`` is refused as a charset that names no codec: its
+        encoder costs the length of the text times its distinct code
+        points (RFC 3492 is no text transfer encoding), which a sender
+        chooses.  ``as_string_safe()`` then writes the octets as they
+        are, without encoding.
+
         Args:
             payload: the new payload.
             charset: a charset, its name, or its RFC 2231 tuple.
 
         Raises:
-            LookupError: if the tuple names no codec.
+            LookupError: if the tuple names no codec, or the codec is
+                ``punycode``.
         """
         if isinstance(charset, tuple):
             charset = self.get_content_charset()
@@ -1164,7 +1172,24 @@ class RecoveringMessage(Message):
                 # Without a charset the payload would be stored as it
                 # is, and written with an empty transfer encoding.
                 raise LookupError("RFC 2231 charset is not a codec name")
+        if isinstance(charset, str) and _is_punycode(charset):
+            raise LookupError("punycode is no charset for message text")
         super().set_payload(payload, charset)
+
+
+def _is_punycode(charset):
+    """Tell whether a charset name resolves to the punycode codec.
+
+    Args:
+        charset (str): charset name, aliases included
+
+    Returns:
+        bool: True for punycode; False for any other or unknown name
+    """
+    try:
+        return codecs.lookup(charset).name == "punycode"
+    except LookupError:
+        return False
 
 
 def mime_header_view(part: Message) -> tuple[Message, list[str]]:

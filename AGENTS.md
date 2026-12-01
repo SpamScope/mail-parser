@@ -235,6 +235,10 @@ it is, so every supported Python returns the same value. A well formed value is 
 as `Message` reads it, a malformed one as `Message` of 3.13.18, 3.14.10 and 3.15.2 reads it.
 `set_payload()` raises `LookupError` when the tuple names no codec, so that `as_string_safe()`
 falls back to bytes instead of writing a lossy body under an empty transfer encoding.
+It raises it for `punycode` too (resolved through `codecs.lookup()`, so every alias): the generator
+re-encodes a text body that holds surrogates with the declared charset, and that encoder costs the
+length times the distinct code points (CWE-407; 47 KB took 21 s). The bytes pass writes the octets
+as they are; no other text codec is slow.
 
 Every message the parser builds also carries `utils.RECOVERING_POLICY`, a `Compat32` whose
 `header_fetch_parse()` returns a Header whose `str()` is the text for a str value that
