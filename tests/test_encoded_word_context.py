@@ -601,3 +601,31 @@ def test_word_match_running_past_the_quote_keeps_the_quote_state(factory):
         "encoded-word-in-quoted-string" in d["reason"]
         for d in mail.address_header_defects
     )
+
+
+@pytest.mark.parametrize("factory", ["string", "bytes"])
+def test_backslash_in_a_quoted_word_is_still_reported(factory):
+    """A backslash inside the word does not hide the defect.
+
+    ``"=?utf-8?q?Pay\\Pal?="`` is a quoted word that
+    ``email.policy.default`` decodes as ``Pay\\Pal``: the differential
+    ``encoded-word-in-quoted-string`` exists for (RFC 2047 sections 5
+    (3) and 6.2).  The match ends in ``?=``, so the backslash cannot
+    change the state of the quotes.
+    """
+    raw = 'From: "=?utf-8?q?Pay\\Pal?=" <x@a.example>, y@b.example\r\n\r\n'
+    mail = (
+        mailparser.parse_from_bytes(raw.encode())
+        if factory == "bytes"
+        else mailparser.parse_from_string(raw)
+    )
+
+    # The quoted-pair removes the backslash (RFC 5322 section 3.2.1).
+    assert mail.from_ == [
+        ("=?utf-8?q?PayPal?=", "x@a.example"),
+        ("", "y@b.example"),
+    ]
+    assert [d["reason"] for d in mail.address_header_defects] == [
+        "encoded-word-in-quoted-string"
+    ]
+    assert mail.address_header_defects[0]["occurrence"] == 0
