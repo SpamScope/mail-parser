@@ -25,6 +25,8 @@ _ENCODED_WORD_RE = re.compile(r"=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=")
 # a failed attempt never reads past the next one.
 _SPACED_ENCODED_WORD_RE = re.compile(r"=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?=")
 _WHITESPACE_RE = re.compile(r"\s")
+# RFC 2978 section 2.3: a charset name is 1 to 40 mime-charset-chars.
+_CHARSET_NAME_RE = re.compile(r"[A-Za-z0-9!#$%&'+^_`{}~-]{1,40}")
 
 # A character that RFC 2046 section 5.1.1 does not allow in a boundary:
 # anything but DIGIT, ALPHA and ' ( ) + _ , - . / : = ? and space.

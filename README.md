@@ -393,6 +393,33 @@ than TAB (`=?utf-8?b?AAAAAA==?=`) stays literal in display names, so the
 structural parser never receives it, is decoded in unstructured headers, and
 is reported as `control-characters-in-encoded-word` in both.
 
+A complete encoded word inside a quoted display name
+(`"=?utf-8?q?PayPal_Billing?=" <x@evil.example>`) must not be there (RFC 2047
+section 5 (3)) and a reader need not decode it (section 6.2): the name stays
+literal, `from_` is unchanged and `address_header_defects` gets one entry per
+header occurrence with the reason `encoded-word-in-quoted-string`. Comments
+may hold encoded words (section 5 (2)) and are not reported.
+
+A charset name is looked up only when it is well formed (RFC 2978 section
+2.3: 1 to 40 of ASCII letters, digits and `` !#$%&'+-^_`{}~ ``, which RFC 2047
+section 2 and RFC 2231 section 4 use too). Python's codec lookup folds every
+other character into `_`, so `utf-8é` would read as `utf-8` and newer Python
+releases warn about it, then refuse it. An ill-formed name is treated as a
+charset that names no codec, on every Python: an encoded word stays literal
+and is reported as `invalid-encoded-word` (detail `invalid-charset-name`, where
+a well-formed unknown name reports `LookupError`), a body is decoded as UTF-8
+as for an unknown charset and the part reports `invalid-charset-parameter`,
+and an RFC 2231 filename or boundary is recovered as text, with
+`invalid-filename-charset` or `invalid-boundary-parameter` on that part.
+
+`punycode` (RFC 3492, every alias) is a label encoding, not a message
+charset, and its decoder is quadratic in the length of the text. It is
+treated the same way, in every position: the encoded word stays literal
+and is reported as `invalid-encoded-word` (detail `punycode-charset` in
+a header, `invalid-encoded-word` in an address header), the body is
+decoded as UTF-8 with `invalid-charset-parameter`, and an RFC 2231
+filename or boundary is read as Latin-1 text with its usual defect.
+
 ### Trace recovery
 
 `Received` clause boundaries and the timestamp separator respect comments,
@@ -522,6 +549,11 @@ and its header is kept as received. RFC 2046 section 5.1.1 requires a boundary
 of 1 to 70 characters, so the part reports the `MimeHeaderDefect`
 `invalid-boundary-parameter: empty` with the raw parameter value.
 
+A multipart that a caller built with the `email` package (`MailParser(message)`)
+holding sub-parts but no boundary parameter at all is written the same way on
+every read (`--` and `----`, the message of the caller is not changed) and
+reports `invalid-boundary-parameter: missing`.
+
 A boundary outside the grammar of that section (characters other than
 `bchars`, that is digits, letters, `'()+_,-./:=?` and space; more than 70
 characters; a trailing space) is reported the same way, as one
@@ -531,17 +563,22 @@ order, and quotes the declared value once in `raw=`, on both
 message in the same places, a non-ASCII boundary included: the parser reads the
 boundary as the body lines hold it. Other parsers may not, so a message with
 this defect must not be assumed to show the same attachments in every parser.
-A percent-encoded RFC 2231 boundary (`boundary*=utf-8''B%C3%A9`) is decoded
-text, which only the string path matches against the body.
+A percent-encoded RFC 2231 boundary (`boundary*=utf-8''B%C3%A9`) is split alike
+too: the bytes path matches its percent-decoded octets against the body lines,
+and `mime_tree` still reports the declared value.
 
 A nested multipart whose boundary equals the boundary of an enclosing part, or
 that part's boundary followed by `--`, reports
 `invalid-boundary-parameter: matches the delimiter of part N; raw=...` on the
 inner part (RFC 2046 section 5.1.1). The enclosing part ends at the first delimiter of the inner one and the
 rest of the message lands in its epilogue (`StartBoundaryNotFoundDefect`).
-An inner boundary equal to the outer one is recovered from the epilogue; with
-the `--` suffix the attachments are not recovered, but the text stays in
-`mail.message.epilogue`.
+An inner boundary equal to the outer one is recovered from the epilogue. With
+the `--` suffix, the sub-parts of the inner part (delimited by `--B--` lines
+and closed by `--B----`) are read from the epilogue of the enclosing part
+named in the defect, up to the inner close (or the end when it is missing),
+and listed in `mime_tree` as recovered entries whose parent is the inner
+part; what follows the inner close stays the epilogue of that part.
+`mail.message.epilogue` is never rewritten and the defects stay.
 
 Header decoding is strict. An unknown charset, invalid byte sequence or
 non-Unicode scalar leaves the complete original header value literal instead
@@ -777,7 +814,8 @@ property: `StartBoundaryNotFoundDefect` activates an attempt to recover a part
 between the declared boundary markers in the top-level `mail.message.epilogue`,
 and recovered content enters the usual text/attachment outputs without a separate
 recovery-success diagnostic. This is a limited recovery path, not a scan of every
-nested epilogue; an unexpected exception during this attempt is a
+nested epilogue (the one exception is the epilogue of the enclosing part of an
+inner `B--` boundary, read once for that clash); an unexpected exception during this attempt is a
 `ParserErrorDefect` (`epilogue-recovery`), never a silent loss. An ordinary epilogue
 is permitted by [RFC 2046 section 5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)
 and is not itself a defect. The examples below cover each reporting family,

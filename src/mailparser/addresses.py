@@ -8,12 +8,17 @@ comment for a convenient email substring.
 
 from __future__ import annotations
 
+import codecs
 import re
 from dataclasses import dataclass, field
 from email.errors import HeaderParseError
 from email.header import decode_header
 
-from mailparser.const import _BASE64_PAYLOAD_RE, _WHITESPACE_RE
+from mailparser.const import (
+    _BASE64_PAYLOAD_RE,
+    _CHARSET_NAME_RE,
+    _WHITESPACE_RE,
+)
 from mailparser.const import _ENCODED_WORD_RE as _ENCODED_WORD
 from mailparser.const import _SPACED_ENCODED_WORD_RE as _SPACED_WORD
 
@@ -241,6 +246,65 @@ def _name(value: str) -> str:
     return _escape_surrogates("".join(result).strip(" \t\r\n"))
 
 
+def is_charset_name(name: str) -> bool:
+    """Tell a well-formed charset name from an ill-formed one.
+
+    RFC 2978 section 2.3 defines a charset name as 1 to 40
+    ``mime-charset-chars`` (ALPHA, DIGIT and ``!#$%&'+-^_`{}~``); RFC
+    2047 section 2 and RFC 2231 section 4 use the same names. Python's
+    codec lookup is more lenient: it folds every other character into
+    ``_``, so ``utf-8\u00e9`` resolves to ``utf-8``, and newer releases
+    warn about a non-ASCII name. This is the one check made before any
+    codec lookup of a sender-chosen name; it never consults the codec
+    registry, so a well-formed unknown name passes.
+
+    Args:
+        name: charset name, without any RFC 2231 language suffix.
+
+    Returns:
+        True when the name is well formed.
+    """
+    return _CHARSET_NAME_RE.fullmatch(name) is not None
+
+
+def is_punycode(name: str) -> bool:
+    """Tell whether a charset name resolves to the punycode codec.
+
+    Its decoder copies the whole text once per inserted character, and
+    its encoder costs the length times the distinct code points, so a
+    sender-sized text takes seconds (CWE-407). RFC 3492 defines a
+    label encoding, not a text transfer encoding (RFC 2978).
+
+    Args:
+        name: charset name, aliases included.
+
+    Returns:
+        True for punycode; False for any other name, unknown or not.
+    """
+    try:
+        return codecs.lookup(name).name == "punycode"
+    except LookupError:
+        return False
+
+
+def encoded_word_charset(word: re.Match[str]) -> str:
+    """Return the charset name of an encoded word, bounded.
+
+    The token is sender-sized. Only its first 41 characters are copied,
+    which is enough to tell a name of 40 characters from a longer one,
+    and the RFC 2231 language suffix (``utf-8*en``) is cut off.
+
+    Args:
+        word: a match of the encoded-word expression.
+
+    Returns:
+        The name, or its first 41 characters when it is longer.
+    """
+    start = word.start(1)
+    token = word.string[start : min(word.end(1), start + 41)]
+    return token.partition("*")[0]
+
+
 def has_invalid_encoded_text(word: re.Match[str]) -> bool:
     """Report an encoded word whose encoded-text cannot stand for text.
 
@@ -350,7 +414,12 @@ def _decoded_word(
         return None
     if end - start > 75:
         problems.add("overlong-encoded-word")
-    if has_invalid_encoded_text(match):
+    charset = encoded_word_charset(match)
+    if (
+        has_invalid_encoded_text(match)
+        or not is_charset_name(charset)
+        or is_punycode(charset)
+    ):
         problems.add("invalid-encoded-word")
         return None
     try:
@@ -386,6 +455,17 @@ def _display_source(value: str, phrase: bool, problems: set[str]) -> str:
     be decoded in a phrase or comment, never inside quotes or addr-specs.
     Escape the rendered text before the conventional-name parser sees it,
     so decoded commas, angles and comments cannot become delimiters.
+    A complete encoded word inside a quoted display name stays literal
+    (RFC 2047 sections 5 (3) and 6.2) and is reported as
+    ``encoded-word-in-quoted-string``: one anchored match per ``=``, so
+    the scan stays linear. The spaced pattern is used because it also
+    finds the word whose encoded-text holds white space, which the
+    standard library would still decode. A match that holds a quote
+    runs past the end of the quoted string: it is not consumed, so the
+    scan keeps the state of the quotes and a word in a later quoted
+    string is not read as phrase. A backslash inside the match cannot
+    change that state (the match ends in ``?=``), so the word is still
+    reported, as ``email.policy.default`` decodes ``Pay\\Pal``.
     """
     value = _FOLD.sub(" ", value)
     output = []
@@ -406,6 +486,13 @@ def _display_source(value: str, phrase: bool, problems: set[str]) -> str:
             quoted = not quoted
         elif not quoted and not comment and ch == "<":
             phrase = False
+        elif quoted and phrase and ch == "=":
+            spaced = _SPACED_WORD.match(value, i)
+            if spaced and '"' not in spaced.group():
+                problems.add("encoded-word-in-quoted-string")
+                output.append(spaced.group())
+                i = spaced.end()
+                continue
         elif not quoted and (comment or phrase) and ch == "=":
             word = _decoded_word(value, i, bool(comment), problems)
             if word:

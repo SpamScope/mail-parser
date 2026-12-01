@@ -241,12 +241,15 @@ def test_detection_work_is_bounded(unit):
 
     The count does not depend on the interpreter or on the coverage
     tracer, so it also catches a scan that stays linear but costs many
-    times more than the one measured.
+    times more than the one measured. The units cost at most 1.5 visits
+    per character; the bound of 4 is the smallest power of two with a
+    margin of two, and a value of glued words (``x=?a?q?b?=y``) that
+    worked out every span, not only the first, cost 4.36.
     """
     raw = _raw(unit, 20_000)
     names = ("_encoded_word_flaws", "_header_text_chunks")
     with bounded_address_work(len(raw)):
-        with bounded_text_work(utils, names, len(raw), factor=16):
+        with bounded_text_work(utils, names, len(raw), factor=4):
             mail = mailparser.parse_from_string(raw)
     assert mail.from_
     assert not mail.parser_error_defects

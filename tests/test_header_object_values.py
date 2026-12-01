@@ -12,6 +12,7 @@ delimiter lines.
 """
 
 import email
+import json
 from email.header import Header
 from email.message import Message
 
@@ -217,3 +218,113 @@ def test_escaped_content_type_keeps_the_filename(monkeypatch, from_bytes):
     assert "filename=evil.exe" in entry["raw"]
     assert entry["truncated"] is True
     assert not entry["raw"].split("\n")[0].endswith(("\\x", "\\xe", "\\ud8"))
+
+
+def _caller(header, **others):
+    message = Message()
+    message["From"] = others.get("sender", "a@example.com")
+    message["Subject"] = header
+    for name, value in others.get("extra", {}).items():
+        message[name] = value
+    message.set_payload("body")
+    return message
+
+
+def _attached(inner):
+    outer = Message()
+    outer["From"] = "b@example.com"
+    outer["Content-Type"] = "multipart/mixed; boundary=B"
+    attachment = Message()
+    attachment["Content-Type"] = "message/rfc822"
+    attachment["Content-Disposition"] = "attachment; filename=m.eml"
+    attachment.set_payload([inner])
+    outer.set_payload([attachment])
+    return outer
+
+
+@pytest.mark.parametrize("charset", ["utf-8", "unknown-8bit"])
+@pytest.mark.parametrize("attached", [False, True])
+def test_caller_header_object_is_text(charset, attached):
+    """RFC 5322 section 2.2: a Header is the text of the field body."""
+    header = Header("é", charset=charset)
+    inner = _caller(header)
+    message = _attached(inner) if attached else inner
+    before = [(k, type(v)) for k, v in message.raw_items()]
+    mail = mailparser.MailParser(message)
+    mail.parse()
+    assert mail.parser_error_defects == []
+    assert "parser_error_defects" not in mail.mail
+    json.loads(mail.mail_json)
+    json.loads(mail.headers_json)
+    assert mail.message_as_string
+    assert [(k, type(v)) for k, v in message.raw_items()] == before
+    if attached:
+        assert [a["filename"] for a in mail.attachments] == ["m.eml"]
+        assert mail.attachments[0]["payload"]
+    else:
+        assert mail.subject == "é"
+        assert mail.headers["Subject"] == "é"
+        assert "Subject: " in mail.message_as_string
+
+
+def test_caller_header_object_flattens_as_the_stdlib_does():
+    message = _caller(Header("é", charset="utf-8"))
+    mail = mailparser.MailParser(message)
+    subject = [
+        line
+        for line in mail.message_as_string.splitlines()
+        if line.startswith("Subject")
+    ]
+    stdlib = [
+        line
+        for line in message.as_string().splitlines()
+        if line.startswith("Subject")
+    ]
+    assert subject == stdlib
+
+
+@pytest.mark.parametrize("charset", ["utf-8", "unknown-8bit"])
+def test_caller_header_objects_in_every_reader(charset):
+    def header(text):
+        return Header(text, charset=charset)
+
+    message = _caller(
+        header("hello"),
+        extra={
+            "Date": header("Mon, 01 Jan 2024 10:00:00 +0000"),
+            "Received": header(
+                "from mx.example (mx.example [203.0.113.5]) by"
+                " mail.example; Mon, 01 Jan 2024 10:00:00 +0000"
+            ),
+            "Content-Type": header("text/plain; charset=utf-8"),
+            "To": header("Zoë <z@example.com>"),
+        },
+    )
+    mail = mailparser.MailParser(message)
+    assert mail.parser_error_defects == []
+    assert mail.to == [("Zoë", "z@example.com")]
+    assert mail.date is not None
+    assert mail.date.year == 2024
+    assert len(mail.received) == 1
+    assert mail.received_raw
+    json.loads(mail.mail_json)
+    assert mail.message_as_string
+
+
+def test_caller_header_object_in_from_keeps_the_address():
+    message = _caller("x", sender=Header("A <a@example.com>", charset="utf-8"))
+    mail = mailparser.MailParser(message)
+    assert mail.from_ == [("A", "a@example.com")]
+    assert mail.parser_error_defects == []
+
+
+def test_header_without_chunks_reads_as_placeholder():
+    """A Header that refuses str() and keeps no chunks never raises."""
+
+    class Refusing(Header):
+        def __str__(self):
+            raise UnicodeEncodeError("ascii", "\u00e9", 0, 1, "refused")
+
+    header = Refusing("\u00e9", charset="unknown-8bit")
+    delattr(header, "_chunks")
+    assert stored_text(header) == "<unreadable Refusing>"

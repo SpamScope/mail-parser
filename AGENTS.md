@@ -175,11 +175,32 @@ encoded word (RFC 2047 section 2): `Pay=?utf-8?b?==?=Pal` must not read as `PayP
 for both paths, built on the linear `const._BASE64_PAYLOAD_RE`; the same holds for
 `addresses.is_delimited()` (RFC 2047 section 5: a glued word is reported as
 `undelimited-encoded-word`, never decoded into the address path) and for the
-whitespace-tolerant `const._SPACED_ENCODED_WORD_RE` (`invalid-encoded-word`), whose
+whitespace-tolerant `const._SPACED_ENCODED_WORD_RE` (`invalid-encoded-word`, and
+`encoded-word-in-quoted-string` for a complete word inside a quoted display name, kept
+literal and found by one anchored match per `=` in `_display_source()`), whose
 payload stops at `?` so a failed attempt never reads past the next one; a decoded
 control character (TAB excepted) keeps the address word literal and is reported in
 both paths, and the unstructured path reports one entry per reason and header;
 `binascii.a2b_base64(strict_mode=True)` is not available on Python 3.9 and 3.10.
+A charset name taken from the message reaches a codec only through
+`addresses.is_charset_name()` (RFC 2978 section 2.3: 1 to 40
+`mime-charset-chars`, no registry lookup, linear), for an encoded word in
+both paths (`encoded_word_charset()` copies at most 41 characters of the
+token) and through `utils.checked_charset()`, which raises
+`InvalidCharsetName` (a `LookupError`) so that every recovery for an unknown
+charset applies: `codecs.lookup()` folds any other character into `_`
+(`utf-8é` is `utf-8`) and Python 3.15 warns about a non-ASCII name
+(a `ParserErrorDefect` under `-W error`). `RecoveringMessage` overrides
+`get_content_charset()` and `get_filename()` for this, and checks the charset
+of an RFC 2231 boundary, of `set_payload()` and of a surrogate-escaped body;
+the unstructured path reports `invalid-encoded-word: invalid-charset-name`
+and keeps the well-formed unknown name on `LookupError`.
+`checked_charset()` also refuses `punycode` (`addresses.is_punycode()`, through
+`codecs.lookup()` so every alias; `PunycodeCharset`, a `LookupError`, detail
+`invalid-encoded-word: punycode-charset`) as a decode charset: the stdlib decoder
+copies the whole text once per inserted character (CWE-407; 640 KB took 14 s).
+The address path tests `is_punycode()` next to `is_charset_name()`; every other
+position recovers as for an unknown charset. `idna` decodes in linear time and stays.
 
 **MIME tree and drawing**: `mime_tree` is a flat list; entry `i` is the `part N` of defect
 messages and names its `parent` (ADR 0002). `parse()` keeps one small `_PartRecord` per part
@@ -237,7 +258,7 @@ it is, so every supported Python returns the same value. A well formed value is 
 as `Message` reads it, a malformed one as `Message` of 3.13.18, 3.14.10 and 3.15.2 reads it.
 `set_payload()` raises `LookupError` when the tuple names no codec, so that `as_string_safe()`
 falls back to bytes instead of writing a lossy body under an empty transfer encoding.
-It raises it for `punycode` too (resolved through `codecs.lookup()`, so every alias): the generator
+It raises it for `punycode` too (`checked_charset()` refuses it): the generator
 re-encodes a text body that holds surrogates with the declared charset, and that encoder costs the
 length times the distinct code points (CWE-407; 47 KB took 21 s). The bytes pass writes the octets
 as they are; no other text codec is slow.
@@ -308,11 +329,21 @@ continuation line, never a header, blank line or delimiter. `fold_binary()` writ
 raises and refuses the bytes pass. The octet boundary of `get_boundary()` is used in every pass, so
 the delimiters are those of the header written.
 
+**Header objects of the caller**: a compat32 message of the caller stores an `email.header.Header`
+where the feed parser stores a str, and `str()` of an `unknown-8bit` one raises. Every reader of a
+stored value takes text through `stored_text()` (the text of the chunks when `str()` raises,
+a placeholder for any other value that refuses it): `fetch_header()` (so the header index, `headers`
+and `mail_json` hold str), `text_items()` for the loops over `raw_items()`, `literal_text()`,
+`mime_header_view()` and `SerializationBudget`. Never call `str()` on a value taken from
+`raw_items()`.
+
 **Flattening fallback**: when a part refuses its charset, `as_string_safe()` writes the containers
 around it by hand and flattens their sub-parts one by one. The container is written as the generator
 writes it (`_delimited()`: preamble, `--boundary` before each sub-part, `--boundary--`, epilogue; an
-empty boundary gives `--` and `----`; a multipart with no boundary at all has none to write and
-keeps its sub-parts one after the other, since inventing and storing one would rewrite the message),
+empty boundary gives `--` and `----`; a multipart of the caller with a list payload and no boundary at
+all is the empty boundary too: `RecoveringMessage.get_boundary()` returns it under `_FLATTENING`, so every
+pass writes `--` and `----` and stores nothing, where the generator would invent a random boundary on every
+read; a part that is no multipart keeps its sub-parts one after the other),
 and each header goes through `policy.fold()` (`_folded_header()`), checked as the generator checks
 it: a fold that raises, does not end in a line break or leaves a line that is no continuation gives
 way to `RECOVERING_POLICY.fold()`, so a caller-built break is never a header, blank line or
@@ -350,9 +381,10 @@ plain `""`. Do not save and restore headers around a pass instead (finding the p
 of the subtree at every call, and the text holds a random boundary); a plain `Message` of the
 caller is flattened through its `RecoveringMessage` copy, so the invented boundary of a part
 without one lands in the copy and is a new random value on every read. Keeping the empty boundary is recovery, not
-compliance: `mime_boundary()` reports it as `invalid-boundary-parameter: empty` on that part
-(RFC 2046 section 5.1.1), and only for a `multipart/*` part. It also reports a non-empty
-boundary outside that grammar (`_boundary_violations()`: characters outside bchars, more than 70
+compliance: `mime_boundary()` reports it as `invalid-boundary-parameter: empty` (`missing` for a multipart with a list
+payload and no boundary parameter; a str payload is the stdlib's recovery and keeps
+`NoBoundaryInMultipartDefect`) on that part (RFC 2046 section 5.1.1), and only for a `multipart/*` part. It also
+reports a non-empty boundary outside that grammar (`_boundary_violations()`: characters outside bchars, more than 70
 characters, trailing space; one defect per part that names every violated rule in that order and
 quotes `raw=` once, so an attacker-sized boundary is not repeated per rule; checked on the
 declared value before `get_boundary()` strips trailing whitespace, a value its charset cannot
@@ -363,10 +395,26 @@ U+FFFD for each escape, so `--` + boundary matched no line and the parts behind 
 the bytes entry point only. `RecoveringMessage.get_boundary()` reads the first Content-Type again as
 stored (`_octet_boundary()`, through `_RAW_POLICY` and the same `_decoded_boundary()`) when the fetched
 boundary holds U+FFFD and the stored value holds an escape; an ASCII boundary, or a U+FFFD the sender
-wrote, takes the path it always took. While `as_string_safe()` flattens (`_FLATTENING`) the fetched
-boundary is kept: the generator writes the body with U+FFFD, and the flattened text must stay UTF-8
-encodable. A percent-encoded RFC 2231 boundary is decoded text, which no escaped body line matches:
-only the str entry point splits it.
+wrote, takes the path it always took. A percent-encoded RFC 2231 boundary (`boundary*=iso-8859-1''%E9`)
+is decoded text, which no escaped body line matches either. Every part of a message from
+`parse_from_bytes()` / `parse_from_file()` is a `utils.BytesMessage` (a `RecoveringMessage`, so the
+policy and `_refusing_parts()` see no difference), a str message's parts stay `RecoveringMessage`; the
+epilogue recovery builds its part with `type(root)`. `BytesMessage.get_boundary()` returns the
+percent-decoded octets as `octets.decode("ascii", "surrogateescape")` (the Latin-1 text `decode_params()`
+holds, encoded back with `surrogateescape`, read from the stored header when the fetch showed U+FFFD),
+the form of the body lines and the faithful one: `%E9` is the octet E9, not the C3 A9 of the decoded `é`.
+It is used in every pass, `_FLATTENING` included, so `message_as_string` writes `--` + the wire octets
+(escapes in the text, `encode("utf-8", "surrogateescape")` gives the wire) and an attached container goes
+through `_utf8_payload()` as before. `mime_boundary()` still reports the declared value, and
+`_EnclosingBoundaries` compares the same form for every part. A plain `Message` of the caller carries no
+marker (its entry point is unknown) and keeps the decoded text.
+The octets are read with the one codec `utils.boundary_codec()` names, shared with the str
+path: `us-ascii` when no charset is declared, the charset when it is a codec, and Latin-1 for the
+empty charset, a name outside RFC 2978 section 2.3, punycode and an unknown name.
+`_without_trailing_space()` uses it and never the codec registry directly, which reads `utf-8@`
+as `utf-8`.
+A boundary that is empty as text (`boundary*=utf-7''+ACA-`) is returned as the parent returns it,
+the declared empty boundary, whatever its octets are: its delimiter is `--` on both entry points.
 
 A nested boundary that `--B` or `--B--` matches against the delimiter of an enclosing multipart (the
 inner boundary equals an ancestor's, or an ancestor's plus `--`) ends that ancestor at the first
@@ -374,9 +422,22 @@ delimiter of the inner part (RFC 2046 section 5.1.1). `parse()` reports it on th
 `invalid-boundary-parameter: matches the delimiter of part N; raw=...`, `N` being the innermost
 matching ancestor. `_EnclosingBoundaries` finds it in O(1) per part: a stack popped as the iterative
 walk leaves a branch and a dict from boundary to the indices that declare it; never climb the parent
-chain, whose length the sender chooses. Recovery is the epilogue path only: an inner boundary equal
-to the ancestor's is recovered, `ancestor--` is not (what follows the first `--B--` stays in
-`message.epilogue`, whose first delimiter is the close of the outer part).
+chain, whose length the sender chooses. Recovery is the epilogue path only. An inner boundary equal
+to the ancestor's is recovered from the root epilogue. For an inner `ancestor--`, `parse()` computes
+the clashes before the recovery (`clashes`, one `_enter_enclosing()` walk) and
+`_recover_close_clashes()` reads the epilogue of that ancestor (`.epilogue` of part N, the root's
+included, which the equal-boundary recovery then skips): the sub-parts delimited by `--B--` lines up
+to the first `--B----` line (a single regex search; the whole epilogue when it is missing), built
+into one text with a synthetic header, the first Content-Type of the inner part as stored
+(`_container_type()`: subtype and parameters are the wire's; only when a line break in it has no
+white space after it, or it is empty, the header is `multipart/mixed` with the boundary quoted; a
+boundary with CR or LF never matches a line) and parsed once by `_recover_part()`, the
+`epilogue-recovery` unit of part N. The rebuilt container and its descendants are entries of the
+tree (`_listed_subparts`, so no `sub-part` report is repeated), parent the inner part. An ancestor
+is clashed by any number of siblings that declare `ancestor--`: its epilogue is read once, by the
+last of them (the close delimiter ended the ancestor inside that one), or N siblings would multiply
+body and attachments by N (CWE-405). The epilogues read add up to the message. `message.epilogue` is
+never rewritten.
 
 **Received header parsing**: `utils.receiveds_parsing()` uses the shared scanner in
 `received.py` for RFC 5321 clause keywords and the timestamp separator. Delimiters
