@@ -2173,6 +2173,78 @@ def _refusing_parts(error, root):
     }
 
 
+def _folded_header(policy, name, value):
+    """Write one header of the hand-written flattening.
+
+    Through ``policy.fold()``, as the generator writes it, and checked as
+    the generator checks it: the text must end with a line break and
+    every further line must be a continuation, or the value would hold a
+    header of its own, a blank line or a delimiter.  A policy that
+    raises or fails the check (``Compat32`` breaks a line at a form feed,
+    which the feed parser does not) gives way to ``RECOVERING_POLICY``,
+    which writes the value as stored and turns every break that is no
+    continuation into one.  Only a value that is not a str, which
+    ``RECOVERING_POLICY`` leaves to the policy that raised, is written as
+    ``name: value``.
+
+    Args:
+        policy (email.policy.Policy): policy of the part
+        name (str): header name
+        value: stored header value
+
+    Returns:
+        str: the header with its line separator
+    """
+    try:
+        folded = policy.fold(name, value)
+        lines = _LINE_BREAK_RE.split(folded)
+        if (
+            len(lines) > 1
+            and all(line[:1] in (" ", "\t") for line in lines[1:-1])
+            and not lines[-1]
+        ):
+            return folded
+    except _FLATTEN_ERRORS:
+        pass
+    if not isinstance(value, str):
+        return f"{name}: {value}\n"
+    return RECOVERING_POLICY.fold(name, value)
+
+
+def _delimited(part, texts):
+    """Join the flattened sub-parts of a multipart as the generator does.
+
+    The preamble, ``--boundary`` before each sub-part, ``--boundary--``
+    and the epilogue (RFC 2046 section 5.1.1): without them a reader of
+    the text sees no sub-part at all.  An empty boundary is written as
+    it is (``--`` and ``----``), as the generator does in
+    ``_keeping_empty_boundaries()``.  A multipart that declares no
+    boundary has none to write: the sub-parts follow one another, as
+    they always did here, rather than under a boundary this code would
+    have to invent and store.
+
+    Args:
+        part (email.message.Message): the multipart
+        texts (list of str): the flattened sub-parts
+
+    Returns:
+        str: the body of the multipart
+    """
+    with _keeping_empty_boundaries():
+        boundary = part.get_boundary()
+    if boundary is None:
+        return "".join(texts)
+    preamble = part.preamble
+    epilogue = part.epilogue
+    return (
+        (f"{preamble}\n" if isinstance(preamble, str) else "")
+        + f"--{boundary}\n"
+        + f"\n--{boundary}\n".join(texts)
+        + f"\n--{boundary}--\n"
+        + (epilogue if isinstance(epilogue, str) else "")
+    )
+
+
 def as_string_safe(part, *, budget=None, _known=None):
     """
     Flatten a part back to its textual form.
@@ -2246,15 +2318,7 @@ def as_string_safe(part, *, budget=None, _known=None):
     log.warning("Cannot flatten part, using its raw headers and body")
     header_chunks = []
     for k, v in part.raw_items():
-        try:
-            chunk = f"{k}: {part.policy.header_fetch_parse(k, v)}\n"
-        except UnicodeEncodeError:
-            # A value with surrogates comes back as an unknown-8bit Header,
-            # whose str() reads them as escaped octets. A lone surrogate
-            # outside that range, or a non-ASCII character next to one,
-            # can only come from a str: write the value as it was parsed,
-            # as the body is.
-            chunk = f"{k}: {v}\n"
+        chunk = _folded_header(part.policy, k, v)
         if budget is not None:
             budget.spend(characters=len(chunk))
         header_chunks.append(chunk)
@@ -2263,8 +2327,12 @@ def as_string_safe(part, *, budget=None, _known=None):
     if isinstance(body, list):
         # A conforming multipart: flatten each sub-part the same way, since
         # the one that refused its charset may be nested any depth down.
-        body = "".join(
-            as_string_safe(sub, budget=budget, _known=_known) for sub in body
+        body = _delimited(
+            part,
+            [
+                as_string_safe(sub, budget=budget, _known=_known)
+                for sub in body
+            ],
         )
     elif isinstance(body, bytes):
         # The charset was refused above, so raw_payload() fell back to the

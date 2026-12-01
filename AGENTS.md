@@ -309,7 +309,14 @@ raises and refuses the bytes pass. The octet boundary of `get_boundary()` is use
 the delimiters are those of the header written.
 
 **Flattening fallback**: when a part refuses its charset, `as_string_safe()` writes the containers
-around it by hand and flattens their sub-parts one by one. A pass that fails must not be repeated
+around it by hand and flattens their sub-parts one by one. The container is written as the generator
+writes it (`_delimited()`: preamble, `--boundary` before each sub-part, `--boundary--`, epilogue; an
+empty boundary gives `--` and `----`; a multipart with no boundary at all has none to write and
+keeps its sub-parts one after the other, since inventing and storing one would rewrite the message),
+and each header goes through `policy.fold()` (`_folded_header()`), checked as the generator checks
+it: a fold that raises, does not end in a line break or leaves a line that is no continuation gives
+way to `RECOVERING_POLICY.fold()`, so a caller-built break is never a header, blank line or
+delimiter. A pass that fails must not be repeated
 at every level: that cost the size of the message times its depth on `message_as_string`.
 `_refusing_parts()` reads the parts a failed pass went through from the frames of
 `Generator.flatten` in the traceback (locals `msg` and `policy`), and those parts skip the pass.

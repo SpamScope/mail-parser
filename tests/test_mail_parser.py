@@ -2451,19 +2451,23 @@ def _charset_defect(part):
             mailparser.parse_from_bytes,
             _FALLBACK_TREE,
             # A and B are written from their raw headers and their
-            # sub-parts, without delimiters, preamble or epilogue; the
-            # parts that flatten are written by the generator.
+            # sub-parts, with preamble, delimiters and epilogue; the
+            # parts that flatten are written by the generator.  The
+            # report declares no boundary and has none to write.
             "From: a@b.example\n"
             'Content-Type: multipart/mixed; boundary="A"\n\n'
-            "Content-Type: text/plain\n\nbefore A"
+            "preamble A\n--A\n"
+            "Content-Type: text/plain\n\nbefore A\n--A\n"
             'Content-Type: multipart/mixed; boundary="B"\n\n'
-            "Content-Type: text/plain\n\nbefore B"
+            "--B\nContent-Type: text/plain\n\nbefore B\n--B\n"
             'Content-Type: multipart/report; charset="undefined"\n'
             "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe refused\r\n"
+            "\n--B\n"
             'Content-Type: text/plain; charset="undefined"\n'
-            "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe text"
-            'Content-Type: multipart/mixed; boundary="C"\n\n'
-            "--C\nContent-Type: text/plain\n\nafter A\n--C--\n",
+            "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe text\n--B--\n"
+            '\n--A\nContent-Type: multipart/mixed; boundary="C"\n\n'
+            "--C\nContent-Type: text/plain\n\nafter A\n--C--\n"
+            "\n--A--\nepilogue A\r\n",
             "before A\n--- mail_boundary ---\nbefore B\n"
             "--- mail_boundary ---\n\ufffd\ufffd text\n"
             "--- mail_boundary ---\nafter A\n"
@@ -2538,12 +2542,13 @@ def _charset_defect(part):
             # its own boundary, after its sub-parts were written.
             "From: a@b.example\n"
             'Content-Type: multipart/mixed; boundary="A"\n\n'
-            "Content-Type: text/plain\n\nbefore A"
+            "--A\nContent-Type: text/plain\n\nbefore A\n--A\n"
             'Content-Type: multipart/mixed; boundary="\xe9"\n\n'
-            "Content-Type: text/plain\n\nbefore B"
+            "--\xe9\nContent-Type: text/plain\n\nbefore B\n--\xe9\n"
             'Content-Type: text/plain; charset="undefined"\n'
-            "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe text"
-            "Content-Type: text/plain\n\nafter A",
+            "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe text\n"
+            "--\xe9--\n"
+            "\n--A\nContent-Type: text/plain\n\nafter A\n--A--\n",
             "before A\n--- mail_boundary ---\nbefore B\n"
             "--- mail_boundary ---\n\ufffd\ufffd text\n"
             "--- mail_boundary ---\nafter A",
@@ -2612,9 +2617,10 @@ def test_message_as_string_flattens_again_under_another_policy():
     assert mailparser.MailParser(message).message_as_string == (
         "From: a@b.example\n"
         'Content-Type: multipart/mixed; boundary="A"\n\n'
-        'Content-Type: multipart/mixed; boundary="B"\n\n'
+        '--A\nContent-Type: multipart/mixed; boundary="B"\n\n'
         '--B\nContent-Type: text/plain; charset="undefined"\n'
         "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe text\n--B--\n"
+        "\n--A--\n"
     )
 
 
@@ -2652,7 +2658,8 @@ def test_message_as_string_flattens_again_below_a_signed_part():
 
     assert "--C\n" in text
     assert "--C--\n" in text
-    assert "--S" not in text
+    assert "--S\n" in text
+    assert "--S--\n" in text
 
 
 def test_message_as_string_with_a_wrapped_generator(monkeypatch):
@@ -2704,7 +2711,7 @@ def test_message_as_string_flattens_again_a_part_of_another_class():
 
     text = mailparser.MailParser(message).message_as_string
 
-    assert text.endswith("written by the part itself\n")
+    assert text.endswith("--A\nwritten by the part itself\n\n--A--\n")
 
 
 def test_message_as_string_too_deep_beside_a_refusing_part():
@@ -2785,7 +2792,7 @@ def test_message_as_string_keeps_an_escaped_octet_in_a_header():
         "From: a@b.example\nX-A: x\udcffy\nContent-Type: text/plain\n\nbody\n"
     )
     assert refused.message_as_string == (
-        "From: a@b.example\nX-A: x�y\n"
+        "From: a@b.example\nX-A: x\udcffy\n"
         'Content-Type: multipart/report; charset="undefined"\n'
         "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe refused\r\n"
     )
@@ -2931,7 +2938,9 @@ def test_as_string_safe_with_a_budget_debits_every_pass(flattened):
     """
     At parse time every pass is debited, also one that fails, and the
     debit decides which containers reach the resource limit: with a
-    budget no pass is skipped and the amounts stay what they were.
+    budget no pass is skipped and the passes and nodes stay what they
+    were.  The characters grew by the delimiters, preamble and epilogue
+    that the hand-written container now writes.
     """
     mail = _from_octets(_refusing_multiparts(6))
     assert mail.message is not None
@@ -2943,7 +2952,7 @@ def test_as_string_safe_with_a_budget_debits_every_pass(flattened):
     text = as_string_safe(mail.message, budget=budget)
 
     assert text == unbounded
-    assert characters - budget.characters == 5398
+    assert characters - budget.characters == 5923
     assert nodes - budget.nodes == 117
     assert len(flattened) == 110
 
@@ -3214,10 +3223,11 @@ def test_no_empty_boundary_defect_without_an_empty_multipart_boundary(
             # by hand, the multipart before it by the generator.
             'From: a@b.example\nContent-Type: multipart/mixed; boundary="A"\n'
             "\n"
-            'Content-Type: multipart/mixed; boundary=""\n\n'
-            "--\nContent-Type: text/plain\n\ninside\n----\n"
-            'Content-Type: multipart/report; charset="undefined"\n'
-            "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe refused\r\n",
+            '--A\nContent-Type: multipart/mixed; boundary=""\n\n'
+            "--\nContent-Type: text/plain\n\ninside\n----\n\n"
+            '--A\nContent-Type: multipart/report; charset="undefined"\n'
+            "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe refused\r\n"
+            "\n--A--\n",
             [
                 {"multipart/report": [_NO_BOUNDARY]},
                 _empty_boundary_defect(1),
