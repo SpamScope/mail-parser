@@ -639,7 +639,7 @@ def decode_header_part(header, *, defects=None):
     except (HeaderParseError, LookupError, UnicodeError, ValueError) as exc:
         if defects is not None:
             reason = "invalid-encoded-word"
-            raw = literal_text(header)
+            raw = str(header).encode("utf-8", "backslashreplace").decode()
             cause = (
                 "invalid-charset-name"
                 if isinstance(exc, InvalidCharsetName)
@@ -652,7 +652,12 @@ def decode_header_part(header, *, defects=None):
             defects.extend(_flaw_diagnostics(flaws))
         # Return the whole literal value, never a decoded prefix plus the
         # original. Escape surrogates so JSON/CLI sinks remain usable.
-        return literal_text(header).strip()
+        return (
+            str(header)
+            .encode("utf-8", "backslashreplace")
+            .decode("utf-8")
+            .strip()
+        )
     if defects is not None:
         defects.extend(_flaw_diagnostics({**flaws, **decoded_flaws}))
     return output.strip()

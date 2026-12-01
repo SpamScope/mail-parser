@@ -60,14 +60,24 @@ def test_encoded_word_with_ill_formed_charset_stays_literal(name, factory):
     word = f"=?{name}?q?hi?="
     raw = f"{HEAD}Subject: {word}\r\nX-Next: ok\r\n\r\nbody\r\n"
     mail = _parse(raw, factory)
-    assert mail.subject == word
+    # From bytes the stored text holds the octets as escapes
+    # (``\udcc3\udca9``), shown as such: that is the evidence.
+    literal = word
+    if factory == "bytes":
+        literal = (
+            word.encode()
+            .decode("ascii", "surrogateescape")
+            .encode("utf-8", "backslashreplace")
+            .decode()
+        )
+    assert mail.subject == literal
     assert mail.x_next == "ok"
     assert mail.has_defects is True
     _no_parser_error(mail)
     assert mail.header_decoding_defects == [
         {
             "reason": "invalid-encoded-word",
-            "raw": word,
+            "raw": literal,
             "header": "subject",
             "occurrence": 0,
             "part": 0,
