@@ -383,9 +383,17 @@ delimiter of the inner part (RFC 2046 section 5.1.1). `parse()` reports it on th
 `invalid-boundary-parameter: matches the delimiter of part N; raw=...`, `N` being the innermost
 matching ancestor. `_EnclosingBoundaries` finds it in O(1) per part: a stack popped as the iterative
 walk leaves a branch and a dict from boundary to the indices that declare it; never climb the parent
-chain, whose length the sender chooses. Recovery is the epilogue path only: an inner boundary equal
-to the ancestor's is recovered, `ancestor--` is not (what follows the first `--B--` stays in
-`message.epilogue`, whose first delimiter is the close of the outer part).
+chain, whose length the sender chooses. Recovery is the epilogue path only. An inner boundary equal
+to the ancestor's is recovered from the root epilogue. For an inner `ancestor--`, `parse()` computes
+the clashes before the recovery (`clashes`, one `_enter_enclosing()` walk) and
+`_recover_close_clashes()` reads the epilogue of that ancestor (`.epilogue` of part N, the root's
+included, which the equal-boundary recovery then skips): the sub-parts delimited by `--B--` lines up
+to the first `--B----` line (a single regex search; the whole epilogue when it is missing), built
+into one text with a synthetic multipart header (boundary quoted, a boundary with CR or LF never
+matches a line) and parsed once by `_recover_part()`, the `epilogue-recovery` unit of part N. The
+rebuilt container and its descendants are entries of the tree (`_listed_subparts`, so no `sub-part`
+report is repeated), parent the inner part. Each ancestor is clashed at most once, since its parse
+ends there: the epilogues read add up to the message. `message.epilogue` is never rewritten.
 
 **Received header parsing**: `utils.receiveds_parsing()` uses the shared scanner in
 `received.py` for RFC 5321 clause keywords and the timestamp separator. Delimiters

@@ -540,9 +540,13 @@ that part's boundary followed by `--`, reports
 `invalid-boundary-parameter: matches the delimiter of part N; raw=...` on the
 inner part (RFC 2046 section 5.1.1). The enclosing part ends at the first delimiter of the inner one and the
 rest of the message lands in its epilogue (`StartBoundaryNotFoundDefect`).
-An inner boundary equal to the outer one is recovered from the epilogue; with
-the `--` suffix the attachments are not recovered, but the text stays in
-`mail.message.epilogue`.
+An inner boundary equal to the outer one is recovered from the epilogue. With
+the `--` suffix, the sub-parts of the inner part (delimited by `--B--` lines
+and closed by `--B----`) are read from the epilogue of the enclosing part
+named in the defect, up to the inner close (or the end when it is missing),
+and listed in `mime_tree` as recovered entries whose parent is the inner
+part; what follows the inner close stays the epilogue of that part.
+`mail.message.epilogue` is never rewritten and the defects stay.
 
 Header decoding is strict. An unknown charset, invalid byte sequence or
 non-Unicode scalar leaves the complete original header value literal instead
@@ -778,7 +782,8 @@ property: `StartBoundaryNotFoundDefect` activates an attempt to recover a part
 between the declared boundary markers in the top-level `mail.message.epilogue`,
 and recovered content enters the usual text/attachment outputs without a separate
 recovery-success diagnostic. This is a limited recovery path, not a scan of every
-nested epilogue; an unexpected exception during this attempt is a
+nested epilogue (the one exception is the epilogue of the enclosing part of an
+inner `B--` boundary, read once for that clash); an unexpected exception during this attempt is a
 `ParserErrorDefect` (`epilogue-recovery`), never a silent loss. An ordinary epilogue
 is permitted by [RFC 2046 section 5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)
 and is not itself a defect. The examples below cover each reporting family,

@@ -722,6 +722,7 @@ class MailParser:
         self._mime_tree = None
         self._tree_records = []
         self._structural_parts = 0
+        self._listed_subparts = set()
         self._part_defects = {}
         self._header_index = self._build_header_index()
         self._address_header_defects = []
@@ -1584,46 +1585,46 @@ class MailParser:
 
         self._structural_parts = len(parts)
 
+        # The walk of enclosing boundaries runs before the recovery,
+        # which needs the clashes: recovered parts are no entries of it.
+        enclosing = _EnclosingBoundaries()
+        clashes = [
+            self._enter_enclosing(i, p, enclosing)
+            for i, (p, _) in enumerate(parts)
+        ]
+
         # If defects are in epilogue defects get epilogue
         if self.defects_categories & EPILOGUE_DEFECTS:
             log.debug("Found defects in emails")
             # Only the root's epilogue is searched.  The defect may sit
             # on a nested part while the root has no boundary (it is
             # not a multipart) or no epilogue (it was never closed).
+            recovered = self._recover_close_clashes(
+                parts, clashes, serialization_parts
+            )
             root = RecoveringMessage.reading(self.message)
             boundary = root.get_boundary()
             root_epilogue = self.message.epilogue
             epilogue = None
-            if boundary is not None and root_epilogue is not None:
+            # The epilogue of an ancestor whose delimiter an inner
+            # ``ancestor--`` boundary matched is read by that recovery.
+            if (
+                boundary is not None
+                and root_epilogue is not None
+                and 0 not in recovered
+            ):
                 epilogue = find_between(
                     root_epilogue, "--" + boundary, "--" + boundary + "--"
                 )
 
             if epilogue is not None:
-                # The hidden part is evidence: a failure of the recovery
-                # is a defect of the root, never a silent loss.  A part
-                # nested too deep for the stack ends the parse as any
-                # nesting that is too deep (MailParserRecursionError).
-                with UnitGuard(
-                    "epilogue-recovery",
-                    self._record_parser_error,
-                    part=0,
-                    raw=epilogue,
-                ):
-                    p = email.message_from_string(
-                        epilogue,
-                        _class=type(root),
-                        policy=RECOVERING_POLICY,
-                    )
-                    walked = list(p.walk())
-                    # Recovered epilogues lack reliable nesting context;
-                    # retain their existing extraction behavior.
-                    parts.append((p, True))
-                    self._tree_records.append(_PartRecord(p, 0))
-                    serialization_parts.extend(walked)
+                # Recovered epilogues lack reliable nesting context;
+                # retain their existing extraction behavior.
+                self._recover_part(
+                    parts, serialization_parts, epilogue, 0, 0, epilogue
+                )
 
         budget = SerializationBudget(serialization_parts)
-        enclosing = _EnclosingBoundaries()
         # walk all mail parts
         for i, (p, inside_attachment) in enumerate(parts):
             outputs = (
@@ -1633,7 +1634,7 @@ class MailParser:
                 self._text_not_managed,
             )
             sizes = [len(output) for output in outputs]
-            clash = self._enter_enclosing(i, p, enclosing)
+            clash = clashes[i] if i < len(clashes) else None
             if self._tree_records[i].failed:
                 continue
             with UnitGuard(
@@ -1656,6 +1657,126 @@ class MailParser:
 
         # Parsed object mail with mains parts
         self._mail_partial = self._make_mail(complete=False)
+
+    def _message_class(self):
+        """The class every part the parser builds for this message has.
+
+        A message from bytes is made of ``BytesMessage`` parts, one from
+        a str of ``RecoveringMessage`` parts; a part rebuilt from an
+        epilogue must be of the same class so that it reads boundaries
+        as its siblings do.  A plain ``Message`` of the caller carries no
+        marker, and its class is never used: the parser builds only
+        ``RecoveringMessage`` parts.
+        """
+        root = self.message
+        if isinstance(root, RecoveringMessage):
+            return type(root)
+        return RecoveringMessage
+
+    def _recover_part(
+        self,
+        parts,
+        serialization_parts,
+        text,
+        owner,
+        parent,
+        raw,
+        listed=False,
+    ):
+        """Parse a part hidden in an epilogue and add it to the walk.
+
+        The hidden part is evidence: a failure of the recovery is a
+        defect of the part that owns the epilogue, never a silent loss.
+        A part nested too deep for the stack ends the parse as any
+        nesting that is too deep (``MailParserRecursionError``).  The
+        part is built first and added only when the whole unit succeeded.
+
+        Args:
+            parts (list): the parts to walk, as (part, inside_attachment)
+            serialization_parts (list): the parts the budget counts
+            text (str): the text of the hidden part
+            owner (int): index of the part whose epilogue holds it
+            parent (int): index of the enclosing part in the tree
+            raw (str): the evidence reported when the unit fails
+            listed (bool): whether the sub-parts of the hidden part are
+                entries of the tree too, read as any part is
+        """
+        with UnitGuard(
+            "epilogue-recovery",
+            self._record_parser_error,
+            part=owner,
+            raw=raw,
+        ):
+            p = email.message_from_string(
+                text,
+                _class=self._message_class(),
+                policy=RECOVERING_POLICY,
+            )
+            nodes = list(_walk_with_parents(p))
+            first = len(parts)
+            entries = nodes if listed else nodes[:1]
+            records = [
+                _PartRecord(sub, parent if above is None else first + above)
+                for sub, above in entries
+            ]
+            parts.extend((sub, True) for sub, _ in entries)
+            self._tree_records.extend(records)
+            serialization_parts.extend(sub for sub, _ in nodes)
+            if listed:
+                self._listed_subparts.add(first)
+
+    def _recover_close_clashes(self, parts, clashes, serialization_parts):
+        """Recover the sub-parts of an inner ``ancestor--`` multipart.
+
+        RFC 2046 section 5.1.1: the close delimiter is the boundary
+        followed by ``--``.  An inner boundary ``B--`` makes the first
+        delimiter of the inner part the close of the enclosing ``B``,
+        so the sub-parts of the inner part, delimited by ``--B--``
+        lines and closed by ``--B----``, stay in the epilogue of that
+        ancestor.  They are read once from there; what follows the
+        inner close is the ancestor's own epilogue.  The message is not
+        changed and the defects stay.
+
+        Args:
+            parts (list): the parts to walk, as (part, inside_attachment)
+            clashes (list): per part, the index of the enclosing part
+                whose delimiter its boundary matches, or None
+            serialization_parts (list): the parts the budget counts
+
+        Returns:
+            set: indices of the ancestors whose epilogue was read
+        """
+        read = set()
+        for i, clash in enumerate(clashes):
+            if clash is None:
+                continue
+            inner = self._tree_records[i].view.get_boundary()
+            outer = self._tree_records[clash].view.get_boundary()
+            epilogue = parts[clash][0].epilogue
+            if (
+                inner is None
+                or outer is None
+                or epilogue is None
+                or inner != outer + "--"
+                or "\r" in inner
+                or "\n" in inner
+            ):
+                continue
+            read.add(clash)
+            close = re.compile(
+                r"(?:\A|(?<=[\r\n]))--" + re.escape(inner) + r"--[ \t]*"
+                r"(?:\r\n|\r|\n|\Z)"
+            ).search(epilogue)
+            hidden = epilogue if close is None else epilogue[: close.end()]
+            quoted = inner.replace("\\", "\\\\").replace('"', '\\"')
+            text = (
+                f'Content-Type: multipart/mixed; boundary="{quoted}"\n\n'
+                f"--{inner}\n{hidden}"
+            )
+            self._recover_part(
+                parts, serialization_parts, text, clash, i, hidden, True
+            )
+        return read
 
     def _enter_enclosing(self, i, p, enclosing):
         """Open a container part in the walk of enclosing boundaries.
@@ -1718,7 +1839,7 @@ class MailParser:
                 "invalid-boundary-parameter: matches the "
                 f"delimiter of part {clash}; raw={boundary!r}"
             )
-        if i >= self._structural_parts:
+        if i >= self._structural_parts and i not in self._listed_subparts:
             # The sub-parts of a part rebuilt from the epilogue
             # are no entries of the tree: they are read as parts
             # are, and reported on that part.
