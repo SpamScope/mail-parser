@@ -555,3 +555,28 @@ After every change:
    Reproduce and fix every High/Medium finding (with a regression test) before
    reporting done. For documentation-only changes, check that security
    invariants and review requirements remain intact.
+
+## Release
+
+Releases follow git-flow: `master` holds releases, `develop` is the
+integration branch, and the version tag carries no prefix (`4.12.0`). The
+version is written in one place, `src/mailparser/version.py`, which
+`pyproject.toml` reads. Release only from a `develop` whose CI is green:
+pushing the tag publishes the wheel to PyPI and the Docker image, and a
+version published to PyPI cannot be replaced.
+
+```bash
+git checkout develop && git pull origin develop
+git flow release start x.y.z
+# set __version__ = "x.y.z" in src/mailparser/version.py
+git commit -am "bump: update version to x.y.z"
+git flow release finish -m "Release x.y.z" x.y.z
+git push origin develop master x.y.z
+gh release create x.y.z --title x.y.z --generate-notes
+```
+
+`git flow release finish` merges the release branch into `master`, tags
+that merge, merges `master` back into `develop` and deletes the release
+branch; `-m` gives the tag message, which it otherwise asks for in an
+editor. When the release ships a security fix, the release notes also name
+the GHSA and CVE identifiers, as `SECURITY.md` promises.
