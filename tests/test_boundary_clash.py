@@ -481,6 +481,37 @@ def test_many_clashes_are_linear_and_clean():
     assert mail.parser_error_defects == []
 
 
+def _sibling_clashes(count, size=100 * 1024):
+    """``count`` inner parts declare ``a--``; one epilogue follows."""
+    siblings = "".join(
+        '--a\r\nContent-Type: multipart/mixed; boundary="a--"\r\n\r\nx\r\n'
+        for _ in range(count)
+    )
+    pad = "A" * 76 + "\r\n"
+    return (
+        f'{_HEADERS}Content-Type: multipart/mixed; boundary="a"\r\n\r\n'
+        f"{siblings}--a--\r\n{_EXE}{pad * (size // 78)}--a----\r\n"
+    )
+
+
+def test_clashing_siblings_read_the_epilogue_once():
+    """Each ancestor epilogue is read once, by its last clashing child."""
+    raw = _sibling_clashes(200)
+    mail, _ = _timed(raw)
+
+    assert len(mail.body) < 2 * len(raw)
+    assert _filenames(mail) == ["evil.exe"]
+    recovered = [e for e in mail.mime_tree if e["recovered"]]
+    assert recovered[0]["parent"] == 200
+    assert mail.mime_tree[200]["content_type"] == "multipart/mixed"
+    assert mail.parser_error_defects == []
+
+    _timed(_sibling_clashes(20))
+    small = min(_timed(_sibling_clashes(200))[1] for _ in range(3))
+    large = min(_timed(_sibling_clashes(400))[1] for _ in range(3))
+    assert large / small < 3
+
+
 def test_deep_chain_ending_in_a_clash_is_clean():
     """500 nested parts, the innermost clashing with the root."""
     depth = 500

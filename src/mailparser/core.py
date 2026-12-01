@@ -1735,8 +1735,12 @@ class MailParser:
         so the sub-parts of the inner part, delimited by ``--B--``
         lines and closed by ``--B----``, stay in the epilogue of that
         ancestor.  They are read once from there; what follows the
-        inner close is the ancestor's own epilogue.  The message is not
-        changed and the defects stay.
+        inner close is the ancestor's own epilogue.  The close ended
+        the ancestor inside its last clashing child, so that child
+        owns the recovered part: reading the same epilogue for every
+        clashing sibling would multiply the body and the attachments
+        by their number.  The message is not changed and the defects
+        stay.
 
         Args:
             parts (list): the parts to walk, as (part, inside_attachment)
@@ -1748,8 +1752,10 @@ class MailParser:
             set: indices of the ancestors whose epilogue was read
         """
         read = set()
-        for i, clash in enumerate(clashes):
-            if clash is None:
+        chosen = []
+        for i in range(len(clashes) - 1, -1, -1):
+            clash = clashes[i]
+            if clash is None or clash in read:
                 continue
             inner = self._tree_records[i].view.get_boundary()
             outer = self._tree_records[clash].view.get_boundary()
@@ -1764,6 +1770,8 @@ class MailParser:
             ):
                 continue
             read.add(clash)
+            chosen.append((i, clash, inner, epilogue))
+        for i, clash, inner, epilogue in reversed(chosen):
             close = re.compile(
                 r"(?:\A|(?<=[\r\n]))--" + re.escape(inner) + r"--[ \t]*"
                 r"(?:\r\n|\r|\n|\Z)"
