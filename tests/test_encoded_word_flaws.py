@@ -212,9 +212,14 @@ def _elapsed(unit, size):
     "unit", ["=?a?b?", " =?utf-8?b?QU JD?=", "x=?a?q?b?=y"]
 )
 def test_detection_is_linear(unit):
-    """Ten times the input costs far less than a hundred times the work."""
+    """Doubling the input costs about twice, never four times, the work.
+
+    The two sizes take long enough for the ratio to stand above timer
+    noise: a quadratic scan would make the second parse four times the
+    first.
+    """
     _elapsed(unit, 10_000)
-    small = max(_elapsed(unit, 100_000), 0.01)
-    large = _elapsed(unit, 1_000_000)
-    assert large / small < 20
-    assert large < 5
+    half = _elapsed(unit, 500_000)
+    full = _elapsed(unit, 1_000_000)
+    assert full < 3 * half
+    assert full < 5
