@@ -33,6 +33,7 @@ import tempfile
 import unittest
 from email.generator import Generator
 from email.message import Message
+from email.policy import Compat32
 from unittest.mock import patch
 
 import pytest
@@ -49,6 +50,7 @@ from mailparser.exceptions import (
 from mailparser.serialization import SerializationBudget
 from mailparser.utils import (
     RecoveringMessage,
+    RecoveringPolicy,
     _deduplicate_filename,
     _safe_attachment_filename,
     _truncate_filename,
@@ -2727,8 +2729,9 @@ def test_message_as_string_too_deep_beside_a_refusing_part():
 def test_message_as_string_writes_a_header_with_a_lone_surrogate(value):
     """
     A str, from JSON for one, can hold a surrogate no octet escapes to.
-    Both generators refuse it and the email package cannot read it as
-    octets: the hand-built text writes it as it was parsed.
+    The policy writes a header as stored, so the text generator writes
+    it as it was parsed; the bytes generator refuses it, and no octet
+    is written for it.
     """
     mail = mailparser.parse_from_string(
         f"From: a@b.example\r\nX-A: {value}\r\nSubject: hello\r\n"
@@ -2737,7 +2740,7 @@ def test_message_as_string_writes_a_header_with_a_lone_surrogate(value):
 
     assert mail.message_as_string == (
         f"From: a@b.example\nX-A: {value}\nSubject: hello\n"
-        "Content-Type: text/plain\n\nbody\r\n"
+        "Content-Type: text/plain\n\nbody\n"
     )
     assert mail.subject == "hello"
     assert mail.body == "body\r\n"
@@ -2768,7 +2771,7 @@ def test_parse_keeps_an_attachment_with_a_lone_surrogate_header():
 
 
 def test_message_as_string_keeps_an_escaped_octet_in_a_header():
-    """An octet escaped by surrogateescape is written as it always was."""
+    """An octet escaped by surrogateescape is written as it is stored."""
     header = "X-A: x\udcffy\r\n"
     plain = mailparser.parse_from_string(
         f"From: a@b.example\r\n{header}Content-Type: text/plain\r\n\r\n"
@@ -2779,8 +2782,7 @@ def test_message_as_string_keeps_an_escaped_octet_in_a_header():
     )
 
     assert plain.message_as_string == (
-        "From: a@b.example\nX-A: =?unknown-8bit?b?eP95?=\n"
-        "Content-Type: text/plain\n\nbody\n"
+        "From: a@b.example\nX-A: x\udcffy\nContent-Type: text/plain\n\nbody\n"
     )
     assert refused.message_as_string == (
         "From: a@b.example\nX-A: x�y\n"
@@ -2891,6 +2893,38 @@ def test_header_the_generator_refuses_is_not_given_to_the_bytes_pass(attached):
     for attachment in mail.attachments:
         assert f"X-A: {value}\nX-After: kept" in attachment["payload"]
         assert "\nforged\n" not in attachment["payload"]
+
+
+class _FoldsWithHeader(RecoveringPolicy):
+    """A policy that folds as ``compat32`` does: a form feed is a break."""
+
+    fold = Compat32.fold
+    fold_binary = Compat32.fold_binary
+
+
+@pytest.mark.skipif(
+    not hasattr(email.errors, "HeaderWriteError"),
+    reason="this Python lacks the fix of CVE-2024-6923",
+)
+def test_policy_that_refuses_a_header_is_not_given_to_the_bytes_pass():
+    """
+    ``RECOVERING_POLICY`` writes a form feed as it is stored and refuses
+    nothing.  A policy that does refuse the header, as ``Compat32`` does,
+    still sends the part to the hand-built text, and the bytes pass is
+    skipped: its generator of some releases writes the form feeds as line
+    breaks, a line ``--B`` the sender chose.
+    """
+    value = "a\x0c--B\x0cforged"
+    message = email.message_from_bytes(
+        _with_inner_header(f"X-A: {value}", False),
+        _class=RecoveringMessage,
+        policy=_FoldsWithHeader(),
+    )
+
+    text = mailparser.MailParser(message).message_as_string
+
+    assert f"X-A: {value}\nX-After: kept\n\ninner" in text
+    assert "\nforged\n" not in text
 
 
 def test_as_string_safe_with_a_budget_debits_every_pass(flattened):

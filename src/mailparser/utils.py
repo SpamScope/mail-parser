@@ -745,6 +745,44 @@ class _TextHeader(email.header.Header):
         return self._text
 
 
+# The line breaks the feed parser recognises (RFC 5322 section 2.2.3).
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+# The ASCII characters ``str.splitlines()`` breaks at that the feed
+# parser does not.
+_SPLITLINES_ONLY_RE = re.compile("[\x0b\x0c\x1c-\x1e]")
+
+
+def _compat_lines(lines):
+    """Return the lines of an ASCII value as ``Compat32`` writes them
+    when it does not fold.
+
+    ``email.header.Header`` drops one space that ends a line, except at
+    the end of a single-line value, drops a continuation line that is
+    nothing else, and appends a continuation line of other white space
+    to the line before it.  Its cost is quadratic in the number of
+    words of a line, which is why the lines are rebuilt here.
+
+    Args:
+        lines: lines of the value, split at CRLF, CR and LF.
+
+    Returns:
+        the lines to join with the line separator.
+    """
+    written = []
+    for number, line in enumerate(lines):
+        if (
+            len(lines) > 1
+            and line.endswith(" ")
+            and not line.endswith(("  ", "\t "))
+        ):
+            line = line[:-1]
+        if number == 0 or line and not line.isspace():
+            written.append(line)
+        elif line:
+            written[-1] += line
+    return written
+
+
 class RecoveringPolicy(Compat32):
     """``compat32`` whose fetched headers never refuse a lone surrogate.
 
@@ -772,6 +810,64 @@ class RecoveringPolicy(Compat32):
             except UnicodeEncodeError:
                 return _TextHeader(value, name)
         return header
+
+    def fold(self, name, value):
+        """Write a str value as it is stored, where ``Compat32`` is slow.
+
+        ``Compat32`` builds an ``email.header.Header`` from the value
+        and encodes it.  Without a line length limit (the flattening of
+        an attached container, ``as_string()``) that is quadratic in the
+        length of the value, and a non-ASCII value comes out as encoded
+        words the sender did not send.  A value is written as stored
+        when it is non-ASCII, when no line length limit applies or when
+        it holds a character ``str.splitlines()`` breaks at and the feed
+        parser does not (form feed, U+001C..U+001E): the line breaks the
+        parser recognises (CRLF, CR, LF) are replaced by the line
+        separator of the policy, and nothing else is a break.  Without a
+        limit an ASCII value keeps what ``Compat32`` does to it besides
+        folding: see ``_compat_lines()``.  With a limit, an ASCII value
+        is folded by ``Compat32`` as before.  A ``Header`` object goes
+        through ``Compat32``.  A line break that is not followed by
+        white space cannot be stored by the parser, but a caller-built
+        message holds one: the line becomes a continuation of the value
+        (a space is put in front of it), so that it is never a header
+        of its own, a blank line or a delimiter.
+
+        Args:
+            name: header name.
+            value: stored header value.
+
+        Returns:
+            The folded header, line separator included.
+        """
+        if not isinstance(value, str):
+            return super().fold(name, value)
+        ascii_value = value.isascii() and not _SPLITLINES_ONLY_RE.search(value)
+        lines = _LINE_BREAK_RE.split(value)
+        if any(line[:1] not in (" ", "\t") for line in lines[1:]):
+            lines[1:] = [
+                line if line[:1] in (" ", "\t") else f" {line}"
+                for line in lines[1:]
+            ]
+            value = "\n".join(lines)
+        if ascii_value and self.max_line_length:
+            return super().fold(name, value)
+        if ascii_value:
+            lines = _compat_lines(lines)
+        return f"{name}: {self.linesep.join(lines)}{self.linesep}"
+
+    def fold_binary(self, name, value):
+        """Write a str value as ``fold()`` does, as UTF-8 octets.
+
+        A message parsed from bytes holds its 8-bit octets as surrogate
+        escapes, which become the wire octets again; a str parsed with
+        real text gives the UTF-8 octets.  A lone surrogate outside the
+        escape range raises ``UnicodeEncodeError``, which refuses the
+        pass as it did.
+        """
+        if not isinstance(value, str):
+            return super().fold_binary(name, value)
+        return self.fold(name, value).encode("utf-8", "surrogateescape")
 
 
 RECOVERING_POLICY = RecoveringPolicy()
@@ -935,12 +1031,13 @@ class RecoveringMessage(Message):
 
         While ``as_string_safe()`` flattens the message, an empty
         boundary is returned as a string that is true: the generator
-        would otherwise replace it in the header of the part, and the
-        octets of a boundary are the replacement characters the
-        generator writes for the escapes of the body, so that the
-        flattened text stays encodable as UTF-8.  Outside a pass the
-        octets are kept, which is what splits the bytes entry point as
-        the str one (see ``_octet_boundary()``).
+        would otherwise replace it in the header of the part.  The
+        octets of a non-ASCII boundary are kept in every pass, as the
+        header is written as stored (see ``RecoveringPolicy.fold()``),
+        so that the delimiters are the ones of the header and of the
+        body, and the pass over the bytes can write them; the same
+        read splits the message alike for the bytes and the str entry
+        points (see ``_octet_boundary()``).
 
         Args:
             failobj: value returned when the part declares no boundary.
@@ -949,7 +1046,7 @@ class RecoveringMessage(Message):
             The boundary, or failobj.
         """
         boundary = _decoded_boundary(self, failobj)
-        if boundary and _REPLACEMENT in boundary and not _FLATTENING.get():
+        if boundary and _REPLACEMENT in boundary:
             boundary = self._octet_boundary(boundary)
         if boundary == "" and _FLATTENING.get():
             return _DeclaredEmptyBoundary()

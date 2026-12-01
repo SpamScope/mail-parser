@@ -92,7 +92,7 @@ def test_fixture_is_split_by_every_entry_point(tmp_path):
         assert mail.mime_tree[0]["boundary"] == "Bé"
         mail.mail_json.encode("utf-8")
         mail.mime_tree_json.encode("utf-8")
-        mail.message_as_string.encode("utf-8")
+        mail.message_as_string.encode("utf-8", "surrogateescape")
 
 
 @_FACTORIES
@@ -228,7 +228,7 @@ def test_attached_container(factory):
     assert mail.mime_tree[2]["boundary"] == "Bé"
     assert _mime_defects(mail) == [_OUTSIDE.format(part=2, raw="Bé")]
     mail.mail_json.encode("utf-8")
-    mail.message_as_string.encode("utf-8")
+    mail.message_as_string.encode("utf-8", "surrogateescape")
 
 
 def test_entry_points_agree_on_the_split():

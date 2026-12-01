@@ -466,6 +466,18 @@ a surrogate that stands for no octet, which a `str` can carry, is shown as
 `\uXXXX` escape text. The original octets remain in `mail.message` and
 `mail.message_as_string`.
 
+`mail.message_as_string` and the flattened text of an attached container write
+every header as the message stores it (RFC 5322 section 2.2.3: a line break
+before white space is a fold; the other breaks of `str.splitlines()`, such as a
+form feed or U+2028, are text). A header with non-ASCII text is no longer
+re-encoded as `=?utf-8?q?...?=` or `=?unknown-8bit?q?...?=` (RFC 2047 section 5
+allows encoded words only in text a writer generates), so a message parsed from
+bytes keeps its octets as surrogate escapes there, and an attached message
+whose header holds 8-bit octets is published as a binary attachment with a
+`PayloadEncodingDefect`, as above. Re-encoding the value took time quadratic in
+its length. An ASCII header is written as before, and folded as before when
+the line length is limited.
+
 A text part (7bit, 8bit or quoted-printable, attachment or body) whose `str`
 holds a non-ASCII character (`price 100€`, `café`), or a surrogate that stands
 for no octet, cannot be encoded back to octets by the email package. It decodes

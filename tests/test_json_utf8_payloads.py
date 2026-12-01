@@ -172,16 +172,18 @@ def test_every_output_encodes_as_utf8(kind, encoding, surrogate):
 @pytest.mark.parametrize("encoding", ENCODINGS)
 @pytest.mark.parametrize("kind", KINDS)
 def test_every_output_encodes_as_utf8_from_bytes(kind, encoding, octets):
-    """The email package replaces the octets of every part but two kinds.
+    """The email package replaces the octets of every part but three kinds.
 
-    A leaf is decoded with U+FFFD and a container is flattened by the
-    generator, unless the generator refuses a sub-part header: only
-    then the parser writes the container by hand.
+    A leaf is decoded with U+FFFD.  A container is flattened by the
+    generator, which writes a header as it is stored: the escapes of a
+    header, and of a body without a charset, stay in the text, which
+    becomes the base64 of the wire octets.  The ``container_body``
+    kind holds no escape in a header or a body without a charset.
     """
     raw = _mail_text(kind, encoding, octets).encode("utf-8", "surrogateescape")
     mail = mailparser.parse_from_bytes(raw)
     _assert_encodable(mail)
-    replaced = kind in ("rfc822_header", "container")
+    replaced = kind in ("rfc822", "rfc822_header", "container")
     _assert_replacement(mail, replaced)
     assert len(_defect_entries(mail)) == int(replaced)
 

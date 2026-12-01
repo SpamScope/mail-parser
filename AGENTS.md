@@ -287,12 +287,26 @@ list) under `RECOVERING_POLICY`, so the caller's parts are never changed and no
 `TypeError` leaves the stdlib generator. It must not use the raw-bytes fallback for a charset
 error: that fallback is not text, and a charset that could have been applied must never reach it.
 
+**Headers are written as stored**: `RecoveringPolicy.fold()` writes a str value as the feed parser
+stored it, never through `email.header.Header`: its `encode()` is quadratic in the length of a value
+when lines have no limit (the budgeted flattening of an attached container, `as_string()`), and it
+turns non-ASCII text into encoded words the sender did not send. Lines split only at CRLF, CR and LF,
+never with `str.splitlines()` (a form feed or U+2028 is no break to the feed parser; that mismatch
+made `Header.encode()` refuse the header). An ASCII value with a line limit still goes through
+`Compat32`; without a limit `_compat_lines()` reproduces its output in linear time (a test compares
+the two). A break not followed by white space (only a caller-built message holds one) becomes a
+continuation line, never a header, blank line or delimiter. `fold_binary()` writes the same text as
+`utf-8` with `surrogateescape`: the octets of a message from bytes, a lone surrogate from a str
+raises and refuses the bytes pass. The octet boundary of `get_boundary()` is used in every pass, so
+the delimiters are those of the header written.
+
 **Flattening fallback**: when a part refuses its charset, `as_string_safe()` writes the containers
 around it by hand and flattens their sub-parts one by one. A pass that fails must not be repeated
 at every level: that cost the size of the message times its depth on `message_as_string`.
 `_refusing_parts()` reads the parts a failed pass went through from the frames of
 `Generator.flatten` in the traceback (locals `msg` and `policy`), and those parts skip the pass.
-A header the generator will not fold is refused the same way, and is no charset error:
+A header the generator will not fold (a policy that is not `RECOVERING_POLICY`; that one
+refuses none) is refused the same way, and is no charset error:
 `Header.encode()` takes a form feed for a line break, which the feed parser does not
 (`HeaderWriteError`, `HeaderParseError`). Catch `_FLATTEN_ERRORS` around a pass, never the
 charset errors alone: the error left `parse_from_bytes()` below an attached container. A part
