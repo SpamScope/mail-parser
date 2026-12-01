@@ -380,6 +380,19 @@ and unstructured headers such as `Subject`, and is reported as
 is no encoded word either (RFC 2047 section 2): `Pay=?utf-8?b?==?=Pal` stays
 literal and is reported, instead of reading as `PayPal`.
 
+Three more encoded-word flaws are reported in `address_header_defects` and in
+`header_decoding_defects` (one entry per reason and header occurrence, with the
+first offending span as `raw`). Whitespace inside the encoded-text
+(`=?utf-8?b?QU JD?=`) makes the token no encoded word (RFC 2047 sections 2 and
+6.2): it stays literal and is reported as `invalid-encoded-word`, because the
+standard library would read it as `ABC`. An encoded word glued to adjacent text
+(`Pay=?utf-8?b?UGF5?=Pal`) breaks RFC 2047 section 5; display names keep it
+literal and unstructured headers decode it as before, and both report
+`undelimited-encoded-word`. A word that decodes to a control character other
+than TAB (`=?utf-8?b?AAAAAA==?=`) stays literal in display names, so the
+structural parser never receives it, is decoded in unstructured headers, and
+is reported as `control-characters-in-encoded-word` in both.
+
 ### Trace recovery
 
 `Received` clause boundaries and the timestamp separator respect comments,
@@ -453,6 +466,34 @@ a surrogate that stands for no octet, which a `str` can carry, is shown as
 `\uXXXX` escape text. The original octets remain in `mail.message` and
 `mail.message_as_string`.
 
+`mail.message_as_string` and the flattened text of an attached container write
+every header as the message stores it (RFC 5322 section 2.2.3: a line break
+before white space is a fold; the other breaks of `str.splitlines()`, such as a
+form feed or U+2028, are text). A header with non-ASCII text is no longer
+re-encoded as `=?utf-8?q?...?=` or `=?unknown-8bit?q?...?=` (RFC 2047 section 5
+allows encoded words only in text a writer generates), so a message parsed from
+bytes keeps its octets as surrogate escapes there, and an attached message
+whose header holds 8-bit octets is published as a binary attachment with a
+`PayloadEncodingDefect`, as above. Re-encoding the value took time quadratic in
+its length. An ASCII header is written as before, and folded as before when
+the line length is limited.
+
+A text part (7bit, 8bit or quoted-printable, attachment or body) whose `str`
+holds a non-ASCII character (`price 100€`, `café`), or a surrogate that stands
+for no octet, cannot be encoded back to octets by the email package. It then
+encodes the whole text with `raw-unicode-escape`: a code point from U+0080 to
+U+00FF (`é`) becomes one Latin-1 octet, any other (`€`, `\ud800`, and an octet
+escape such as `\udce9` too) becomes the ASCII characters of its escape
+(`\uXXXX`, or `\UXXXXXXXX` for a character above U+FFFF such as U+1F600).
+That value is kept, so it is the same on every Python version, and the
+part reports `PayloadEncodingDefect`: the number of code points above U+007F
+that are not octets of the wire, how many become a Latin-1 octet and how many
+become `\uXXXX` or `\UXXXXXXXX` text. An attachment stays `binary` true: its `payload` is the base64 of the
+escaped text and `write_attachments()` writes that text, so its hash differs
+from the one of the same message parsed from bytes, which gives the wire octets
+and no defect. A `str` that is ASCII, or ASCII and octet escapes, is not
+reported: its escapes encode back to the wire octets.
+
 Raw UTF-8 filenames and MIME metadata remain readable without changing the
 original headers or payload. Invalid metadata bytes produce `MimeHeaderDefect`
 with escaped raw evidence, the header occurrence and MIME part index. A charset
@@ -486,10 +527,21 @@ A boundary outside the grammar of that section (characters other than
 characters; a trailing space) is reported the same way, as one
 `invalid-boundary-parameter` defect that names every violated rule, in that
 order, and quotes the declared value once in `raw=`, on both
-`parse_from_string` and `parse_from_bytes`. The two entry points still split
-such a message differently: the string path finds the parts, the bytes path
-keeps the body whole and reports `StartBoundaryNotFoundDefect`. A message with
+`parse_from_string` and `parse_from_bytes`. Both entry points split such a
+message in the same places, a non-ASCII boundary included: the parser reads the
+boundary as the body lines hold it. Other parsers may not, so a message with
 this defect must not be assumed to show the same attachments in every parser.
+A percent-encoded RFC 2231 boundary (`boundary*=utf-8''B%C3%A9`) is decoded
+text, which only the string path matches against the body.
+
+A nested multipart whose boundary equals the boundary of an enclosing part, or
+that part's boundary followed by `--`, reports
+`invalid-boundary-parameter: matches the delimiter of part N; raw=...` on the
+inner part (RFC 2046 section 5.1.1). The enclosing part ends at the first delimiter of the inner one and the
+rest of the message lands in its epilogue (`StartBoundaryNotFoundDefect`).
+An inner boundary equal to the outer one is recovered from the epilogue; with
+the `--` suffix the attachments are not recovered, but the text stays in
+`mail.message.epilogue`.
 
 Header decoding is strict. An unknown charset, invalid byte sequence or
 non-Unicode scalar leaves the complete original header value literal instead
@@ -678,6 +730,36 @@ are examined, including repeated headers, while address properties and `mail.dat
 retain first-occurrence semantics. `recovered=True` means a value was recovered,
 not that the original input was valid; ambiguous address candidates remain
 evidence rather than selected mailboxes, and valid neighbours remain available.
+A failure that is confined to one unit of the message does not stop the parse.
+When an unexpected exception is raised while reading one address header
+occurrence, one `Date` or `Resent-Date` occurrence, one `Received` header (or
+the date of one hop), one header value to decode, one MIME part (in the first
+walk that looks for defects or in the one that reads it), or the recovery of a
+part hidden in the epilogue, that unit is absent from the result, its
+neighbours are parsed as usual, and `ParserErrorDefect` is recorded in
+`mail.parser_error_defects`. An address header gives `[]`, the first `Date` gives
+`mail.date` of `None` and a `timezone` of 0, a `Received` header, or a hop whose
+date failed, is kept as its raw text only, a header value is kept as written, a
+MIME part gives no attachment and no text but keeps its entry in
+`mail.mime_tree` (when the entry itself cannot be built, a minimal one: the
+index, the parent, the Content-Type as written and the defects, and the failure
+is recorded once if `parse()` did not already report it, and `mail`, `mail_json` and the
+partial forms carry it from then on), and a failed epilogue recovery adds no part (part `0`, the
+root, owns the epilogue). Each entry has
+`reason` (`unexpected-parser-error`), `unit` (`address-header`, `date-header`,
+`received-header`, `header-decoding`, `mime-part` or `epilogue-recovery`),
+`header`, `occurrence` and
+`part` (`None` when they do not apply), `raw` (the wire text, at most 1024
+characters, with `truncated` stating a cut; for a MIME part its Content-Type
+and its Content-Disposition, where the filename is, each cut at 511 characters after
+escaping, with `truncated` true), `recovered` (always `False`),
+`exception` (the class name) and `detail` (at most 200 characters). The traceback
+is logged. `MailParserError`, `RecursionError` and `MemoryError` are never turned
+into a defect: a hidden part nested too deep for the stack ends the parse with
+`MailParserRecursionError`, as any message nested too deep does, whether it is
+parsed by `parse_from_*`, by `MailParser(message)` or by a direct `parse()`. The entry is a
+parser bug, not a property of the message: file a
+public issue with the message.
 `CharsetDecodeDefect`, `MimeHeaderDefect`, `PayloadEncodingDefect` and collected
 standard-library defects
 have textual entries in `mail.defects`, without dedicated structured properties;
@@ -695,7 +777,8 @@ property: `StartBoundaryNotFoundDefect` activates an attempt to recover a part
 between the declared boundary markers in the top-level `mail.message.epilogue`,
 and recovered content enters the usual text/attachment outputs without a separate
 recovery-success diagnostic. This is a limited recovery path, not a scan of every
-nested epilogue; an exception during this attempt is logged. An ordinary epilogue
+nested epilogue; an unexpected exception during this attempt is a
+`ParserErrorDefect` (`epilogue-recovery`), never a silent loss. An ordinary epilogue
 is permitted by [RFC 2046 section 5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)
 and is not itself a defect. The examples below cover each reporting family,
 successful and unsuccessful recovery, repeated headers, multiple simultaneous
@@ -1005,7 +1088,10 @@ surrogateescape representation. The string API accepts text already decoded
 by its caller.
 
 `MailParser(message)` also accepts a message the caller parsed with the
-`email` package, under any policy, and reads it without changing it. One
+`email` package, under any policy, and reads it without changing it:
+`message_as_string` and the attached containers are flattened through a
+copy, so an RFC 2231 charset raises nothing and an empty boundary is not
+replaced in the caller's headers. One
 limit lies in the `email` package itself: with the default `compat32` policy,
 `email.message_from_string()` raises `UnicodeEncodeError` before mail-parser
 is involved when a `Content-Type` or `Content-Transfer-Encoding` header holds
@@ -1117,6 +1203,14 @@ options:
 It takes as input a raw mail and generates a parsed object.
 ```
 
+Text taken from the headers reaches the terminal escaped: `-u` shows a control
+character, an ANSI escape, a bidirectional override or a zero-width character
+as `\x1b`, `\u202e` and the like (a backslash is doubled), as `-st` does but
+in full, and the JSON options write the same characters as `\uXXXX`, which
+parses to the same value. `-b` prints the body as the message has it, since
+it is the content the analyst asked for: pipe it to `cat -v` when the source
+is not trusted.
+
 ## Examples
 
 Parse an email file and output as formatted JSON:
@@ -1183,7 +1277,16 @@ MailParserError: Base MailParser Exception
 \── MailParserReceivedParsingError: Raised when a received header cannot be parsed
 |
 \── MailParserRecursionError: Raised when a message is nested too deeply to parse or flatten
+|
+\── MailParserUnexpectedError: Raised when an unexpected exception escapes the parser on one message
 ```
+
+`MailParserUnexpectedError` names the class of the original exception and a
+bounded copy of its message; the original is its `__cause__` and the traceback is
+logged, never put in the text. Parsing, the computed properties (`mail`,
+`headers`, `mime_tree`, `message_as_string`, `attachments`, `received`, ...) and
+the dynamic header access raise it instead of a bare `KeyError`, `ValueError` or
+the like. It is a bug of the parser: file a public issue with the message.
 
 # Docker Deployment
 

@@ -172,7 +172,13 @@ path (`_decoded_word`) and in the unstructured path (`utils._header_text_chunks`
 `base64.b64decode` silently drops characters outside the alphabet, so a word like `=?utf-8?b?!!!!?=`
 would vanish with no defect, and an empty encoded-text (`=?utf-8?b?==?=`, `=?utf-8?q??=`) is no
 encoded word (RFC 2047 section 2): `Pay=?utf-8?b?==?=Pal` must not read as `PayPal`. Keep one check
-for both paths, built on the linear `const._BASE64_PAYLOAD_RE`;
+for both paths, built on the linear `const._BASE64_PAYLOAD_RE`; the same holds for
+`addresses.is_delimited()` (RFC 2047 section 5: a glued word is reported as
+`undelimited-encoded-word`, never decoded into the address path) and for the
+whitespace-tolerant `const._SPACED_ENCODED_WORD_RE` (`invalid-encoded-word`), whose
+payload stops at `?` so a failed attempt never reads past the next one; a decoded
+control character (TAB excepted) keeps the address word literal and is reported in
+both paths, and the unstructured path reports one entry per reason and header;
 `binascii.a2b_base64(strict_mode=True)` is not available on Python 3.9 and 3.10.
 
 **MIME tree and drawing**: `mime_tree` is a flat list; entry `i` is the `part N` of defect
@@ -186,7 +192,9 @@ charset can hold lone surrogates (`mime_boundary()`). Reading the tree must not 
 message (`_decoded_size()` discards the defects decoding adds). In `structure.py`
 every value taken from the message reaches the output only through `_visible()`, which escapes
 control, ANSI, bidirectional and zero-width characters and stops at a column limit; never format
-message text into the drawing directly. A warning mark means a recorded defect, never a heuristic.
+message text into the drawing directly. The command line prints header text through `structure.printable_text()` (the same
+escaping, no column limit) and JSON through `printable_json()` (`\uXXXX` escapes, same data); only
+the body asked for with `-b` is printed as it is. A warning mark means a recorded defect, never a heuristic.
 
 Every attachment `payload` must encode as UTF-8, whether the message was parsed from a str or
 from bytes. `MailParser._utf8_payload()` makes the one check, a single `encode("utf-8")` that
@@ -196,7 +204,16 @@ A container whose text holds surrogate escapes only becomes a binary attachment,
 `payload.encode("utf-8", "surrogateescape")`, so `write_attachments()` writes the wire octets and
 the hash of the file is the hash of the wire; `literal_text()` (`\uXXXX`) is used only for a
 surrogate that stands for no octet, which only a str input can hold. The original octets stay in
-`mail.message` and `message_as_string`; never rewrite the message. Header values read from a
+`mail.message` and `message_as_string`; never rewrite the message. A text leaf (7bit, 8bit, quoted-printable,
+attachment or body) whose str payload cannot encode to ASCII with `surrogateescape` (a non-ASCII
+character, or a surrogate with no octet) is rewritten by the email package to `raw-unicode-escape`
+text, and the hash differs from the one of the same message parsed from bytes;
+`_check_wire_surrogates()` tests the stored text with that one `encode` (a str of ASCII and octet
+escapes takes no other work), scans it once only on failure and records `PayloadEncodingDefect`
+with the number of code points above U+007F, which `raw-unicode-escape` rewrites together once the
+encode fails (U+0080..U+00FF become one Latin-1 octet, the rest, octet escapes included, become
+`\uXXXX` text), keeping the stdlib value. Never call it for a base64 attachment: `_utf8_payload()`
+reports that one. Header values read from a
 message of the caller go through `utils.fetch_header()`, shared by `_build_header_index()` and
 `get_header()`; it falls back to `RECOVERING_POLICY` on any exception of the caller's policy, the
 header registry included (`From: "` raises `IndexError` from the stdlib).
@@ -220,6 +237,10 @@ it is, so every supported Python returns the same value. A well formed value is 
 as `Message` reads it, a malformed one as `Message` of 3.13.18, 3.14.10 and 3.15.2 reads it.
 `set_payload()` raises `LookupError` when the tuple names no codec, so that `as_string_safe()`
 falls back to bytes instead of writing a lossy body under an empty transfer encoding.
+It raises it for `punycode` too (resolved through `codecs.lookup()`, so every alias): the generator
+re-encodes a text body that holds surrogates with the declared charset, and that encoder costs the
+length times the distinct code points (CWE-407; 47 KB took 21 s). The bytes pass writes the octets
+as they are; no other text codec is slow.
 
 Every message the parser builds also carries `utils.RECOVERING_POLICY`, a `Compat32` whose
 `header_fetch_parse()` returns a Header whose `str()` is the text for a str value that
@@ -267,16 +288,41 @@ when that raises `UnicodeEncodeError` (also in the `str()` of the value, which c
 through `RECOVERING_POLICY`; `get_server_ipaddress()` and `received_raw` read the index, never
 `get_all()`. `raw_payload()` reads through `RecoveringMessage.reading()` too, whose
 `get_payload()` handles the `TypeError` the plain accessor raises for an RFC 2231 charset on an
-8-bit body. `as_string_safe()` still runs the generator on the caller's parts and must not use
-the raw-bytes fallback for a charset error: that fallback is not text, and a charset that could
-have been applied must never reach it.
+8-bit body. `as_string_safe()` never runs the generator on a plain `Message` of the caller: it flattens
+`RecoveringMessage.flattening_copy()` of it, an iterative O(parts) copy of the subtree (raw headers,
+default type, preamble and epilogue copied, a leaf's payload shared, a container's payload a new
+list) under `RECOVERING_POLICY`, so the caller's parts are never changed and no
+`TypeError` leaves the stdlib generator. It must not use the raw-bytes fallback for a charset
+error: that fallback is not text, and a charset that could have been applied must never reach it.
+
+**Headers are written as stored**: `RecoveringPolicy.fold()` writes a str value as the feed parser
+stored it, never through `email.header.Header`: its `encode()` is quadratic in the length of a value
+when lines have no limit (the budgeted flattening of an attached container, `as_string()`), and it
+turns non-ASCII text into encoded words the sender did not send. Lines split only at CRLF, CR and LF,
+never with `str.splitlines()` (a form feed or U+2028 is no break to the feed parser; that mismatch
+made `Header.encode()` refuse the header). An ASCII value with a line limit still goes through
+`Compat32`; without a limit `_compat_lines()` reproduces its output in linear time (a test compares
+the two). A break not followed by white space (only a caller-built message holds one) becomes a
+continuation line, never a header, blank line or delimiter. `fold_binary()` writes the same text as
+`utf-8` with `surrogateescape`: the octets of a message from bytes, a lone surrogate from a str
+raises and refuses the bytes pass. The octet boundary of `get_boundary()` is used in every pass, so
+the delimiters are those of the header written.
 
 **Flattening fallback**: when a part refuses its charset, `as_string_safe()` writes the containers
-around it by hand and flattens their sub-parts one by one. A pass that fails must not be repeated
+around it by hand and flattens their sub-parts one by one. The container is written as the generator
+writes it (`_delimited()`: preamble, `--boundary` before each sub-part, `--boundary--`, epilogue; an
+empty boundary gives `--` and `----`; a multipart with no boundary at all has none to write and
+keeps its sub-parts one after the other, since inventing and storing one would rewrite the message),
+and each header goes through `policy.fold()` (`_folded_header()`), checked as the generator checks
+it: a fold that raises, does not end in a line break or leaves a line that is no continuation gives
+way to `RECOVERING_POLICY.fold()`, so a caller-built break is never a header, blank line or
+delimiter; a value that is not a str (an `email.header.Header`) is read through `stored_text()`
+first, which never raises, and goes the same way. A pass that fails must not be repeated
 at every level: that cost the size of the message times its depth on `message_as_string`.
 `_refusing_parts()` reads the parts a failed pass went through from the frames of
 `Generator.flatten` in the traceback (locals `msg` and `policy`), and those parts skip the pass.
-A header the generator will not fold is refused the same way, and is no charset error:
+A header the generator will not fold (a policy that is not `RECOVERING_POLICY`; that one
+refuses none) is refused the same way, and is no charset error:
 `Header.encode()` takes a form feed for a line break, which the feed parser does not
 (`HeaderWriteError`, `HeaderParseError`). Catch `_FLATTEN_ERRORS` around a pass, never the
 charset errors alone: the error left `parse_from_bytes()` below an attached container. A part
@@ -302,15 +348,35 @@ container. Run every generator pass inside `_keeping_empty_boundaries()`: there
 delimiters written are the `--` and `----` the message has, and outside a pass it returns the
 plain `""`. Do not save and restore headers around a pass instead (finding the parts is a scan
 of the subtree at every call, and the text holds a random boundary); a plain `Message` of the
-caller has no such accessor and is still rewritten. Keeping the empty boundary is recovery, not
+caller is flattened through its `RecoveringMessage` copy, so the invented boundary of a part
+without one lands in the copy and is a new random value on every read. Keeping the empty boundary is recovery, not
 compliance: `mime_boundary()` reports it as `invalid-boundary-parameter: empty` on that part
 (RFC 2046 section 5.1.1), and only for a `multipart/*` part. It also reports a non-empty
 boundary outside that grammar (`_boundary_violations()`: characters outside bchars, more than 70
 characters, trailing space; one defect per part that names every violated rule in that order and
 quotes `raw=` once, so an attacker-sized boundary is not repeated per rule; checked on the
 declared value before `get_boundary()` strips trailing whitespace, a value its charset cannot
-decode on the Latin-1 fallback). It never changes how a part is split: the str and bytes entry points disagree there,
-and only the report makes the disagreement visible.
+decode on the Latin-1 fallback). The report never changes how a part is split, and both entry points
+split alike. `BytesParser` keeps the octets of a non-ASCII boundary as surrogate escapes in the header
+and in the body lines, but `compat32` fetches the header as an `unknown-8bit` Header whose `str()` shows
+U+FFFD for each escape, so `--` + boundary matched no line and the parts behind it stayed hidden from
+the bytes entry point only. `RecoveringMessage.get_boundary()` reads the first Content-Type again as
+stored (`_octet_boundary()`, through `_RAW_POLICY` and the same `_decoded_boundary()`) when the fetched
+boundary holds U+FFFD and the stored value holds an escape; an ASCII boundary, or a U+FFFD the sender
+wrote, takes the path it always took. While `as_string_safe()` flattens (`_FLATTENING`) the fetched
+boundary is kept: the generator writes the body with U+FFFD, and the flattened text must stay UTF-8
+encodable. A percent-encoded RFC 2231 boundary is decoded text, which no escaped body line matches:
+only the str entry point splits it.
+
+A nested boundary that `--B` or `--B--` matches against the delimiter of an enclosing multipart (the
+inner boundary equals an ancestor's, or an ancestor's plus `--`) ends that ancestor at the first
+delimiter of the inner part (RFC 2046 section 5.1.1). `parse()` reports it on the inner part as
+`invalid-boundary-parameter: matches the delimiter of part N; raw=...`, `N` being the innermost
+matching ancestor. `_EnclosingBoundaries` finds it in O(1) per part: a stack popped as the iterative
+walk leaves a branch and a dict from boundary to the indices that declare it; never climb the parent
+chain, whose length the sender chooses. Recovery is the epilogue path only: an inner boundary equal
+to the ancestor's is recovered, `ancestor--` is not (what follows the first `--B--` stays in
+`message.epilogue`, whose first delimiter is the close of the outer part).
 
 **Received header parsing**: `utils.receiveds_parsing()` uses the shared scanner in
 `received.py` for RFC 5321 clause keywords and the timestamp separator. Delimiters
@@ -344,6 +410,39 @@ each candidate makes attribution quadratic on attacker-chosen trace fields.
 Only concession: `from [ip] (helo=x)` (Exim/CommuniGate), accepted when there is no other
 candidate and the marker is in a group. Keep marker recognition inside the structural scanner; do not reintroduce regex
 lookbehind patches for each new HELO layout.
+
+**Unexpected-exception nets**: two nets keep an unexpected exception from leaving the documented
+hierarchy (CWE-248). The outer net turns any `Exception` that is not a `MailParserError` into
+`MailParserUnexpectedError`, chained with `from`, with the class name and a message bounded to
+200 characters (never the traceback, which goes to `log.error`): `_parse_guarded()`, and
+`_unexpected_errors_guarded()` on `parse()`, `get_server_ipaddress()`, `_dynamic_value()` (the
+body of `__getattr__`, after the name check, so `AttributeError` for a private name stays) and the
+computed properties. The inner net is `utils.UnitGuard`, one context manager used for every unit:
+one address header occurrence, one Date occurrence, one Received header and the date of one hop
+(`receiveds_parsing()` and `receiveds_format()` take `on_error`), one header value to decode, one
+MIME part (the first walk of `parse()`, which marks `_PartRecord.failed` so the second walk skips
+it, and `_parse_part()`), and the epilogue recovery (`epilogue-recovery`, part 0: it builds the
+part first and appends it only when the whole unit succeeded). A `RecursionError` inside the
+recovery ends the parse as `MailParserRecursionError`, like any nesting too deep: `parse()` itself
+maps it (`_nesting_guarded`), so `MailParser(message)` and a direct `parse()` raise it too, not
+only `_parse_guarded()`. The walk of
+`_EnclosingBoundaries` (`_enter_enclosing()`) runs outside the guarded unit, so a failed container
+cannot desynchronise it. Each entry of `_build_mime_tree()` is a unit too (`mime-part`, `raw` the declared
+Content-Type and Content-Disposition from `_declared_headers()`, each escaped and bounded on its
+own (`bounded_lines()`, which also sets `truncated`) so a long Content-Type cannot push the
+filename out, read through `stored_text()` because it runs outside the guard and must never raise
+on a `Header` of the caller): a failure gives `_minimal_entry()`,
+and `_PartRecord.failed` (set by either walk of `parse()` and by the sink of the tree, which a
+rebuild after a pass-through error repeats) keeps the failure from being recorded a second time.
+A failure only the tree has is recorded on first read of `mime_tree`, and `_record_parser_error()`
+refreshes the defect keys of `mail` and `mail_partial` (`_set_defect_keys()`) when they exist. A failed unit gives
+an absent value, a `ParserErrorDefect` and an entry in `parser_error_defects` through
+`_record_parser_error()`, always with the bounded `raw`. Never catch `MailParserError`,
+`RecursionError` or `MemoryError` in either net, and never guard a whole phase: only one unit, so
+that its neighbours survive and no failure is silent. The guard adds no frame per nesting level.
+`tests/test_fuzz_oracle.py` must find no `ParserErrorDefect` on mutations of `tests/mails/`, and no
+`MailParserUnexpectedError` (a failure outside every unit) when it reads the parse, `message_as_string`,
+`mime_tree`, `headers_json`, `received_json`, `get_server_ipaddress()` and the structure drawing.
 
 **Defect detection**: During `parse()`, every MIME part is walked and `_append_defects()` records
 RFC violations. `EPILOGUE_DEFECTS` triggers special epilogue extraction to recover hidden payloads

@@ -26,12 +26,14 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
 import unittest
 from email.generator import Generator
 from email.message import Message
+from email.policy import Compat32
 from unittest.mock import patch
 
 import pytest
@@ -47,6 +49,8 @@ from mailparser.exceptions import (
 )
 from mailparser.serialization import SerializationBudget
 from mailparser.utils import (
+    RecoveringMessage,
+    RecoveringPolicy,
     _deduplicate_filename,
     _safe_attachment_filename,
     _truncate_filename,
@@ -841,8 +845,10 @@ Y29udGVudA==
         mail = mailparser.parse_from_file(mail_malformed_1)
 
         self.assertTrue(mail.has_defects)
-        self.assertEqual(1, len(mail.defects))
-        self.assertEqual(1, len(mail.defects_categories))
+        # The inner part reuses the boundary of the enclosing one.
+        self.assertEqual(2, len(mail.defects))
+        self.assertEqual(2, len(mail.defects_categories))
+        self.assertIn("MimeHeaderDefect", mail.defects_categories)
         self.assertIn("defects", mail.mail)
         self.assertIn("StartBoundaryNotFoundDefect", mail.defects_categories)
         self.assertIsInstance(mail.mail_json, str)
@@ -2445,19 +2451,23 @@ def _charset_defect(part):
             mailparser.parse_from_bytes,
             _FALLBACK_TREE,
             # A and B are written from their raw headers and their
-            # sub-parts, without delimiters, preamble or epilogue; the
-            # parts that flatten are written by the generator.
+            # sub-parts, with preamble, delimiters and epilogue; the
+            # parts that flatten are written by the generator.  The
+            # report declares no boundary and has none to write.
             "From: a@b.example\n"
             'Content-Type: multipart/mixed; boundary="A"\n\n'
-            "Content-Type: text/plain\n\nbefore A"
+            "preamble A\n--A\n"
+            "Content-Type: text/plain\n\nbefore A\n--A\n"
             'Content-Type: multipart/mixed; boundary="B"\n\n'
-            "Content-Type: text/plain\n\nbefore B"
+            "--B\nContent-Type: text/plain\n\nbefore B\n--B\n"
             'Content-Type: multipart/report; charset="undefined"\n'
             "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe refused\r\n"
+            "\n--B\n"
             'Content-Type: text/plain; charset="undefined"\n'
-            "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe text"
-            'Content-Type: multipart/mixed; boundary="C"\n\n'
-            "--C\nContent-Type: text/plain\n\nafter A\n--C--\n",
+            "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe text\n--B--\n"
+            '\n--A\nContent-Type: multipart/mixed; boundary="C"\n\n'
+            "--C\nContent-Type: text/plain\n\nafter A\n--C--\n"
+            "\n--A--\nepilogue A\r\n",
             "before A\n--- mail_boundary ---\nbefore B\n"
             "--- mail_boundary ---\n\ufffd\ufffd text\n"
             "--- mail_boundary ---\nafter A\n"
@@ -2532,12 +2542,13 @@ def _charset_defect(part):
             # its own boundary, after its sub-parts were written.
             "From: a@b.example\n"
             'Content-Type: multipart/mixed; boundary="A"\n\n'
-            "Content-Type: text/plain\n\nbefore A"
+            "--A\nContent-Type: text/plain\n\nbefore A\n--A\n"
             'Content-Type: multipart/mixed; boundary="\xe9"\n\n'
-            "Content-Type: text/plain\n\nbefore B"
+            "--\xe9\nContent-Type: text/plain\n\nbefore B\n--\xe9\n"
             'Content-Type: text/plain; charset="undefined"\n'
-            "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe text"
-            "Content-Type: text/plain\n\nafter A",
+            "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe text\n"
+            "--\xe9--\n"
+            "\n--A\nContent-Type: text/plain\n\nafter A\n--A--\n",
             "before A\n--- mail_boundary ---\nbefore B\n"
             "--- mail_boundary ---\n\ufffd\ufffd text\n"
             "--- mail_boundary ---\nafter A",
@@ -2598,16 +2609,18 @@ def test_message_as_string_flattens_again_under_another_policy():
         (
             "From: a@b.example\r\n"
             + _multipart("A", _multipart("B", _REFUSED_TEXT))
-        ).encode("ascii", "surrogateescape")
+        ).encode("ascii", "surrogateescape"),
+        _class=RecoveringMessage,
     )
     message.policy = email.policy.compat32.clone(cte_type="7bit")
 
     assert mailparser.MailParser(message).message_as_string == (
         "From: a@b.example\n"
         'Content-Type: multipart/mixed; boundary="A"\n\n'
-        'Content-Type: multipart/mixed; boundary="B"\n\n'
+        '--A\nContent-Type: multipart/mixed; boundary="B"\n\n'
         '--B\nContent-Type: text/plain; charset="undefined"\n'
         "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe text\n--B--\n"
+        "\n--A--\n"
     )
 
 
@@ -2637,6 +2650,7 @@ def test_message_as_string_flattens_again_below_a_signed_part():
         ("From: a@b.example\r\n" + _multipart("A", signed)).encode(
             "ascii", "surrogateescape"
         ),
+        _class=RecoveringMessage,
         policy=_RefusesUnfoldedHeader(),
     )
 
@@ -2644,7 +2658,8 @@ def test_message_as_string_flattens_again_below_a_signed_part():
 
     assert "--C\n" in text
     assert "--C--\n" in text
-    assert "--S" not in text
+    assert "--S\n" in text
+    assert "--S--\n" in text
 
 
 def test_message_as_string_with_a_wrapped_generator(monkeypatch):
@@ -2667,7 +2682,7 @@ def test_message_as_string_with_a_wrapped_generator(monkeypatch):
     assert mail.message_as_string == expected
 
 
-class _FlattensItself(Message):
+class _FlattensItself(RecoveringMessage):
     """A part with a text of its own, whatever its charset."""
 
     def as_string(self, unixfrom=False, maxheaderlen=0, policy=None):
@@ -2682,7 +2697,8 @@ def test_message_as_string_flattens_again_a_part_of_another_class():
     message = email.message_from_bytes(
         (
             "From: a@b.example\r\n" + _multipart("A", _PLAIN_TEXT.format("x"))
-        ).encode()
+        ).encode(),
+        _class=RecoveringMessage,
     )
     message.set_payload(
         [
@@ -2695,7 +2711,7 @@ def test_message_as_string_flattens_again_a_part_of_another_class():
 
     text = mailparser.MailParser(message).message_as_string
 
-    assert text.endswith("written by the part itself\n")
+    assert text.endswith("--A\nwritten by the part itself\n\n--A--\n")
 
 
 def test_message_as_string_too_deep_beside_a_refusing_part():
@@ -2720,8 +2736,9 @@ def test_message_as_string_too_deep_beside_a_refusing_part():
 def test_message_as_string_writes_a_header_with_a_lone_surrogate(value):
     """
     A str, from JSON for one, can hold a surrogate no octet escapes to.
-    Both generators refuse it and the email package cannot read it as
-    octets: the hand-built text writes it as it was parsed.
+    The policy writes a header as stored, so the text generator writes
+    it as it was parsed; the bytes generator refuses it, and no octet
+    is written for it.
     """
     mail = mailparser.parse_from_string(
         f"From: a@b.example\r\nX-A: {value}\r\nSubject: hello\r\n"
@@ -2730,7 +2747,7 @@ def test_message_as_string_writes_a_header_with_a_lone_surrogate(value):
 
     assert mail.message_as_string == (
         f"From: a@b.example\nX-A: {value}\nSubject: hello\n"
-        "Content-Type: text/plain\n\nbody\r\n"
+        "Content-Type: text/plain\n\nbody\n"
     )
     assert mail.subject == "hello"
     assert mail.body == "body\r\n"
@@ -2761,7 +2778,7 @@ def test_parse_keeps_an_attachment_with_a_lone_surrogate_header():
 
 
 def test_message_as_string_keeps_an_escaped_octet_in_a_header():
-    """An octet escaped by surrogateescape is written as it always was."""
+    """An octet escaped by surrogateescape is written as it is stored."""
     header = "X-A: x\udcffy\r\n"
     plain = mailparser.parse_from_string(
         f"From: a@b.example\r\n{header}Content-Type: text/plain\r\n\r\n"
@@ -2772,11 +2789,10 @@ def test_message_as_string_keeps_an_escaped_octet_in_a_header():
     )
 
     assert plain.message_as_string == (
-        "From: a@b.example\nX-A: =?unknown-8bit?b?eP95?=\n"
-        "Content-Type: text/plain\n\nbody\n"
+        "From: a@b.example\nX-A: x\udcffy\nContent-Type: text/plain\n\nbody\n"
     )
     assert refused.message_as_string == (
-        "From: a@b.example\nX-A: x�y\n"
+        "From: a@b.example\nX-A: x\udcffy\n"
         'Content-Type: multipart/report; charset="undefined"\n'
         "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe refused\r\n"
     )
@@ -2886,11 +2902,45 @@ def test_header_the_generator_refuses_is_not_given_to_the_bytes_pass(attached):
         assert "\nforged\n" not in attachment["payload"]
 
 
+class _FoldsWithHeader(RecoveringPolicy):
+    """A policy that folds as ``compat32`` does: a form feed is a break."""
+
+    fold = Compat32.fold
+    fold_binary = Compat32.fold_binary
+
+
+@pytest.mark.skipif(
+    not hasattr(email.errors, "HeaderWriteError"),
+    reason="this Python lacks the fix of CVE-2024-6923",
+)
+def test_policy_that_refuses_a_header_is_not_given_to_the_bytes_pass():
+    """
+    ``RECOVERING_POLICY`` writes a form feed as it is stored and refuses
+    nothing.  A policy that does refuse the header, as ``Compat32`` does,
+    still sends the part to the hand-built text, and the bytes pass is
+    skipped: its generator of some releases writes the form feeds as line
+    breaks, a line ``--B`` the sender chose.
+    """
+    value = "a\x0c--B\x0cforged"
+    message = email.message_from_bytes(
+        _with_inner_header(f"X-A: {value}", False),
+        _class=RecoveringMessage,
+        policy=_FoldsWithHeader(),
+    )
+
+    text = mailparser.MailParser(message).message_as_string
+
+    assert f"X-A: {value}\nX-After: kept\n\ninner" in text
+    assert "\nforged\n" not in text
+
+
 def test_as_string_safe_with_a_budget_debits_every_pass(flattened):
     """
     At parse time every pass is debited, also one that fails, and the
     debit decides which containers reach the resource limit: with a
-    budget no pass is skipped and the amounts stay what they were.
+    budget no pass is skipped and the passes and nodes stay what they
+    were.  The characters grew by the delimiters, preamble and epilogue
+    that the hand-written container now writes.
     """
     mail = _from_octets(_refusing_multiparts(6))
     assert mail.message is not None
@@ -2902,7 +2952,7 @@ def test_as_string_safe_with_a_budget_debits_every_pass(flattened):
     text = as_string_safe(mail.message, budget=budget)
 
     assert text == unbounded
-    assert characters - budget.characters == 5398
+    assert characters - budget.characters == 5923
     assert nodes - budget.nodes == 117
     assert len(flattened) == 110
 
@@ -3173,10 +3223,11 @@ def test_no_empty_boundary_defect_without_an_empty_multipart_boundary(
             # by hand, the multipart before it by the generator.
             'From: a@b.example\nContent-Type: multipart/mixed; boundary="A"\n'
             "\n"
-            'Content-Type: multipart/mixed; boundary=""\n\n'
-            "--\nContent-Type: text/plain\n\ninside\n----\n"
-            'Content-Type: multipart/report; charset="undefined"\n'
-            "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe refused\r\n",
+            '--A\nContent-Type: multipart/mixed; boundary=""\n\n'
+            "--\nContent-Type: text/plain\n\ninside\n----\n\n"
+            '--A\nContent-Type: multipart/report; charset="undefined"\n'
+            "Content-Transfer-Encoding: 8bit\n\n\udcff\udcfe refused\r\n"
+            "\n--A--\n",
             [
                 {"multipart/report": [_NO_BOUNDARY]},
                 _empty_boundary_defect(1),
@@ -3256,8 +3307,8 @@ def test_message_as_string_gives_a_caller_built_multipart_a_boundary():
     """
     A multipart the caller builds without a boundary, as a plain
     ``MIMEMultipart()`` is, has no delimiter to keep: the generator
-    must invent one to write it, and stores it in the message of the
-    caller.  The next read uses that boundary.
+    must invent one to write it.  It is invented in a copy: the message
+    of the caller keeps having none.
     """
     message = Message()
     message["Content-Type"] = "multipart/mixed"
@@ -3265,17 +3316,18 @@ def test_message_as_string_gives_a_caller_built_multipart_a_boundary():
     part.set_payload("inside")
     message.attach(part)
     mail = mailparser.MailParser(message)
-    assert message.get_boundary() is None
 
     text = mail.message_as_string
 
-    boundary = message.get_boundary()
-    assert boundary
+    assert message.get_boundary() is None
+    assert message["Content-Type"] == "multipart/mixed"
+    found = re.match(r'Content-Type: multipart/mixed; boundary="(.+)"\n', text)
+    assert found
+    boundary = found.group(1)
     assert text == (
         f'Content-Type: multipart/mixed; boundary="{boundary}"\n\n'
         f"--{boundary}\n\ninside\n--{boundary}--\n"
     )
-    assert mail.message_as_string == text
 
 
 def _text_message_returning(undecoded_payload):

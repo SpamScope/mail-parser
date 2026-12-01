@@ -385,10 +385,16 @@ def test_valid_words_have_no_defect(word, expected, factory):
 
 @pytest.mark.parametrize("factory", ["string", "bytes"])
 def test_folded_base64_payload_is_no_encoded_word(factory):
-    """Whitespace inside a payload ends the token: the text stays as is."""
+    """Whitespace inside a payload ends the token: the text stays as is.
+
+    The standard library reads the spaced word as ``ABC``, so the
+    difference is reported (RFC 2047 sections 2 and 6.2).
+    """
     mail = _parse("From: =?utf-8?b?QU JD?= <a@example.com>\r\n\r\n", factory)
     assert mail.from_ == [("=?utf-8?b?QU JD?=", "a@example.com")]
-    assert mail.address_header_defects == []
+    assert [d["reason"] for d in mail.address_header_defects] == [
+        "invalid-encoded-word"
+    ]
 
 
 @pytest.mark.parametrize("factory", ["string", "bytes"])

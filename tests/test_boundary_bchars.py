@@ -2,11 +2,9 @@
 
 The grammar allows 1 to 70 ``bchars`` and no trailing space.  The email
 package splits a multipart on a boundary outside it differently for
-text (the parts are found) and for bytes (they are not: the boundary is
-compared as replacement characters, and the attachment stays in the
-payload of the root).  Neither reported the boundary, so the str entry
-point showed a clean message.  Both report it now, on the part that
-declares it; what each entry point splits is unchanged.
+text and for bytes (see ``test_boundary_octets.py``).  Neither reported
+the boundary, so the str entry point showed a clean message.  Both
+report it now, on the part that declares it.
 """
 
 import os
@@ -86,16 +84,12 @@ def _grammar_defects(mail):
 
 
 def test_fixture_is_reported_by_the_bytes_entry_point():
-    """The bytes path keeps hiding the attachment but names the cause."""
+    """The bytes path splits the multipart and names the cause."""
     mail = mailparser.parse_from_file(_FIXTURE)
 
     assert mail.has_defects is True
-    assert mail.defects_categories == {
-        "StartBoundaryNotFoundDefect",
-        "MultipartInvariantViolationDefect",
-        "MimeHeaderDefect",
-    }
-    assert mail.attachments == []
+    assert mail.defects_categories == {"MimeHeaderDefect"}
+    assert [item["filename"] for item in mail.attachments] == ["hidden.bin"]
     assert _mime_defects(mail) == [_defect("Bé", _OUTSIDE)]
 
 

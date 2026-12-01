@@ -1,0 +1,18 @@
+From: sender@example.com
+To: victim@example.com
+Subject: test
+Date: Mon, 30 Nov 2026 19:00:00 +0100
+Message-ID: <t@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="Bé"
+
+--Bé
+Content-Type: text/plain
+
+visible
+--Bé
+Content-Type: application/octet-stream; name="x.bin"
+Content-Disposition: attachment; filename="x.bin"
+
+HIDDEN
+--Bé--

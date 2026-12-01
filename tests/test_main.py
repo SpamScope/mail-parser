@@ -23,7 +23,21 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from mailparser.__main__ import get_args, process_output
+import mailparser
+from mailparser.__main__ import get_args, print_json, process_output
+from mailparser.structure import printable_json
+
+# What the command line prints through the escaping of hidden characters.
+_TEXT_PROPERTIES = (
+    "mail_json",
+    "mime_tree_json",
+    "headers_json",
+    "to_json",
+    "delivered_to_json",
+    "from_json",
+    "received_json",
+    "subject",
+)
 
 
 @pytest.fixture
@@ -171,6 +185,8 @@ class TestMain:
         parser,
     ):
         args = parser.parse_args(args)
+        for name in _TEXT_PROPERTIES:
+            setattr(mocked, name, "{}")
         with patch(patch_process_output) as mock:
             process_output(args, mocked)
             mock.assert_called_once()
@@ -358,7 +374,9 @@ class TestMain:
 
         with patch("mailparser.__main__.print_attachments") as mock_print:
             print_attachments_details(mock_parser, args)
-            mock_print.assert_called_once_with(mock_parser.attachments, False)
+            mock_print.assert_called_once_with(
+                mock_parser.attachments, False, emit=print_json
+            )
 
     def test_get_parser_with_stdin(self, parser):
         """Test get_parser returns parse_stdin result when args.stdin is
@@ -392,3 +410,60 @@ class TestMain:
         assert json.loads(result.stdout)["body"] == "x\r\n"
         assert b"WARNING" in result.stderr
         assert b"WARNING" not in result.stdout
+
+
+_HOSTILE = (
+    "Subject: =?utf-8?q?=1B]0;owned=07=1B[2J?= "
+    "=?utf-8?b?4oCuZXZpbA==?= =?utf-8?q?=C2=9B31m?=\r\n"
+    "X-A: =?utf-8?q?=1B[H?=\r\nTo: =?utf-8?q?=1B[2J?= <t@example.com>\r\n"
+    "From: a@example.com\r\n\r\nbody \x1b[31mred\r\n"
+)
+# What a terminal acts on or a reader cannot see; the layout newline stays.
+_HIDDEN = {chr(code) for code in (*range(0x20), *range(0x7F, 0xA0))}
+_HIDDEN -= {"\n"}
+_HIDDEN |= {"\u202e", "\u2028"}
+
+
+def _printed(capsys, *options):
+    """Run the command line on the hostile message; return its output."""
+    args = get_args().parse_args(["--string", _HOSTILE, *options])
+    process_output(args, mailparser.parse_from_string(_HOSTILE))
+    return capsys.readouterr().out
+
+
+def test_subject_is_printed_with_its_hidden_characters_escaped(capsys):
+    """
+    Regression: ``-u`` sent the escape sequences of a decoded subject to
+    the terminal.  The escaping is that of the structure drawing, with no
+    column limit.
+    """
+    out = _printed(capsys, "-u")
+
+    assert _HIDDEN.isdisjoint(out)
+    assert "\\x1b]0;owned\\x07\\x1b[2J" in out
+    assert "\\u202eevil" in out
+    assert "\\x9b31m" in out
+
+
+@pytest.mark.parametrize("option", ["-j", "-r", "-t", "-m", "--mime-tree"])
+def test_json_is_printed_without_hidden_characters(capsys, option):
+    """The output is still one JSON document."""
+    out = _printed(capsys, option)
+
+    assert _HIDDEN.isdisjoint(out)
+    json.loads(out)
+
+
+def test_json_keeps_its_values():
+    """Parsing the printed document gives what the parser holds."""
+    mail = mailparser.parse_from_string(_HOSTILE)
+    printed = printable_json(mail.mail_json)
+
+    assert printed != mail.mail_json
+    assert _HIDDEN.isdisjoint(printed)
+    assert json.loads(printed) == json.loads(mail.mail_json)
+
+
+def test_body_is_printed_as_the_message_has_it(capsys):
+    """The body is the content the analyst asked for, not a header."""
+    assert "\x1b[31mred" in _printed(capsys, "-b")
