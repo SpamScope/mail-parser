@@ -66,6 +66,13 @@ Out of scope:
   standards is evidence that mail-parser reports through `has_defects`, not a
   vulnerability. Report parsing or RFC-compliance bugs as regular
   [issues].
+- a `MailParserUnexpectedError` or a `ParserErrorDefect` on its own: it is the
+  parser reporting a failure it could not interpret on one message or one
+  unit, with the evidence kept in the `raw` field of
+  `parser_error_defects`. It is a bug to file as a public [issue][issues] with the
+  reproducing message, unless it comes together with another in-scope
+  impact: resource exhaustion, a payload hidden with no defect recorded, an
+  unsafe file write or spoofed attribution.
 
 ## Response Timeline
 

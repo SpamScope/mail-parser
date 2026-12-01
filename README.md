@@ -713,6 +713,23 @@ are examined, including repeated headers, while address properties and `mail.dat
 retain first-occurrence semantics. `recovered=True` means a value was recovered,
 not that the original input was valid; ambiguous address candidates remain
 evidence rather than selected mailboxes, and valid neighbours remain available.
+A failure that is confined to one unit of the message does not stop the parse.
+When an unexpected exception is raised while reading one address header
+occurrence, one `Date` or `Resent-Date` occurrence, one `Received` header, one
+header value to decode or one MIME part, that unit is absent from the result, its
+neighbours are parsed as usual, and `ParserErrorDefect` is recorded in
+`mail.parser_error_defects`. An address header gives `[]`, the first `Date` gives
+`mail.date` of `None` and a `timezone` of 0, a `Received` header is kept as its
+raw text only, a header value is kept as written, and a MIME part gives no
+attachment and no text but keeps its entry in `mail.mime_tree`. Each entry has
+`reason` (`unexpected-parser-error`), `unit` (`address-header`, `date-header`,
+`received-header`, `header-decoding` or `mime-part`), `header`, `occurrence` and
+`part` (`None` when they do not apply), `raw` (the wire text, at most 1024
+characters, with `truncated` stating a cut), `recovered` (always `False`),
+`exception` (the class name) and `detail` (at most 200 characters). The traceback
+is logged. `MailParserError`, `RecursionError` and `MemoryError` are never turned
+into a defect. The entry is a parser bug, not a property of the message: file a
+public issue with the message.
 `CharsetDecodeDefect`, `MimeHeaderDefect`, `PayloadEncodingDefect` and collected
 standard-library defects
 have textual entries in `mail.defects`, without dedicated structured properties;
@@ -1221,7 +1238,16 @@ MailParserError: Base MailParser Exception
 \── MailParserReceivedParsingError: Raised when a received header cannot be parsed
 |
 \── MailParserRecursionError: Raised when a message is nested too deeply to parse or flatten
+|
+\── MailParserUnexpectedError: Raised when an unexpected exception escapes the parser on one message
 ```
+
+`MailParserUnexpectedError` names the class of the original exception and a
+bounded copy of its message; the original is its `__cause__` and the traceback is
+logged, never put in the text. Parsing, the computed properties (`mail`,
+`headers`, `mime_tree`, `message_as_string`, `attachments`, `received`, ...) and
+the dynamic header access raise it instead of a bare `KeyError`, `ValueError` or
+the like. It is a bug of the parser: file a public issue with the message.
 
 # Docker Deployment
 
