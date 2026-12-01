@@ -4,8 +4,10 @@ import json
 import time
 
 import pytest
+from work_budget import bounded_address_work, bounded_text_work
 
 import mailparser
+from mailparser import utils
 from mailparser.structure import render_structure
 
 HEADERS = (
@@ -198,31 +200,56 @@ def test_flaw_does_not_hide_a_decoding_failure():
     ]
 
 
+_UNITS = ["=?a?b?", " =?utf-8?b?QU JD?=", "x=?a?q?b?=y"]
+
+
+def _raw(unit, size):
+    """A message whose From and Subject are ``size`` chars of ``unit``."""
+    value = unit * (size // len(unit))
+    return f"From: {value} <a@example.com>\r\nSubject: {value}\r\n\r\n"
+
+
 def _elapsed(unit, size):
     """Time the parse of a From and a Subject made of ``unit`` repeats."""
-    value = unit * (size // len(unit))
-    raw = f"From: {value} <a@example.com>\r\nSubject: {value}\r\n\r\n"
+    raw = _raw(unit, size)
     start = time.perf_counter()
     mail = mailparser.parse_from_string(raw)
     assert mail.from_
     return time.perf_counter() - start
 
 
-@pytest.mark.parametrize(
-    "unit", ["=?a?b?", " =?utf-8?b?QU JD?=", "x=?a?q?b?=y"]
-)
+@pytest.mark.parametrize("unit", _UNITS)
 def test_detection_is_linear(unit):
     """Doubling the input costs about twice, never four times, the work.
 
     The two sizes take long enough for the ratio to stand above timer
     noise: a quadratic scan would make the second parse four times the
-    first.
+    first. Only the ratio is checked: the time one size takes depends
+    on the interpreter and on the coverage tracer, which multiplies the
+    cost of a per-character scan about five times in CI. The constant
+    is bounded by ``test_detection_work_is_bounded``.
     """
     _elapsed(unit, 10_000)
     half = _elapsed(unit, 500_000)
     full = _elapsed(unit, 1_000_000)
     assert full < 3 * half
-    assert full < 5
+
+
+@pytest.mark.parametrize("unit", _UNITS)
+def test_detection_work_is_bounded(unit):
+    """Both paths visit each character a bounded number of times.
+
+    The count does not depend on the interpreter or on the coverage
+    tracer, so it also catches a scan that stays linear but costs many
+    times more than the one measured.
+    """
+    raw = _raw(unit, 20_000)
+    names = ("_encoded_word_flaws", "_header_text_chunks")
+    with bounded_address_work(len(raw)):
+        with bounded_text_work(utils, names, len(raw), factor=16):
+            mail = mailparser.parse_from_string(raw)
+    assert mail.from_
+    assert not mail.parser_error_defects
 
 
 def _attachment(filename):

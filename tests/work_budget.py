@@ -20,6 +20,16 @@ class WorkBudget:
     def spend(self, amount=1):
         """Charge amount units, failing before excessive work continues."""
         self.used += amount
+        self.check()
+
+    def check(self):
+        """Fail when the counted work exceeds the limit.
+
+        The parser guards one unit at a time and records the error that
+        ``spend()`` raises inside it as a ``ParserErrorDefect``, so the
+        parse goes on; every bounding context calls this on exit, after
+        the parse, where nothing catches the failure.
+        """
         assert self.used <= self.limit, (
             f"work budget exceeded: {self.used} > {self.limit}"
         )
@@ -70,6 +80,7 @@ def bounded_text_work(module, names, size, factor=64):
                 patch.object(module, name, instrument(getattr(module, name)))
             )
         yield budget
+    budget.check()
     assert budget.used, "instrumented parsing path was not exercised"
 
 
@@ -106,6 +117,8 @@ def bounded_encoded_word_work(count, size):
     with patch.object(addresses, "_ENCODED_WORD", CountedPattern()):
         with patch.object(addresses, "decode_header", counted_decode):
             yield attempts, decoded
+    attempts.check()
+    decoded.check()
     assert attempts.used, "encoded-word matcher was not exercised"
 
 
