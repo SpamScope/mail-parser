@@ -242,8 +242,10 @@ Each entry of `mail.attachments` is a dict:
 | `content-id`, `charset`     | The declared `Content-ID` and charset.                                                                                                                                                                                                             |
 
 Write them to disk with `mail.write_attachments(base_path)`. It validates containment, rejects
-symlink destinations and deduplicates names within the batch (case-insensitively, because APFS,
-exFAT and SMB collapse `Invoice.pdf` and `invoice.pdf`). A single unusable attachment never costs
+symlink destinations and deduplicates names within the batch: case-insensitively, because APFS,
+exFAT and SMB collapse `Invoice.pdf` and `invoice.pdf`, and without their trailing dots and spaces,
+because Windows stores `evidence.pdf.` as `evidence.pdf`. The second of two such names gets a `_1`
+suffix on every system, so the name on disk can differ from the declared filename. A single unusable attachment never costs
 the rest of the batch: a name that cannot be sanitized, a payload that cannot be decoded or a failed
 write is logged and skipped. A containment failure raises `MailParserPathError` and stops the batch.
 

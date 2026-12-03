@@ -509,6 +509,15 @@ that its neighbours survive and no failure is silent. The guard adds no frame pe
 RFC violations. `EPILOGUE_DEFECTS` triggers special epilogue extraction to recover hidden payloads
 in malformed boundaries.
 
+**Names on disk**: `write_attachments()` gives every attachment of a batch a name of its own
+through `utils._deduplicate_filename()`, which compares names with `_name_on_disk_key()`: case
+folded and without trailing dots and spaces, on every system. Win32 drops those from the last
+component of a path, so `evidence.pdf.` followed by `evidence.pdf` was one file on Windows and the
+second attachment replaced the first with no error, log or defect. Never make the key depend on
+`os.name`: the output directory can be a share served by another system. Every name the function
+looks up or stores goes through that one key, the `_1` candidates included. The Windows job of the
+CI runs `tests/test_attachment_names_on_disk.py`, the only place where these names collide.
+
 **Outlook support**: `parse_from_file_msg()` prefers the optional `extract-msg`
 Python backend (`uv sync --extra outlook`). When unavailable, it falls back to
 the deprecated system `msgconvert` Perl tool (`libemail-outlook-message-perl`)

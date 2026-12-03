@@ -2904,15 +2904,38 @@ def _truncate_filename(filename):
     return _clamp_to_budget(root, budget) + extension
 
 
-def _deduplicate_filename(filename, used_filenames):
+def _name_on_disk_key(filename):
     """
-    Return a unique filename within one write_attachments() operation.
+    Return the key two names share when some filesystem stores them as
+    one file.
 
     Names are compared case-insensitively. ``os.path.normcase()`` is the
     identity on POSIX, so two attachments differing only in case were
     treated as distinct while APFS, exFAT and SMB collapse them onto one
-    file: the second attachment silently overwrote the first. Folding
-    always costs at most a ``_1`` suffix; not folding costs evidence.
+    file: the second attachment silently overwrote the first.
+
+    Trailing dots and spaces are ignored: Win32 drops them from the last
+    component of a path, so ``evidence.pdf.`` and ``evidence.pdf`` are
+    one file on Windows and on a share it serves, whatever system the
+    parser runs on.
+
+    Folding always costs at most a ``_1`` suffix; not folding costs
+    evidence.
+
+    Args:
+        filename (str): sanitized basename
+
+    Returns:
+        the folded name
+    """
+    return filename.casefold().rstrip(" .")
+
+
+def _deduplicate_filename(filename, used_filenames):
+    """
+    Return a unique filename within one write_attachments() operation.
+
+    Names are compared through ``_name_on_disk_key()``, on every system.
 
     Args:
         filename (str): sanitized basename
@@ -2938,16 +2961,16 @@ def _deduplicate_filename(filename, used_filenames):
     # sent. Long names differing only past the clamp share one candidate
     # namespace, so keying on the full name made each of them rescan the
     # whole occupied range: quadratic in the number of attachments.
-    key = (stem + extension).casefold()
+    key = _name_on_disk_key(stem + extension)
     suffix = used_filenames.get(key, 0)
     candidate = filename
 
-    while candidate.casefold() in used_filenames:
+    while _name_on_disk_key(candidate) in used_filenames:
         suffix += 1
         candidate = f"{stem}_{suffix}{extension}"
 
     used_filenames[key] = suffix
-    used_filenames.setdefault(candidate.casefold(), 0)
+    used_filenames.setdefault(_name_on_disk_key(candidate), 0)
     return candidate
 
 
