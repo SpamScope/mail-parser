@@ -279,6 +279,38 @@ def test_server_written_address_survives_helo_marker_rule(origin, expected):
     assert mail.received_header_defects == []
 
 
+@pytest.mark.parametrize(
+    "origin",
+    [
+        # a public argument must not be returned, a private one must not
+        # send the walk on to the forged hop
+        "evil.example (rdns(helo=8.8.8.8).example [1.2.3.4])",
+        "evil.example (rdns(helo=10.0.0.1).example [1.2.3.4])",
+        "evil.example (a(helo=8.8.8.8)b [IPv6:2600:3c01::1])",
+        "evil.example (rdns(HELO 8.8.8.8) [1.2.3.4])",
+    ],
+)
+def test_helo_marker_glued_in_first_token_excludes_its_argument(origin):
+    """The exclusion never starts after the marker it belongs to."""
+    header = f"from {origin} by mx.example; {DATE}"
+    older = f"from forged.example ([9.9.9.9]) by mx.example; {DATE}"
+
+    assert _mail(header, older).get_server_ipaddress("mx.example") is None
+
+
+def test_marker_hops_are_scanned_within_the_parse_budget():
+    """The ambiguity test of the parse costs a fixed number of passes."""
+    hop = f"from [1.2.3.4] (account a@b.example HELO x) by mx.example; {DATE}"
+    raw = "".join(f"Received: {hop}\r\n" for _ in range(400)) + "\r\nbody"
+
+    names = ("split_received", "helo_argument_spans")
+    with bounded_text_work(utils, names, len(raw)):
+        mail = mailparser.parse_from_string(raw)
+
+    assert len(mail.received) == 400
+    assert mail.received_header_defects == []
+
+
 def test_first_token_scan_of_marker_comments_is_linear():
     """One more pass per comment, whatever precedes its HELO marker."""
     origin = "[1.2.3.4] " + ("(" + "a" * 500 + " b HELO 8.8.8.8) ") * 200

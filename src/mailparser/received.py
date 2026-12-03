@@ -181,7 +181,9 @@ def helo_argument_spans(value, groups, markers=None):
             if markers is not None:
                 markers.append(index)
             if not first_token:
-                index = _first_token_end(value, start, end)
+                # Never past the marker: one glued inside the first token
+                # ("rdns(helo=x).example") keeps its argument excluded.
+                index = min(index, _first_token_end(value, start, end))
             spans.append((index, end))
             break
     return spans
