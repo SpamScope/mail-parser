@@ -123,10 +123,11 @@ def helo_argument_spans(value, groups):
     Neither a top-level hostname nor a domain literal introduces a marker.
 
     A marker that opens its comment excludes from itself to the end of
-    the comment. A later marker excludes from the end of the comment's
-    first token: RFC 5321 section 4.4 puts nothing of the client inside
-    the comment, so the vendor layouts decide, and in the ones that
-    record a HELO name there only the first token is the server's.
+    the comment. A later marker, one that opens a nested comment
+    included, excludes from the end of the comment's first token. RFC
+    5321 section 4.4 puts nothing of the client inside the comment, so
+    the vendor layouts decide, and in the ones that record a HELO name
+    there only the first token is the server's.
     Exim writes the connection address there (``([ip]:port helo=x)``);
     CommuniGate writes the word ``account`` and then the account of the
     sender, which is no more the server's finding than the HELO name
@@ -149,7 +150,8 @@ def helo_argument_spans(value, groups):
                 initial = False
                 continue
             if char == "(":
-                initial = True
+                # A nested comment opens no comment of the server: only
+                # the first token of the top-level one is its own.
                 continue
             if char in _FWS:
                 continue

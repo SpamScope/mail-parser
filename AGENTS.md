@@ -459,7 +459,8 @@ byte-identical to one the MTA wrote, and `EHLO [8.8.8.8]` is a form RFC 5321 §4
 - the **first token** is the HELO name, whatever its shape, and is never a candidate;
 - an explicit **HELO marker inside a comment group** (`(helo=x)`, `(account a@b HELO x)`) is
   located structurally by `received.helo_argument_spans()`; its argument and the remainder of that comment
-  are sender text and are excluded. A marker that does not open its comment excludes from the end of
+  are sender text and are excluded. A marker that does not open its top-level comment (one that opens a
+  nested comment opens nothing: `(account 8.8.8.8 (helo z) HELO y)`) excludes from the end of
   the comment's **first token**: Exim writes the connection address there (`([ip]:port helo=x)`),
   CommuniGate the word `account` followed by the sender's account, which returned `8.8.8.8` for
   `(account 8.8.8.8@evil.example HELO x)` while only the marker's tail was excluded. Do not test the

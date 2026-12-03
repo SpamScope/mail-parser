@@ -199,6 +199,10 @@ def test_helo_text_cannot_inject_ip_after_comment_keyword(helo):
         "a@b.example (8.8.8.8)",
         '"8.8.8.8 x"@evil.example',
         "a@b.example\t8.8.8.8",
+        # a marker that opens a nested comment opens none of the server
+        "8.8.8.8 (helo z)",
+        "8.8.8.8@evil.example (helo=z)",
+        "a@b.example (8.8.8.8) (HELO z)",
     ],
 )
 def test_account_before_helo_marker_cannot_supply_sender_ip(account):
