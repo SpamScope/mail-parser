@@ -107,12 +107,14 @@ def extract_envelope_address(value, *, marker=None, defects=None):
     return address
 
 
-def helo_argument_spans(value, groups):
+def helo_argument_spans(value, groups, markers=None):
     """Return sender-controlled HELO tails within ordered comment spans.
 
     Args:
         value (str): the from clause, excluding its keyword.
         groups (list): structural spans from the trace scanner.
+        markers (list): optional destination for the offset of the HELO
+            marker of each exclusion, in the same order.
 
     Returns:
         list: ordered (start, end) exclusions, at most one per comment.
@@ -176,6 +178,8 @@ def helo_argument_spans(value, groups):
                 argument == end or (first_token and value[argument] in "([")
             ):
                 continue
+            if markers is not None:
+                markers.append(index)
             if not first_token:
                 index = _first_token_end(value, start, end)
             spans.append((index, end))
