@@ -2183,7 +2183,9 @@ class MailParser:
           literal (``EHLO [8.8.8.8]``, the form RFC 5321 §4.1.3 requires of
           a client with no FQDN), so it is never a candidate.
         * **an explicit HELO argument** inside a comment — Exim's
-          ``(helo=x)``, CommuniGate's ``(account a@b HELO x)``.
+          ``(helo=x)``, CommuniGate's ``(account a@b HELO x)`` — together
+          with whatever follows the first token of that comment: the
+          account of the sender sits before the marker.
 
         Everything else was written by the receiving MTA, and a candidate
         must additionally sit inside a ``(``/``[`` group, which is where an
@@ -2217,7 +2219,8 @@ class MailParser:
         # A multi-word HELO can contain clause words and fake IPs. Once
         # comments remain intact, excluding only its first token would
         # promote the trailing sender text. Exclude through the enclosing
-        # group's end, while retaining a connection IP before the marker.
+        # group's end, while retaining the connection IP an MTA writes as
+        # the first token of that comment.
         helo_spans = helo_argument_spans(from_part, groups)
         first_token_end = len(from_part.split(" ", 1)[0])
 

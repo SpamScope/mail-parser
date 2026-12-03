@@ -459,7 +459,12 @@ byte-identical to one the MTA wrote, and `EHLO [8.8.8.8]` is a form RFC 5321 §4
 - the **first token** is the HELO name, whatever its shape, and is never a candidate;
 - an explicit **HELO marker inside a comment group** (`(helo=x)`, `(account a@b HELO x)`) is
   located structurally by `received.helo_argument_spans()`; its argument and the remainder of that comment
-  are sender text and are excluded;
+  are sender text and are excluded. A marker that does not open its comment excludes from the end of
+  the comment's **first token**: Exim writes the connection address there (`([ip]:port helo=x)`),
+  CommuniGate the word `account` followed by the sender's account, which returned `8.8.8.8` for
+  `(account 8.8.8.8@evil.example HELO x)` while only the marker's tail was excluded. Do not test the
+  shape of that text instead (`8.8.8.8` alone, `[8.8.8.8]@evil` and `ident=8.8.8.8` pass any lexical
+  check, and qmail's `(user@ip)` fails one);
 - a candidate must sit **inside a `(`/`[` group** (`utils.group_spans()`), which is what makes a
   clause truncated by a multi-word HELO fail closed — what it leaves behind is bare;
 - IPv4 and IPv6 matches are merged **positionally**, never family-first: choosing IPv4 first let

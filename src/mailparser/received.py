@@ -121,6 +121,16 @@ def helo_argument_spans(value, groups):
     followed by an MTA address group. Preserve that layout, while an
     equals sign explicitly marks an argument even when it is a literal.
     Neither a top-level hostname nor a domain literal introduces a marker.
+
+    A marker that opens its comment excludes from itself to the end of
+    the comment. A later marker excludes from the end of the comment's
+    first token: RFC 5321 section 4.4 puts nothing of the client inside
+    the comment, so the vendor layouts decide, and in the ones that
+    record a HELO name there only the first token is the server's.
+    Exim writes the connection address there (``([ip]:port helo=x)``);
+    CommuniGate writes the word ``account`` and then the account of the
+    sender, which is no more the server's finding than the HELO name
+    (``(account 8.8.8.8@evil.example HELO x)``).
     """
     spans = []
     for start, end in groups:
@@ -164,9 +174,30 @@ def helo_argument_spans(value, groups):
                 argument == end or (first_token and value[argument] in "([")
             ):
                 continue
+            if not first_token:
+                index = _first_token_end(value, start, end)
             spans.append((index, end))
             break
     return spans
+
+
+def _first_token_end(value, start, end):
+    """Return the offset that follows the first token of a comment.
+
+    Args:
+        value (str): the from clause, excluding its keyword.
+        start (int): offset of the first character of the comment.
+        end (int): offset that follows the last character of the comment.
+
+    Returns:
+        int: the offset of the white space that ends the first token, or
+        ``end`` when the comment holds a single token.
+    """
+    while start < end and value[start] in _FWS:
+        start += 1
+    while start < end and value[start] not in _FWS:
+        start += 1
+    return start
 
 
 def _clause_value(value):

@@ -6,7 +6,7 @@ import pytest
 from work_budget import bounded_text_work
 
 import mailparser
-from mailparser import utils
+from mailparser import received, utils
 from mailparser.utils import get_from_clause, parse_received
 
 DATE = "Thu, 01 Oct 2026 12:00:00 +0000"
@@ -185,6 +185,86 @@ def test_deep_comments_scan_without_recursion_or_backtracking():
 def test_helo_text_cannot_inject_ip_after_comment_keyword(helo):
     """Everything after a HELO marker in that comment is sender text."""
     header = f"from sender.example ([1.2.3.4] {helo}) by mx.example; {DATE}"
+    assert _mail(header).get_server_ipaddress("mx.example") == "1.2.3.4"
+
+
+@pytest.mark.parametrize(
+    "account",
+    [
+        "8.8.8.8@evil.example",
+        "8.8.8.8",
+        "[8.8.8.8]@evil.example",
+        "a@b.example 8.8.8.8",
+        "a@b.example [IPv6:2001:4860:4860::8888]",
+        "a@b.example (8.8.8.8)",
+        '"8.8.8.8 x"@evil.example',
+        "a@b.example\t8.8.8.8",
+    ],
+)
+def test_account_before_helo_marker_cannot_supply_sender_ip(account):
+    """Text between a comment's first token and its HELO marker is the
+    sender's: the connection address stays the one the server wrote."""
+    header = (
+        f"from [1.2.3.4] (account {account} HELO evil.example) "
+        f"by mx.example; {DATE}"
+    )
+    older = f"from forged.example ([9.9.9.9]) by mx.example; {DATE}"
+    mail = _mail(header, older)
+
+    assert mail.get_server_ipaddress("mx.example") == "1.2.3.4"
+    assert mail.received_header_defects == []
+    origin = f"[1.2.3.4] (account {account} HELO evil.example)"
+    assert mail.received[-1]["from"].split() == origin.split()
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "account 8.8.8.8@evil.example HELO x [1.2.3.4]",
+        "account a@b.example 8.8.8.8 HELO x",
+        "port=25 ident=8.8.8.8 helo=x",
+        "(account 8.8.8.8@evil.example HELO x) [1.2.3.4]",
+    ],
+)
+def test_sender_text_around_helo_marker_fails_closed(comment):
+    """With no address the server wrote, no address is attributed."""
+    header = f"from evil.example ({comment}) by mx.example; {DATE}"
+    older = f"from forged.example ([9.9.9.9]) by mx.example; {DATE}"
+
+    assert _mail(header, older).get_server_ipaddress("mx.example") is None
+
+
+@pytest.mark.parametrize(
+    ("origin", "expected"),
+    [
+        ("evil.example ([1.2.3.4]:45321 helo=[8.8.8.8])", "1.2.3.4"),
+        ("evil.example ([1.2.3.4] helo=x ident=8.8.8.8)", "1.2.3.4"),
+        ("evil.example ([1.2.3.4] ident=8.8.8.8 helo=x)", "1.2.3.4"),
+        ("evil.example (\t[1.2.3.4]\thelo=x)", "1.2.3.4"),
+        ("[1.2.3.4] (port=45321 helo=evil.example)", "1.2.3.4"),
+        ("[1.2.3.4] (account a@b.example HELO evil.example)", "1.2.3.4"),
+        ("unknown (HELO evil.example) (user@1.2.3.4)", "1.2.3.4"),
+        ("evil.example (rdns.example [1.2.3.4])", "1.2.3.4"),
+    ],
+)
+def test_server_written_address_survives_helo_marker_rule(origin, expected):
+    """The layouts that record a HELO name keep their connection address."""
+    header = f"from {origin} by mx.example; {DATE}"
+
+    assert _mail(header).get_server_ipaddress("mx.example") == expected
+
+
+def test_first_token_scan_of_marker_comments_is_linear():
+    """One more pass per comment, whatever precedes its HELO marker."""
+    origin = "[1.2.3.4] " + ("(" + "a" * 500 + " 8.8.8.8 HELO x) ") * 200
+    groups = utils.group_spans(origin)
+
+    with bounded_text_work(received, ("helo_argument_spans",), len(origin)):
+        spans = received.helo_argument_spans(origin, groups)
+
+    assert len(spans) == 200
+    assert all(origin[start] == " " for start, _ in spans)
+    header = f"from {origin}by mx.example; {DATE}"
     assert _mail(header).get_server_ipaddress("mx.example") == "1.2.3.4"
 
 
