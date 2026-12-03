@@ -284,7 +284,10 @@ def parse_stdin(args):
     log.debug("Start analysis by stdin mail")
     if args.outlook:
         raise MailParserOutlookError("You can't use stdin with msg Outlook")
-    return mailparser.parse_from_file_obj(sys.stdin)
+    # The octets, not ``sys.stdin``: the text layer decodes them with the
+    # locale of the process, refuses the ones that encoding does not
+    # allow and, on Windows, turns CRLF into LF.
+    return mailparser.parse_from_file_obj(sys.stdin.buffer)
 
 
 def print_json(document):

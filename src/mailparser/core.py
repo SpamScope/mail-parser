@@ -407,6 +407,37 @@ def _in_sorted_spans(position, spans):
     return index >= 0 and position < spans[index][1]
 
 
+# Octets asked of a binary file object at a time.
+_FEED_CHUNK = 8192
+
+
+def _message_from_octets(fp, chunk):
+    """
+    Build a message from a binary file object, a chunk at a time.
+
+    The octets are fed as they are read, so the message is never held
+    whole next to its parsed form, and invalid header octets and MIME
+    payload bytes are preserved: ``BytesParser.parse()`` would still
+    translate CR and LF through its text wrapper.
+
+    Only an empty read ends the stream. ``None``, which a non-blocking
+    stream gives when it has no data yet, is refused by ``feed()``
+    instead of ending the message early.
+
+    Args:
+        fp (file-like object): binary file object, read to its end
+        chunk (bytes): the octets already read from ``fp``
+
+    Returns:
+        the ``BytesMessage`` parsed from ``chunk`` and the rest of ``fp``
+    """
+    parser = BytesFeedParser(_factory=BytesMessage, policy=RECOVERING_POLICY)
+    while chunk != b"":
+        parser.feed(chunk)
+        chunk = fp.read(_FEED_CHUNK)
+    return parser.close()
+
+
 # Keys ``_make_mail()`` sets itself after walking the headers.  A sender can
 # name a header after any of them, so they are skipped while collecting
 # headers: otherwise ``mail["defects"]`` would hold a string from the wire
@@ -429,6 +460,10 @@ _RESERVED_MAIL_KEYS = frozenset(
 def parse_from_file_obj(fp):
     """
     Parsing email from a file-like object.
+
+    Open the file in binary mode: a text file object has already
+    decoded the octets of the message, see
+    ``MailParser.from_file_obj()``.
 
     Args:
         fp (file-like object): file-like object of raw email
@@ -574,8 +609,17 @@ class MailParser:
         Init a new object from a file-like object.
         Not for Outlook msg.
 
+        A binary file object gives the octets of the message, parsed as
+        ``from_file()`` parses them: a chunk at a time, with the result
+        ``from_bytes()`` gives. A text file object has already
+        decoded them with the encoding and the newline handling the
+        caller opened it with: what it gives is parsed as
+        ``from_string()`` parses it, and an 8-bit payload is no longer
+        the octets of the message.
+
         Args:
-            fp (file-like object): file-like object of raw email
+            fp (file-like object): file-like object of raw email, opened
+                in binary mode to keep the octets of the message
 
         Returns:
             Instance of MailParser
@@ -588,9 +632,11 @@ class MailParser:
             # and it's not seekable, you cannot seek in a TTY.
             pass
         finally:
-            s = fp.read()
+            first = fp.read(_FEED_CHUNK)
 
-        return cls.from_string(s)
+        if isinstance(first, str):
+            return cls.from_string(first + fp.read())
+        return cls._parse_guarded(lambda: _message_from_octets(fp, first))
 
     @classmethod
     def from_file(cls, fp, is_outlook=False):
@@ -608,16 +654,8 @@ class MailParser:
 
         def _build():
             try:
-                # Preserve invalid header octets and MIME payload bytes;
-                # BytesParser.parse() would still translate CR/LF through
-                # its text wrapper. Feed bytes directly in bounded chunks.
                 with open(fp, "rb") as f:
-                    parser = BytesFeedParser(
-                        _factory=BytesMessage, policy=RECOVERING_POLICY
-                    )
-                    while chunk := f.read(8192):
-                        parser.feed(chunk)
-                    return parser.close()
+                    return _message_from_octets(f, f.read(_FEED_CHUNK))
             finally:
                 # ``fp`` is a temp file produced by the Outlook conversion;
                 # remove it even if parsing raises, so failures do not leak
