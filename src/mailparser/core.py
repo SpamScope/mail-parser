@@ -430,6 +430,10 @@ def parse_from_file_obj(fp):
     """
     Parsing email from a file-like object.
 
+    Open the file in binary mode: a text file object has already
+    decoded the octets of the message, see
+    ``MailParser.from_file_obj()``.
+
     Args:
         fp (file-like object): file-like object of raw email
 
@@ -574,8 +578,16 @@ class MailParser:
         Init a new object from a file-like object.
         Not for Outlook msg.
 
+        A binary file object gives the octets of the message, parsed as
+        ``from_bytes()`` parses them. A text file object has already
+        decoded them with the encoding and the newline handling the
+        caller opened it with: what it gives is parsed as
+        ``from_string()`` parses it, and an 8-bit payload is no longer
+        the octets of the message.
+
         Args:
-            fp (file-like object): file-like object of raw email
+            fp (file-like object): file-like object of raw email, opened
+                in binary mode to keep the octets of the message
 
         Returns:
             Instance of MailParser
@@ -590,7 +602,9 @@ class MailParser:
         finally:
             s = fp.read()
 
-        return cls.from_string(s)
+        if isinstance(s, str):
+            return cls.from_string(s)
+        return cls.from_bytes(s)
 
     @classmethod
     def from_file(cls, fp, is_outlook=False):

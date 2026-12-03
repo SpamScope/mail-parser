@@ -156,7 +156,7 @@ import mailparser
 
 mail = mailparser.parse_from_bytes(byte_mail)  # bytes
 mail = mailparser.parse_from_file(f)  # file path, read as bytes
-mail = mailparser.parse_from_file_obj(fp)  # file object
+mail = mailparser.parse_from_file_obj(fp)  # file object, opened in binary mode
 mail = mailparser.parse_from_string(raw_mail)  # text already decoded by the caller
 mail = mailparser.parse_from_file_msg(outlook_mail)  # Outlook .msg
 mail = mailparser.MailParser(message)  # an email.message.Message the caller parsed
@@ -169,6 +169,11 @@ mail = mailparser.MailParser(message)  # an email.message.Message the caller par
   `surrogateescape` code points (`\udcff` is the byte `FF`).
 - **Strings are text.** `parse_from_string()` accepts text the caller decoded. It may hold lone
   surrogates, which are reported as evidence rather than failing the parse.
+- **A file object is what it was opened as.** `parse_from_file_obj()` reads a binary file object
+  (`open(path, "rb")`, `sys.stdin.buffer`) as bytes. A text file object has already decoded the
+  message, so it is read as a string: an 8-bit attachment is then no longer the octets of the
+  message, its hash differs, and `PayloadEncodingDefect` reports it. The command line reads
+  `--stdin` as bytes.
 - **A caller's message is never changed.** `MailParser(message)` reads a message parsed with the
   `email` package under any policy; `message_as_string` and the attached containers are flattened
   through a copy. One limit lies in the `email` package itself: with the default `compat32`

@@ -288,12 +288,12 @@ class TestMain:
         from mailparser.__main__ import parse_stdin
 
         test_content = (
-            "From: test@example.com\nSubject: Test from stdin\n\nBody"
+            b"From: test@example.com\nSubject: Test from stdin\n\nBody"
         )
 
         args = parser.parse_args(["--stdin"])
 
-        with patch("sys.stdin", io.StringIO(test_content)):
+        with patch("sys.stdin", io.TextIOWrapper(io.BytesIO(test_content))):
             result = parse_stdin(args)
             assert result is not None
             assert result.subject == "Test from stdin"
@@ -385,10 +385,10 @@ class TestMain:
 
         from mailparser.__main__ import get_parser
 
-        test_content = "From: test@example.com\nSubject: Stdin Test\n\nBody"
+        test_content = b"From: test@example.com\nSubject: Stdin Test\n\nBody"
         args = parser.parse_args(["--stdin"])
 
-        with patch("sys.stdin", io.StringIO(test_content)):
+        with patch("sys.stdin", io.TextIOWrapper(io.BytesIO(test_content))):
             result = get_parser(args)
             assert result is not None
             assert result.subject == "Stdin Test"

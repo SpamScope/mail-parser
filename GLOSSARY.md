@@ -55,6 +55,7 @@ _Avoid_: Bug, vulnerability
 
 **Parser vulnerability**:
 A flaw in the library that lets attacker-controlled message content crash,
-exhaust, mislead or escape the parser, including output that diverges from
-the original evidence.
+exhaust, mislead or escape the parser. Output that diverges from the original
+evidence is one only when no diagnostic reports the divergence and it conceals
+content the recipient receives.
 _Avoid_: Defect, security bug
