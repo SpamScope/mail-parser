@@ -407,10 +407,6 @@ def _in_sorted_spans(position, spans):
     return index >= 0 and position < spans[index][1]
 
 
-# Keys ``_make_mail()`` sets itself after walking the headers.  A sender can
-# name a header after any of them, so they are skipped while collecting
-# headers: otherwise ``mail["defects"]`` would hold a string from the wire
-# instead of the list of parsed defects.
 # Octets asked of a binary file object at a time.
 _FEED_CHUNK = 8192
 
@@ -442,6 +438,10 @@ def _message_from_octets(fp, chunk):
     return parser.close()
 
 
+# Keys ``_make_mail()`` sets itself after walking the headers.  A sender can
+# name a header after any of them, so they are skipped while collecting
+# headers: otherwise ``mail["defects"]`` would hold a string from the wire
+# instead of the list of parsed defects.
 _RESERVED_MAIL_KEYS = frozenset(
     {
         "defects",
