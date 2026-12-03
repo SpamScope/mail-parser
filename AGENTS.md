@@ -514,8 +514,12 @@ Python backend (`uv sync --extra outlook`). When unavailable, it falls back to
 the deprecated system `msgconvert` Perl tool (`libemail-outlook-message-perl`)
 to convert `.msg` → `.eml`, then parses normally.
 
-**File objects and standard input**: `from_file_obj()` parses what `read()` returns, bytes through
-`from_bytes()` and a str through `from_string()`. The command line passes `sys.stdin.buffer`, never
+**File objects and standard input**: `from_file_obj()` parses what `read()` returns: a str through
+`from_string()`, bytes through `_message_from_octets()`, the loop `from_file()` uses, which feeds
+the parser 8192 octets at a time so the message is never held whole next to its parsed form (a
+20 MB message with an 8bit attachment peaked at 304 MB read whole, 176 MB in chunks). Only an empty
+read ends that loop: `None` from a non-blocking stream fails in `feed()` instead of ending the
+message early. The command line passes `sys.stdin.buffer`, never
 `sys.stdin`: the text layer decodes with the locale of the process, so an 8bit attachment got
 another hash and a `PayloadEncodingDefect` a conforming message does not deserve, octets the
 encoding does not allow ended the run with `UnicodeDecodeError`, and on Windows CRLF becomes LF

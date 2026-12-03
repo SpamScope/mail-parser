@@ -12,7 +12,10 @@ from pathlib import Path
 import pytest
 
 import mailparser
-from mailparser.exceptions import MailParserRecursionError
+from mailparser.exceptions import (
+    MailParserRecursionError,
+    MailParserUnexpectedError,
+)
 
 _HEADERS = (
     b"Date: Thu, 01 Oct 2026 12:00:00 +0000\r\n"
@@ -305,6 +308,76 @@ def test_text_file_object_reports_the_decoded_payload():
     assert parsed.mail_json == reference.mail_json
     assert base64.b64decode(parsed.attachments[0]["payload"]) == b"caf\xe9"
     assert "PayloadEncodingDefect" in parsed.defects_categories
+
+
+class _Recording:
+    """A binary stream that records the size asked of each read."""
+
+    def __init__(self, raw):
+        self._stream = io.BytesIO(raw)
+        self.sizes = []
+
+    def seek(self, offset):
+        return self._stream.seek(offset)
+
+    def read(self, size=-1):
+        self.sizes.append(size)
+        return self._stream.read(size)
+
+
+class _Starved:
+    """A non-blocking stream: ``None`` once its first octets are read."""
+
+    def __init__(self, raw, available):
+        self._stream = io.BytesIO(raw[:available])
+
+    def seek(self, offset):
+        return self._stream.seek(offset)
+
+    def read(self, size=-1):
+        return self._stream.read(size) or None
+
+
+@pytest.mark.parametrize("offset", range(-3, 4))
+def test_binary_file_object_line_break_across_chunks(offset):
+    """A CRLF split between two reads is the CRLF of the message."""
+    filler = b"x" * (8192 + offset - len(_OCTET_ATTACHMENT) - 1)
+    raw = _OCTET_ATTACHMENT + filler + b"\r\ncaf\xc3\xa9\r\nline"
+
+    parsed = mailparser.parse_from_file_obj(io.BytesIO(raw))
+
+    assert parsed.mail_json == mailparser.parse_from_bytes(raw).mail_json
+    assert (
+        base64.b64decode(parsed.attachments[0]["payload"])
+        == raw[len(_OCTET_ATTACHMENT) :]
+    )
+
+
+def test_binary_file_object_is_never_read_whole():
+    """The message is fed a chunk at a time, as a file path is."""
+    stream = _Recording(_OCTET_ATTACHMENT + b"\xe9" * 100_000)
+
+    mailparser.parse_from_file_obj(stream)
+
+    assert set(stream.sizes) == {8192}
+
+
+@pytest.mark.parametrize("available", [0, 8192])
+def test_binary_file_object_without_data_is_refused(available):
+    """A read that gives None is no end of the message."""
+    stream = _Starved(_OCTET_ATTACHMENT + b"x" * 20_000, available)
+
+    with pytest.raises(MailParserUnexpectedError):
+        mailparser.parse_from_file_obj(stream)
+
+
+def test_text_file_object_longer_than_a_chunk():
+    """The text after the first read is part of the message."""
+    text = (_OCTET_ATTACHMENT + b"line\r\n" * 4000).decode("ascii")
+
+    parsed = mailparser.parse_from_file_obj(io.StringIO(text, newline=""))
+
+    assert parsed.mail_json == mailparser.parse_from_string(text).mail_json
 
 
 @pytest.mark.parametrize("payload", _OCTET_PAYLOADS)
