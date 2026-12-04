@@ -8,9 +8,13 @@ from mailparser.exceptions import MailParserReceivedParsingError
 _KEYWORD = re.compile(
     r"(from|by|via|with|id|for|envelope-from|envelope-sender)"
     r"(?=[ \t\r\n])",
-    re.I,
+    # ASCII: without it "wıth" (U+0131) is a keyword, for a str only.
+    re.I | re.A,
 )
 _FWS = " \t\r\n"
+# Words a server writes before the name the client gave: qmail and
+# CommuniGate write HELO, Yahoo EHLO, whichever command the client sent.
+_HELO_MARKERS = ("helo", "ehlo", "ehelo")
 _ENVELOPE_MARKERS = {
     name: re.compile(re.escape(name) + r"\s+<", re.I | re.ASCII)
     for name in ("envelope-from", "envelope-sender")
@@ -107,14 +111,15 @@ def extract_envelope_address(value, *, marker=None, defects=None):
     return address
 
 
-def helo_argument_spans(value, groups, markers=None):
+def helo_argument_spans(value, groups, arguments=None):
     """Return sender-controlled HELO tails within ordered comment spans.
 
     Args:
         value (str): the from clause, excluding its keyword.
         groups (list): structural spans from the trace scanner.
-        markers (list): optional destination for the offset of the HELO
-            marker of each exclusion, in the same order.
+        arguments (list): optional destination for the (start, end) of
+            the HELO argument of each exclusion, in the same order: the
+            one token after the marker, empty when a comment follows it.
 
     Returns:
         list: ordered (start, end) exclusions, at most one per comment.
@@ -122,7 +127,13 @@ def helo_argument_spans(value, groups, markers=None):
     A comment's first token can be a hostname literally named ``helo``
     followed by an MTA address group. Preserve that layout, while an
     equals sign explicitly marks an argument even when it is a literal.
+    The same holds for the first token of a nested comment: a comment
+    the sender left open before the one the server writes makes that
+    one a nested comment, and a reverse name ``helo`` would turn the
+    address of the server into a HELO argument.
     Neither a top-level hostname nor a domain literal introduces a marker.
+    The argument may be empty: qmail writes ``(HELO )`` for a client
+    that gave no name.
 
     A marker that opens its comment excludes from itself to the end of
     the comment. A later marker, one that opens a nested comment
@@ -140,29 +151,32 @@ def helo_argument_spans(value, groups, markers=None):
         if value[start - 1] != "(":
             continue
         initial = True
+        opens = True
         escaped = False
         for index in range(start, end):
             char = value[index]
             if escaped:
                 escaped = False
-                initial = False
+                initial = opens = False
                 continue
             if char == "\\":
                 escaped = True
-                initial = False
+                initial = opens = False
                 continue
             if char == "(":
                 # A nested comment opens no comment of the server: only
                 # the first token of the top-level one is its own.
+                opens = True
                 continue
             if char in _FWS:
                 continue
             first_token = initial
-            initial = False
+            opens_comment = opens
+            initial = opens = False
             if index > start and value[index - 1] not in _FWS + "(":
                 continue
             width = 5 if value[index : index + 5].lower() == "ehelo" else 4
-            if value[index : index + width].lower() not in ("helo", "ehelo"):
+            if value[index : index + width].lower() not in _HELO_MARKERS:
                 continue
             argument = index + width
             if argument >= end or value[argument] not in _FWS + "=":
@@ -174,12 +188,15 @@ def helo_argument_spans(value, groups, markers=None):
                 argument += 1
                 while argument < end and value[argument] in _FWS:
                     argument += 1
-            if not explicit and (
-                argument == end or (first_token and value[argument] in "([")
+            if (
+                not explicit
+                and opens_comment
+                and argument < end
+                and value[argument] in "(["
             ):
                 continue
-            if markers is not None:
-                markers.append(index)
+            if arguments is not None:
+                arguments.append(_argument_token(value, argument, end))
             if not first_token:
                 # Never past the marker: one glued inside the first token
                 # ("rdns(helo=x).example") keeps its argument excluded.
@@ -187,6 +204,27 @@ def helo_argument_spans(value, groups, markers=None):
             spans.append((index, end))
             break
     return spans
+
+
+def _argument_token(value, start, end):
+    """Return the span of the one token a HELO marker introduces.
+
+    Args:
+        value (str): the from clause, excluding its keyword.
+        start (int): offset that follows the marker and its white space.
+        end (int): offset that follows the last character of the comment.
+
+    Returns:
+        tuple: (start, stop). A HELO argument is one word (RFC 5321
+        section 4.1.1.1); a comment in its place is no argument, so the
+        text a server writes after a marker the sender left open is
+        never taken for one.
+    """
+    stop = start
+    if start < end and value[start] != "(":
+        while stop < end and value[stop] not in _FWS:
+            stop += 1
+    return start, stop
 
 
 def _first_token_end(value, start, end):
@@ -260,6 +298,7 @@ def split_received(value, *, defects=None, groups=None):
     separators = []
     group_start = 0
     sendgrid = None
+    content_end = len(value.rstrip(_FWS))
     for index, char in enumerate(value):
         if escaped:
             escaped = False
@@ -318,7 +357,12 @@ def split_received(value, *, defects=None, groups=None):
                     ].lower().startswith("cipher"):
                         boundaries.append((index, match.end(), keyword))
                 elif char.isdigit() and sendgrid is None:
+                    # A date ends the header. One in the middle would
+                    # cut the clauses after it off: sender text before
+                    # the address the server found, in a HELO name.
                     sendgrid = _SENDGRID_DATE_RE.match(value, index)
+                    if sendgrid and sendgrid.end() != content_end:
+                        sendgrid = None
 
     if (comment or literal) and groups is not None:
         groups.append((group_start, len(value)))

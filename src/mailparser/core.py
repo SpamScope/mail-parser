@@ -2133,11 +2133,13 @@ class MailParser:
             return
 
         for i in self._header_index.get("received", []):
-            i = ported_string(i)
-            if trust not in i:
+            if trust not in ported_string(i):
                 continue
 
             log.debug(f"Trust string {trust!r} is in {i!r}")
+            # The text as stored, which the parse reads too: NFC joins
+            # "=" or ">" with a combining mark into another character,
+            # and the clause would be split in two ways.
             candidates = self._sender_ip_candidates(i)
             if not candidates:
                 # Nothing to read on an authoritative hop: stop, never fall
@@ -2145,9 +2147,16 @@ class MailParser:
                 log.debug("Trusted hop names no sender IP, stopping")
                 return None
 
-            ip_str = self._public_ip(candidates)
-            if ip_str:
-                return ip_str
+            try:
+                ip = ipaddress.ip_address(candidates[-1])
+            except ValueError:
+                # No address either ("01.2.3.4"): only a private one
+                # marks an internal relay.
+                log.debug("Trusted hop names no valid sender IP, stopping")
+                return None
+            if not ip.is_private:
+                log.debug(f"Found sender IP {candidates[-1]!r}")
+                return candidates[-1]
             # Private IP: an internal relay, keep following the chain.
 
     def _sender_ip_candidates(self, received_header):
