@@ -451,26 +451,102 @@ headers only while a hop names a *private* IP (an internal relay); a hop naming 
 search with `None`. Never resume the walk on that case — older `Received` headers are written by
 the sender, so "extraction failed" would become "returns the sender's chosen IP".
 
-Candidate addresses come only from the `from` clause (`utils.get_from_clause()`, which ends at the
-next top-level RFC 5321 keyword). Inside it, `_sender_ip_candidates()` applies one positional rule, because
-**text cannot be classified by what it looks like** — a closed `[...]` pair the sender wrote is
-byte-identical to one the MTA wrote, and `EHLO [8.8.8.8]` is a form RFC 5321 §4.1.3 requires:
+The threat that shapes every rule below: a server that records a HELO name of several words as it
+is. The sender then writes comments, quoted strings and clause keywords into the header, in front
+of the text the server writes next (`(rdns [ip]) by mx ...`), and later fields of the sender (the
+recipient, the authenticated user) can close what the name opened. **Text cannot be classified by
+what it looks like** — a closed `[...]` pair the sender wrote is byte-identical to one the MTA
+wrote, and `EHLO [8.8.8.8]` is a form RFC 5321 §4.1.3 requires. So the rules ask where an address
+stands, count the addresses, and return none when two readings exist: do not choose one, and record
+`ambiguous-sender-address` for the hop at parse time, trusted or not.
+
+Which clause is read (`utils.clause_sender_addresses()`):
+
+- only the `from` clause, and only when `by` follows it and comes once among the top-level clauses,
+  the order of RFC 5321 section 4.4. `from x ([8.8.8.8]) by z (rdns [ip]) by mx` ended the clause
+  inside the name, before the comment of the server, and returned `8.8.8.8`; with `via`, `with`,
+  `id` or `for` the same. Test "the next clause is `by`" and "one `by`", not "one `from`": IBM
+  writes `for <x> from <y>`;
+- the `by` clause must not hold the word `by` again inside a comment or a quoted string
+  (`_BY_WORD_RE`): one opened after the sender's `by` and closed by a later field hides the `by` of
+  the server. The clauses after it are not searched: Exim writes the envelope sender there, and
+  `<"x by q"@evil.example>` would let every sender take the address away from a hop that is in
+  order. Known residual: a name with two keywords (`... by mx with q (`) whose comment a later
+  field closes, on a server that writes both as they are.
+
+What is read inside it (`utils.from_clause_addresses()`):
 
 - the **first token** is the HELO name, whatever its shape, and is never a candidate;
-- an explicit **HELO marker inside a comment group** (`(helo=x)`, `(account a@b HELO x)`) is
-  located structurally by `received.helo_argument_spans()`; its argument and the remainder of that comment
-  are sender text and are excluded;
-- a candidate must sit **inside a `(`/`[` group** (`utils.group_spans()`), which is what makes a
-  clause truncated by a multi-word HELO fail closed — what it leaves behind is bare;
+- **every other address of the clause is a candidate, wherever it stands**: in a comment, in a
+  quoted string, bare. Asking for an address "inside a group" dropped the address of the server
+  when a quote opened in the name ran over its comment, and kept the sender's;
+- the clause must name **one address**, however many times (`_address_key()` compares the parsed
+  addresses): two different candidates make it ambiguous. A server writes sender text after its
+  finding (Postfix `(Authenticated sender: x)` and `(Client CN "x")`, Courier `(AUTH: LOGIN x)`,
+  Exim `ident=x`) and before it (a multi-word HELO, a reverse name, an ident user), so neither "the
+  last" nor "the first group" is the server's: the last returned `8.8.8.8` for
+  `(rdns [ip]) (Authenticated sender: 8.8.8.8)`, the first would for `evil (8.8.8.8) (unknown [ip])`.
+  `(HELO [192.168.1.2]) (ip)` is ambiguous for the same reason: a HELO word before a literal is a
+  marker or a host named so;
+- inside a **comment with a HELO marker** (`(helo=x)`, `(account a@b HELO x)`, found structurally
+  by `received.helo_argument_spans()`; the words are `helo`, `ehlo` and `ehelo`) two things are
+  read. The **argument** is the one word after the marker (`_argument_token()`; empty for
+  `(HELO )`, which qmail writes, and when a comment stands in its place): an address in it is the
+  name the sender gave and is left out. The **first token** of a comment whose marker comes later
+  is a candidate: Exim writes the connection address there (`([ip]:port helo=x)`). An address
+  anywhere else in that comment makes the clause ambiguous. Between the first token and the marker
+  CommuniGate writes the account of the sender (`(account 8.8.8.8@evil.example HELO x)` returned
+  `8.8.8.8`) and a server that wrote `(rdns [ip] helo=x)` would put its finding. After the argument
+  Exim writes the ident reply, and a marker the sender left open (`(helo=y` at the end of a HELO
+  name) is followed by the comment of the server itself. A marker that opens a nested comment
+  opens nothing of the server's (`(account 8.8.8.8 (helo z) HELO y)`), and one glued inside the
+  first token keeps its argument left out (`rdns(helo=8.8.8.8).example`). A marker word followed
+  by a group, without `=`, is a host of that name where it opens a comment, the top-level one or
+  a nested one: with a comment left open by the sender, `(y (helo [ip]) ...`, the reverse name
+  `helo` turned the address of the server into an argument. Do not test the shape
+  of the text instead (`8.8.8.8` alone, `[8.8.8.8]@evil` and `ident=8.8.8.8` pass any lexical
+  check, and qmail's `(user@ip)` fails one);
+- an address **inside a longer name** is no candidate (`_is_address_token()`: a match touched by an
+  ASCII letter, digit, `.`, `-` or `_`; `:` too for IPv6). Reverse names hold addresses, often
+  reversed (`static.4.3.2.1.clients.example [1.2.3.4]`), and would make most such hops ambiguous.
+  This is the one lexical test, and it only tells a name from an address written on its own, never
+  the server from the sender. Keep the characters ASCII: the attribution reads the header index and
+  the parse reads the stored text, and an octet outside ASCII is a letter in one and U+FFFD or an
+  escape in the other. `REGXIP` uses `[0-9]` for the same reason and because `\d` matches the digits
+  of every script;
 - IPv4 and IPv6 matches are merged **positionally**, never family-first: choosing IPv4 first let
   one private literal at EHLO suppress the IPv6 scan and hide the real sender.
 
 Use ordered span lookup for IP candidates: rescanning all comment groups for
 each candidate makes attribution quadratic on attacker-chosen trace fields.
 
-Only concession: `from [ip] (helo=x)` (Exim/CommuniGate), accepted when there is no other
-candidate and the marker is in a group. Keep marker recognition inside the structural scanner; do not reintroduce regex
-lookbehind patches for each new HELO layout.
+Only concession: `from [ip] (helo=x)` (Exim/CommuniGate), where the first token is the address the
+server found. It is accepted when there is no other candidate, the first token is a literal, `[ip]`
+or `[ip]:port` (`_is_literal_token()`), and the clause is that layout and nothing more
+(`_is_token_and_comment()`: the token, one comment with no comment inside, nothing else). A bare
+address there is a name: qmail writes the reverse name of the client first and `(ident@ip)` last,
+and an ident reply `helo=x` returned the name for `from 8.8.8.8 (HELO x) (helo=x@1.2.3.4)` and sent
+the walk on for `from 10.0.0.1 ...`. The residual is a sender who greets as `[8.8.8.8] (helo=x)`
+on a server that records it as it is and writes no address of its own. For the same reason
+`split_received()` reads a SendGrid date (no `;`) only where it ends the header: one in the middle
+of a HELO name cut the clauses after it off. Keep marker recognition inside the structural scanner;
+do not reintroduce regex lookbehind patches for each new HELO layout.
+
+The parse and the attribution read the same clauses the same way: `parse_received()` gives the
+clauses it split to `clause_sender_addresses()` for every hop (no pre-filter on the text: any
+clause can be ambiguous), and `get_server_ipaddress()` gives it the header as stored. Only the
+trust string is compared with the NFC text, never the structure: NFC joins `=` or `>` with U+0338
+into another character, and `helo=` stopped being a marker for the attribution alone. A candidate
+that `ipaddress` refuses (`01.2.3.4`) ends the walk like a missing one; only a private address is
+an internal relay. The words the scanner knows are ASCII: `received._KEYWORD`,
+`const._IPV6_TAG_RE` and `const._SENDGRID_DATE_RE` use `re.ASCII`, or `wıth` and `ıPv6:` (U+0131)
+are a keyword and the tag for a str and not for the same octets, which the header index holds as
+U+FFFD.
+
+The clause is scanned with `const.IPV4_TOKEN_RE` and `IPV6_TOKEN_RE`, the two address patterns
+behind a lookbehind for a name character: the plain `REGXIP6` tries every offset of
+`ffff:ffff:ffff:` (0.5 s per megabyte) for matches the name test drops, and the scan runs on every
+hop of every parse. The `IPv6:` tag is blanked with `/`, no space and no name character.
 
 **Unexpected-exception nets**: two nets keep an unexpected exception from leaving the documented
 hierarchy (CWE-248). The outer net turns any `Exception` that is not a `MailParserError` into
@@ -509,10 +585,69 @@ that its neighbours survive and no failure is silent. The guard adds no frame pe
 RFC violations. `EPILOGUE_DEFECTS` triggers special epilogue extraction to recover hidden payloads
 in malformed boundaries.
 
+**Names on disk**: `write_attachments()` gives every attachment of a batch a name of its own
+through `utils._deduplicate_filename()`, which compares names with `_name_on_disk_key()`: case
+folded, in one normalization form (`NFD` of the case fold of `NFD`), without format characters
+(category `Cf`) and without trailing dots and spaces, on every system. Win32 drops those from the last
+component of a path, so `evidence.pdf.` followed by `evidence.pdf` was one file on Windows and the
+second attachment replaced the first with no error, log or defect. Never make the key depend on
+`os.name`: the output directory can be a share served by another system. Every name the function
+looks up or stores goes through that one key, the `_1` candidates included. The Windows job of the
+CI runs `tests/test_attachment_names_on_disk.py`, the only place where these names collide.
+
+The key cannot hold every rule of every filesystem, so `_BatchNames.free()` also asks the
+filesystem: one `os.stat()` per candidate, and a candidate that is a file written in this batch (the
+set of `(st_dev, st_ino)` it keeps) or no regular file gives way to the next. Measured on
+`windows-latest`: `a.txt::$DATA` and the short alias `EVIDEN~1.PDF` replaced the file written
+before them, and a write to `NUL` was lost (`CON`, `AUX`, `COM1` are regular files in a directory
+there; an older Windows that makes them devices is covered by the same test). A regular file the
+batch did not write is the output of an earlier run and is replaced: do not turn the lookup into
+"exists". Take both identities from `os.stat()` of the path, never one from `os.fstat()`.
+
+The lookup is the second line, never the first: a rule the key does not hold makes every spelling
+of one name start its own row of `_1` candidates and walk on disk the names the others took. APFS
+reads both normalization forms as one name, HFS+ ignores format characters and reads the old
+Georgian capitals as the modern letters (`_HFS_GEORGIAN`, the one class a scan of U+0021..U+2FFFF
+found beside those), so with a key of
+case and trailing dots alone 1000 spellings of an eleven-letter name cost 503 500 lookups, and past
+a limit of attempts the sender chose which attachment was skipped. Put a new rule in the key when a
+filesystem is found to have one. The lookups that find a name taken have one allowance for the
+batch (two per attachment and `_SPARE_LOOKUPS`), so that a rule nobody knows yet costs the
+attachments it hits, logged, and a linear number of lookups.
+
+Two rules are applied at write time by `_disk_filename()`, used by `write_attachments()` and
+`write_sample()`, and never by `_safe_attachment_filename()`: that one is the `safe_filename` of
+the parsed mail, which must be the same on every system. Every candidate `free()` hands out must be
+a name `_disk_filename()` leaves as it is, or `write_sample()` writes another file than the one
+looked up and recorded: `..tar.gz` split into a root of one dot gave `._1.tar.gz`, written as
+`_._1.tar.gz` and then replaced by an attachment of that name. `free()` refuses such a candidate,
+and a test walks the candidates of generated names.
+
+- On Win32 only (`utils._WIN32`), `< > : " | ? *` and control characters are written as `_`. The
+  lookup cannot see a stream that does not exist yet (`a.txt` then `a.txt:s` hid the second payload
+  inside the first file, and `a.txt` after `a.txt:s` deleted the stream). This rule may depend on
+  `os.name`, unlike the key: the Win32 path parser reads the colon, not the filesystem, and a POSIX
+  system stores it as a character of the name.
+- No name starts with `._`, on any system: it gets a `_` in front. On a volume without extended
+  attributes (FAT, exFAT, some shares) macOS keeps those of `a.txt` in an AppleDouble file
+  `._a.txt` and writes it when `a.txt` is written, so an attachment `._a.txt` was replaced (measured
+  on a FAT image), or set the attributes of the other.
+
 **Outlook support**: `parse_from_file_msg()` prefers the optional `extract-msg`
 Python backend (`uv sync --extra outlook`). When unavailable, it falls back to
 the deprecated system `msgconvert` Perl tool (`libemail-outlook-message-perl`)
 to convert `.msg` → `.eml`, then parses normally.
+
+**File objects and standard input**: `from_file_obj()` parses what `read()` returns: a str through
+`from_string()`, bytes through `_message_from_octets()`, the loop `from_file()` uses, which feeds
+the parser 8192 octets at a time so the message is never held whole next to its parsed form (a
+20 MB message with an 8bit attachment peaked at 304 MB read whole, 176 MB in chunks). Only an empty
+read ends that loop: `None` from a non-blocking stream fails in `feed()` instead of ending the
+message early. The command line passes `sys.stdin.buffer`, never
+`sys.stdin`: the text layer decodes with the locale of the process, so an 8bit attachment got
+another hash and a `PayloadEncodingDefect` a conforming message does not deserve, octets the
+encoding does not allow ended the run with `UnicodeDecodeError`, and on Windows CRLF becomes LF
+with no defect at all.
 
 **Partial vs full mail**: `_make_mail(complete=True)` includes all headers found in the message;
 `complete=False` restricts to `const.ADDRESSES_HEADERS | const.OTHERS_PARTS` (the "main" headers).
@@ -570,13 +705,16 @@ git checkout develop && git pull origin develop
 git flow release start x.y.z
 # set __version__ = "x.y.z" in src/mailparser/version.py
 git commit -am "bump: update version to x.y.z"
-git flow release finish -m "Release x.y.z" x.y.z
+GIT_MERGE_AUTOEDIT=no git flow release finish -n x.y.z
+git tag -a x.y.z -m "Release x.y.z" master
 git push origin develop master x.y.z
 gh release create x.y.z --title x.y.z --generate-notes
 ```
 
-`git flow release finish` merges the release branch into `master`, tags
-that merge, merges `master` back into `develop` and deletes the release
-branch; `-m` gives the tag message, which it otherwise asks for in an
-editor. When the release ships a security fix, the release notes also name
-the GHSA and CVE identifiers, as `SECURITY.md` promises.
+`git flow release finish -n` merges the release branch into `master` and
+back into `develop` and deletes it, without tagging: the tag is made by
+hand on the `master` merge commit because the `-m` flag of git-flow 0.4.1
+fails on macOS with `the available getopt does not support spaces in options`, and without `-m` it opens an editor. `GIT_MERGE_AUTOEDIT=no`
+keeps the merges out of the editor too. When the release ships a security
+fix, the release notes also name the GHSA and CVE identifiers, as
+`SECURITY.md` promises.

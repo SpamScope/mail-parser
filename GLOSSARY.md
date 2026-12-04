@@ -40,11 +40,37 @@ The ordered sequence of hops a message declares, first hop first. It is the
 sender's and relays' claim, not a verified route.
 _Avoid_: Route, graph
 
+**Sender address**:
+The network address a receiving server found for the client that handed it the
+message, as that server declares it in its own hop. A hop that names two
+different addresses declares none.
+_Avoid_: Sender IP of the message, origin IP
+
+**Identity text**:
+Text of a hop that the receiving server copied from what the sender said of
+itself: the greeting name, the authenticated user, the certificate name, the
+reverse name. It is evidence of the claim, never a sender address.
+_Avoid_: Client info
+
 **Message structure**:
 The combined view of a message: its main headers, its delivery path and its
 MIME tree. The delivery path and the MIME tree are separate structures with no
 links between them.
 _Avoid_: Graph, email graph
+
+## Attachments
+
+**Declared filename**:
+The name a MIME part gives to its content in the message. It is the sender's
+text and part of the original evidence.
+_Avoid_: Real name, original name
+
+**Name on disk**:
+The name under which an attachment is stored when the attachments of a message
+are written to a directory. It can differ from the declared filename, and two
+attachments of one message never share one, on any filesystem: it is the
+filesystem, not the spelling, that says whether two names are one.
+_Avoid_: Output name, final name
 
 ## Security
 
@@ -55,6 +81,7 @@ _Avoid_: Bug, vulnerability
 
 **Parser vulnerability**:
 A flaw in the library that lets attacker-controlled message content crash,
-exhaust, mislead or escape the parser, including output that diverges from
-the original evidence.
+exhaust, mislead or escape the parser. Output that diverges from the original
+evidence is one only when no diagnostic reports the divergence and it conceals
+content the recipient receives.
 _Avoid_: Defect, security bug

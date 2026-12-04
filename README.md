@@ -156,7 +156,7 @@ import mailparser
 
 mail = mailparser.parse_from_bytes(byte_mail)  # bytes
 mail = mailparser.parse_from_file(f)  # file path, read as bytes
-mail = mailparser.parse_from_file_obj(fp)  # file object
+mail = mailparser.parse_from_file_obj(fp)  # file object, opened in binary mode
 mail = mailparser.parse_from_string(raw_mail)  # text already decoded by the caller
 mail = mailparser.parse_from_file_msg(outlook_mail)  # Outlook .msg
 mail = mailparser.MailParser(message)  # an email.message.Message the caller parsed
@@ -169,6 +169,11 @@ mail = mailparser.MailParser(message)  # an email.message.Message the caller par
   `surrogateescape` code points (`\udcff` is the byte `FF`).
 - **Strings are text.** `parse_from_string()` accepts text the caller decoded. It may hold lone
   surrogates, which are reported as evidence rather than failing the parse.
+- **A file object is what it was opened as.** `parse_from_file_obj()` reads a binary file object
+  (`open(path, "rb")`, `sys.stdin.buffer`) as bytes. A text file object has already decoded the
+  message, so it is read as a string: an 8-bit attachment is then no longer the octets of the
+  message, its hash differs, and `PayloadEncodingDefect` reports it. The command line reads
+  `--stdin` as bytes.
 - **A caller's message is never changed.** `MailParser(message)` reads a message parsed with the
   `email` package under any policy; `message_as_string` and the attached containers are flattened
   through a copy. One limit lies in the `email` package itself: with the default `compat32`
@@ -237,8 +242,21 @@ Each entry of `mail.attachments` is a dict:
 | `content-id`, `charset`     | The declared `Content-ID` and charset.                                                                                                                                                                                                             |
 
 Write them to disk with `mail.write_attachments(base_path)`. It validates containment, rejects
-symlink destinations and deduplicates names within the batch (case-insensitively, because APFS,
-exFAT and SMB collapse `Invoice.pdf` and `invoice.pdf`). A single unusable attachment never costs
+symlink destinations and deduplicates names within the batch: case-insensitively, because APFS,
+exFAT and SMB collapse `Invoice.pdf` and `invoice.pdf`, and without their trailing dots and spaces,
+because Windows stores `evidence.pdf.` as `evidence.pdf`. The second of two such names gets a `_1`
+suffix on every system, so the name on disk can differ from the declared filename. The two
+normalization forms of a name and names that differ by format characters (U+200C, U+FEFF) are one
+name too, as APFS and HFS+ read them. Names that only
+the filesystem reads as one (the short alias `EVIDEN~1.PDF` of a long name on NTFS) are found by
+looking each name up before it is written: a name that is
+a file of the same batch, or no regular file (`NUL` on Windows), gives way to the next `_1`. A file
+left by an earlier batch is still replaced. On Windows the characters a file name cannot hold
+(`< > : " | ? *` and control characters) are written as `_`: a colon would hide the attachment in
+a stream of another file (`Re: invoice.pdf` inside an empty `Re`). A name that starts with `._` gets
+a `_` in front on every system: macOS writes its own `._name` files on volumes without extended
+attributes. These rules apply to the name on disk only; `safe_filename` is the same on every
+system. A single unusable attachment never costs
 the rest of the batch: a name that cannot be sanitized, a payload that cannot be decoded or a failed
 write is logged and skipped. A containment failure raises `MailParserPathError` and stops the batch.
 
@@ -254,7 +272,20 @@ cannot be interpreted keeps `hop`, `delay` and `raw`, the header as written, and
 that contains the string `trust` (the name of your own mail server). Only the `from` clause of that
 hop is searched, the sender-supplied HELO name is excluded, and the result is `None` when the hop
 names no public IP. Attribution never falls back to older `Received` headers, which the sender is
-free to forge.
+free to forge. It is also `None` when the hop does not say which address its server found. A server
+writes text the sender chose next to its own finding: the authenticated user
+(`(Authenticated sender: 8.8.8.8)`), the name of a client certificate, an ident reply, a HELO name
+with a comment in it. So the clause must name one address, however many times: with two different
+ones none is returned, neither the first nor the last. Every address of the clause counts, in a
+comment or outside. Inside a comment with a HELO marker
+only the first word and the one-word argument of the marker are read: an address elsewhere in it,
+such as the account CommuniGate writes (`(account 8.8.8.8@evil.example HELO x)`), makes the hop
+ambiguous too. An address inside a longer name
+(`static.4.3.2.1.example`, the reverse name many providers give) is part of the name and no address.
+The clause is read only when `by` follows it and comes once: a keyword inside a HELO name would end
+it before the address the server wrote. A hop that names no single address gets the `ambiguous-sender-address` entry in
+`received_header_defects`, whether or not it is the trusted one. A candidate that is no valid IP
+address ends the search too: only a private address sends it on to the next trusted hop.
 
 ## Message structure
 
@@ -396,7 +427,7 @@ their JSON only when nonempty. Standard-library defects and `CharsetDecodeDefect
 | Category                                                                                                                                                                                     | Found in                                            | Reasons and meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `AddressHeaderDefect`                                                                                                                                                                        | `address_header_defects`, group `address-headers`   | `invalid-display-name` (text that looks like an address before `<...>`), `invalid-or-ambiguous-address`, `structural-recovery` (the standard library's reading could not be used), `unclosed-delimiter`, `unmatched-delimiter`, `unclosed-group`, `unmatched-group`, `unmatched-angle`, `nested-angle`, `ambiguous-angle-address`, `invalid-angle-address`, `invalid-group-name`, `invalid-group-boundary`, `invalid-utf8`, `invalid-encoded-word`, `overlong-encoded-word`, `undelimited-encoded-word`, `control-characters-in-encoded-word`, `encoded-word-in-quoted-string`. |
-| `ReceivedHeaderDefect`                                                                                                                                                                       | `received_header_defects`, group `received-headers` | `unclosed-comment`, `unclosed-quoted-string`, `unclosed-domain-literal`, `unclosed-angle-address`, `nested-angle-address`, `unexpected-comment-close`, `misplaced-date-separator`, `ambiguous-date-separators`, `nested-envelope-address`, `unclosed-envelope-address`.                                                                                                                                                                                                                                                                                                         |
+| `ReceivedHeaderDefect`                                                                                                                                                                       | `received_header_defects`, group `received-headers` | `unclosed-comment`, `unclosed-quoted-string`, `unclosed-domain-literal`, `unclosed-angle-address`, `nested-angle-address`, `unexpected-comment-close`, `misplaced-date-separator`, `ambiguous-date-separators`, `nested-envelope-address`, `unclosed-envelope-address`, `ambiguous-sender-address`.                                                                                                                                                                                                                                                                             |
 | `DateHeaderDefect`                                                                                                                                                                           | `date_header_defects`, group `date-headers`         | `invalid-date-syntax`, `invalid-calendar-date` (31 February), `invalid-time` (25:00), `invalid-zone`, `weekday-mismatch` (the date is kept), `date-out-of-range`, `invalid-utf8`. Covers `Date`, `Resent-Date` and the timestamp of every `Received` hop.                                                                                                                                                                                                                                                                                                                       |
 | `HeaderDecodeDefect`                                                                                                                                                                         | `header_decoding_defects`, group `header-decoding`  | `invalid-encoded-word` (with a detail: `LookupError` for an unknown charset, `invalid-charset-name`, `punycode-charset`, a malformed payload), `undelimited-encoded-word`, `control-characters-in-encoded-word`, `invalid-utf8`. The whole header stays literal.                                                                                                                                                                                                                                                                                                                |
 | `MimeHeaderDefect`                                                                                                                                                                           | group `mime-headers`, `mime_tree[i]["defects"]`     | `invalid-boundary-parameter` (`empty`, `missing`, characters outside bchars, more than 70 characters, trailing space, `matches the delimiter of part N`, a value its charset cannot decode), `invalid-parameter-continuation` (RFC 2231 sections), `invalid-filename-charset`, `invalid-charset-parameter`, damaged filename bytes.                                                                                                                                                                                                                                             |

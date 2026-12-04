@@ -6,7 +6,7 @@ import pytest
 from work_budget import bounded_text_work
 
 import mailparser
-from mailparser import utils
+from mailparser import received, utils
 from mailparser.utils import get_from_clause, parse_received
 
 DATE = "Thu, 01 Oct 2026 12:00:00 +0000"
@@ -183,9 +183,162 @@ def test_deep_comments_scan_without_recursion_or_backtracking():
     ],
 )
 def test_helo_text_cannot_inject_ip_after_comment_keyword(helo):
-    """Everything after a HELO marker in that comment is sender text."""
+    """A HELO argument is one word. An address after it in that comment
+    is the sender's, or the server's own behind a marker the sender left
+    open: none is attributed, and the hop says so."""
     header = f"from sender.example ([1.2.3.4] {helo}) by mx.example; {DATE}"
-    assert _mail(header).get_server_ipaddress("mx.example") == "1.2.3.4"
+    older = f"from forged.example ([9.9.9.9]) by mx.example; {DATE}"
+    mail = _mail(header, older)
+
+    assert mail.get_server_ipaddress("mx.example") is None
+    assert [d["reason"] for d in mail.received_header_defects] == [
+        "ambiguous-sender-address"
+    ]
+
+
+_AMBIGUOUS = {
+    "reason": "ambiguous-sender-address",
+    "recovered": False,
+    "header": "received",
+}
+
+
+@pytest.mark.parametrize(
+    "account",
+    [
+        "8.8.8.8@evil.example",
+        "8.8.8.8",
+        "[8.8.8.8]@evil.example",
+        "a@b.example 8.8.8.8",
+        "a@b.example [IPv6:2001:4860:4860::8888]",
+        "a@b.example (8.8.8.8)",
+        '"8.8.8.8 x"@evil.example',
+        "a@b.example\t8.8.8.8",
+        # a marker that opens a nested comment opens none of the server
+        "8.8.8.8 (helo z)",
+        "8.8.8.8@evil.example (helo=z)",
+        "a@b.example (8.8.8.8) (HELO z)",
+    ],
+)
+def test_address_in_account_before_helo_marker_is_ambiguous(account):
+    """An address between a comment's first token and its HELO marker is
+    the server's or the sender's: none is attributed, and the hop says so."""
+    origin = f"[1.2.3.4] (account {account} HELO evil.example)"
+    older = f"from forged.example ([9.9.9.9]) by mx.example; {DATE}"
+    mail = _mail(f"from {origin} by mx.example; {DATE}", older)
+
+    assert mail.get_server_ipaddress("mx.example") is None
+    assert mail.has_defects is True
+    assert [
+        {key: d[key] for key in _AMBIGUOUS} | {"occurrence": d["occurrence"]}
+        for d in mail.received_header_defects
+    ] == [_AMBIGUOUS | {"occurrence": 0}]
+    assert mail.received_header_defects[0]["raw"].startswith("from [1.2.3.4]")
+    # the clause is kept whole, and the neighbouring hop is untouched
+    assert mail.received[-1]["from"].split() == origin.split()
+    assert mail.received[0]["from"] == "forged.example ([9.9.9.9])"
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        # the same text as the account layout, with the roles exchanged
+        "8.8.8.8 (rdns [1.2.3.4] helo=x)",
+        "unknown (8.8.8.8 1.2.3.4 helo=x)",
+        "unknown (a@b.example 1.2.3.4 helo=x)",
+        "evil.example (account 8.8.8.8@evil.example HELO x [1.2.3.4])",
+        "evil.example (account a@b.example 8.8.8.8 HELO x)",
+        "evil.example ([1.2.3.4] ident=8.8.8.8 helo=x)",
+        # after the argument: the ident reply of Exim, or the comment of
+        # the server behind a marker the sender left open
+        "evil.example ([1.2.3.4] helo=x ident=8.8.8.8)",
+        "evil.example ([8.8.8.8]) (helo=y (rdns.example [1.2.3.4]))",
+        "evil.example ([8.8.8.8]) (helo= (rdns.example [1.2.3.4]))",
+        "evil.example ([8.8.8.8]) (HELO ([1.2.3.4]:25 helo=x))",
+        "evil.example ((account 8.8.8.8@evil.example HELO x) [1.2.3.4])",
+    ],
+)
+def test_address_before_helo_marker_is_never_attributed(origin):
+    """Neither reading of an ambiguous clause is chosen."""
+    header = f"from {origin} by mx.example; {DATE}"
+    older = f"from forged.example ([9.9.9.9]) by mx.example; {DATE}"
+    mail = _mail(header, older)
+
+    assert mail.get_server_ipaddress("mx.example") is None
+    assert [d["reason"] for d in mail.received_header_defects] == [
+        "ambiguous-sender-address"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("origin", "expected"),
+    [
+        ("evil.example ([1.2.3.4]:45321 helo=[8.8.8.8])", "1.2.3.4"),
+        ("evil.example (\t[1.2.3.4]\thelo=x)", "1.2.3.4"),
+        ("[1.2.3.4] (port=45321 helo=evil.example)", "1.2.3.4"),
+        ("[1.2.3.4] (account a@b.example HELO evil.example)", "1.2.3.4"),
+        ("[1.2.3.4] (account a@b.example HELO 8.8.8.8)", "1.2.3.4"),
+        ("unknown (HELO evil.example) (user@1.2.3.4)", "1.2.3.4"),
+        ("evil.example (rdns.example [1.2.3.4])", "1.2.3.4"),
+        ("evil.example (port=25 helo=x)", None),
+    ],
+)
+def test_server_written_address_survives_helo_marker_rule(origin, expected):
+    """The layouts that record a HELO name keep their connection address,
+    and report nothing."""
+    mail = _mail(f"from {origin} by mx.example; {DATE}")
+
+    assert mail.get_server_ipaddress("mx.example") == expected
+    assert mail.received_header_defects == []
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        # a public argument must not be returned, a private one must not
+        # send the walk on to the forged hop
+        "evil.example (rdns(helo=8.8.8.8).example [1.2.3.4])",
+        "evil.example (rdns(helo=10.0.0.1).example [1.2.3.4])",
+        "evil.example (a(helo=8.8.8.8)b [IPv6:2600:3c01::1])",
+        "evil.example (rdns(HELO 8.8.8.8) [1.2.3.4])",
+    ],
+)
+def test_helo_marker_glued_in_first_token_excludes_its_argument(origin):
+    """The exclusion never starts after the marker it belongs to."""
+    header = f"from {origin} by mx.example; {DATE}"
+    older = f"from forged.example ([9.9.9.9]) by mx.example; {DATE}"
+
+    assert _mail(header, older).get_server_ipaddress("mx.example") is None
+
+
+def test_marker_hops_are_scanned_within_the_parse_budget():
+    """The ambiguity test of the parse costs a fixed number of passes."""
+    hop = f"from [1.2.3.4] (account a@b.example HELO x) by mx.example; {DATE}"
+    raw = "".join(f"Received: {hop}\r\n" for _ in range(400)) + "\r\nbody"
+
+    names = ("split_received", "helo_argument_spans")
+    with bounded_text_work(utils, names, len(raw)):
+        mail = mailparser.parse_from_string(raw)
+
+    assert len(mail.received) == 400
+    assert mail.received_header_defects == []
+
+
+def test_first_token_scan_of_marker_comments_is_linear():
+    """One more pass per comment, whatever precedes its HELO marker."""
+    origin = "[1.2.3.4] " + ("(" + "a" * 500 + " b HELO 8.8.8.8) ") * 200
+    groups = utils.group_spans(origin)
+    arguments = []
+
+    with bounded_text_work(received, ("helo_argument_spans",), len(origin)):
+        spans = received.helo_argument_spans(origin, groups, arguments)
+
+    assert len(spans) == len(arguments) == 200
+    assert all(origin[start] == " " for start, _ in spans)
+    assert all(origin[start:end] == "8.8.8.8" for start, end in arguments)
+    header = f"from {origin}by mx.example; {DATE}"
+    # a literal and 200 comments is no layout of a server
+    assert _mail(header).get_server_ipaddress("mx.example") is None
 
 
 def test_legacy_extra_separator_recovers_with_evidence():
@@ -272,10 +425,8 @@ def test_group_spans_ignore_quoted_and_escaped_delimiters():
 
 def test_many_ip_groups_have_bounded_attribution_work(monkeypatch):
     """Attacker-chosen groups cannot cause a full rescan for every IP."""
-    import mailparser.core as core
-
     accesses = 0
-    original = core.group_spans
+    original = utils.group_spans
 
     class CountedSpans(list):
         """Count actual span visits independently of machine speed."""
@@ -292,13 +443,14 @@ def test_many_ip_groups_have_bounded_attribution_work(monkeypatch):
             return super().__getitem__(index)
 
     monkeypatch.setattr(
-        core, "group_spans", lambda value: CountedSpans(original(value))
+        utils, "group_spans", lambda value: CountedSpans(original(value))
     )
     count = 256
     header = "from sender " + "(9.9.9.9) " * count + f"by mx.example; {DATE}"
     mail = _mail(header)
     assert mail.get_server_ipaddress("mx.example") == "9.9.9.9"
-    assert accesses < 20 * count
+    # Two scans of the clause: the parse and the attribution.
+    assert accesses < 40 * count
 
 
 @pytest.mark.parametrize("malformed", [False, True])
@@ -331,16 +483,19 @@ def test_invalid_received_evidence_is_utf8_serializable(malformed):
 )
 @pytest.mark.parametrize("real_ip", ["(1.2.3.4) ", ""])
 def test_comment_initial_helo_cannot_supply_sender_ip(argument, real_ip):
-    """A comment-initial HELO argument cannot override the connection IP."""
+    """A comment-initial HELO argument cannot override the connection IP.
+    The address after the one word of the argument is the sender's or
+    the server's, so the hop names none, with or without another."""
     raw = (
         f"Received: from source {real_ip}(HELO {argument}) by mx.example; "
         f"{DATE}\r\n"
         f"Received: from forged ([8.8.4.4]) by mx.example; {DATE}\r\n\r\n"
     )
     mail = mailparser.parse_from_string(raw)
-    assert mail.get_server_ipaddress("mx.example") == (
-        "1.2.3.4" if real_ip else None
-    )
+    assert mail.get_server_ipaddress("mx.example") is None
+    assert [d["reason"] for d in mail.received_header_defects] == [
+        "ambiguous-sender-address"
+    ]
 
 
 @pytest.mark.parametrize(

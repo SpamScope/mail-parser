@@ -32,24 +32,27 @@ import email.utils
 import functools
 import hashlib
 import inspect
+import ipaddress
 import json
 import logging
 import os
 import random
 import re
+import stat
 import string
 import subprocess
 import sys
 import tempfile
 import traceback
+from bisect import bisect_right
 from collections import Counter, namedtuple
 from email.errors import HeaderParseError, MessageError
 from email.generator import Generator
 from email.header import decode_header
 from email.message import Message
 from email.policy import Compat32
-from typing import Any
-from unicodedata import normalize
+from typing import Any, NamedTuple
+from unicodedata import category, normalize
 
 from mailparser.addresses import (
     encoded_word_charset,
@@ -63,9 +66,13 @@ from mailparser.addresses import (
 )
 from mailparser.const import (
     _ENCODED_WORD_RE,
+    _IPV6_TAG_RE,
     _SPACED_ENCODED_WORD_RE,
     ADDRESSES_HEADERS,
     BOUNDARY_NOT_BCHARS_RE,
+    IPV4_TOKEN_RE,
+    IPV6_TOKEN_RE,
+    NAME_CHARS,
     OTHERS_PARTS,
 )
 from mailparser.dates import date_diagnostics, parse_mail_date
@@ -77,7 +84,12 @@ from mailparser.exceptions import (
     MailParserReceivedParsingError,
     MailParserRecursionError,
 )
-from mailparser.received import extract_envelope_address, split_received
+from mailparser.received import (
+    _FWS,
+    extract_envelope_address,
+    helo_argument_spans,
+    split_received,
+)
 from mailparser.serialization import bounded_flatten, stored_text
 
 log = logging.getLogger(__name__)
@@ -1995,12 +2007,24 @@ def get_from_clause(received):
         string with the ``from`` clause value, or an empty string when the
         header has no ``from`` clause
     """
+    return next((v for k, v in _trace_clauses(received) if k == "from"), "")
+
+
+def _trace_clauses(received):
+    """
+    Return the clauses of a Received header, or none when it is ambiguous.
+
+    Args:
+        received (string): raw Received header value
+
+    Returns:
+        list of (keyword, value) tuples
+    """
     try:
-        clauses, _ = split_received(received)
+        return split_received(received)[0]
     except MailParserReceivedParsingError:
         # Ambiguous delimiters on the authoritative hop must stop the walk.
-        return ""
-    return next((value for key, value in clauses if key == "from"), "")
+        return []
 
 
 def group_spans(text):
@@ -2039,6 +2063,342 @@ def in_spans(position, spans):
         bool
     """
     return any(start <= position < end for start, end in spans)
+
+
+def _span_index(position, spans):
+    """
+    Return the index of the span that holds ``position``, or -1.
+
+    The spans are ordered and disjoint, so the last one that starts at or
+    before the position is the only one that can hold it: no rescan of
+    every preceding group. HELO exclusions may share an end within one
+    comment; the latest start still identifies membership.
+
+    Args:
+        position (int): offset to test
+        spans (list): ordered, disjoint (start, end) tuples
+
+    Returns:
+        int: the index in ``spans``, or -1 when no span holds the position
+    """
+    index = bisect_right(spans, (position, float("inf"))) - 1
+    if index >= 0 and position < spans[index][1]:
+        return index
+    return -1
+
+
+class SenderAddresses(NamedTuple):
+    """
+    What the ``from`` clause of one trace header says of the sender.
+
+    Attributes:
+        addresses (list): IP address strings the receiving server wrote,
+            in the order they appear, all of them the same address;
+            empty when ``ambiguous``
+        ambiguous (bool): the clause does not say which address the
+            server found: one stands where the server or the sender may
+            have written it, or the clause names more than one
+    """
+
+    addresses: list
+    ambiguous: bool
+
+
+_NAME_CHARS = frozenset(NAME_CHARS)
+_IPV6_NAME_CHARS = _NAME_CHARS | {":"}
+_IPV6_TAG = "IPv6:"
+# No space, so that the first token stays one token, and no name
+# character, so that the address after the tag starts a match.
+_IPV6_TAG_FILLER = "/" * len(_IPV6_TAG)
+# What may follow the address of a literal that is a whole token.
+_LITERAL_END_RE = re.compile(r"\](?::[0-9]{1,5})?")
+
+
+def _is_address_token(text, match, tag_ends):
+    """
+    Tell an address written on its own from one inside a longer name.
+
+    The patterns already refuse a name character before the match; what
+    is left is the character after it and the one before its tag.
+
+    Args:
+        text (string): the ``from`` clause, its ``IPv6:`` tags blanked
+        match (re.Match): a match of ``IPV4_TOKEN_RE`` or
+            ``IPV6_TOKEN_RE`` in it
+        tag_ends (set): the offsets that follow a blanked ``IPv6:`` tag
+
+    Returns:
+        bool: False when a name character touches the match, as in
+        ``1.2.3.4.example``, ``1.2.3.4.5`` or ``rdnsIPv6:2001:db8::1``
+    """
+    start, end = match.span()
+    glue = _IPV6_NAME_CHARS if ":" in match.group() else _NAME_CHARS
+    if start in tag_ends:
+        tag = start - len(_IPV6_TAG)
+        if text[max(tag - 1, 0) : tag] in glue:
+            return False
+    return text[end : end + 1] not in glue
+
+
+def _is_literal_token(token, match, tag_ends):
+    """
+    Tell whether a match is the address of a literal that is the token.
+
+    Args:
+        token (string): the first token of the ``from`` clause
+        match (re.Match): an address match inside it
+        tag_ends (set): the offsets that follow a blanked ``IPv6:`` tag
+
+    Returns:
+        bool: True for ``[ip]``, ``[IPv6:ip]`` and ``[ip]:port``
+    """
+    start = match.start()
+    if start in tag_ends:
+        start -= len(_IPV6_TAG)
+    return (
+        start == 1
+        and token[0] == "["
+        and _LITERAL_END_RE.fullmatch(token, match.end()) is not None
+    )
+
+
+def _is_token_and_comment(clause, first_token_end, groups):
+    """
+    Tell whether a clause is one literal token and one flat comment.
+
+    Args:
+        clause (string): the ``from`` clause
+        first_token_end (int): the offset that follows its first token
+        groups (list): the spans of its groups, in order
+
+    Returns:
+        bool: True for ``[ip] (text)``: the literal of the token, then
+        a comment with no comment inside, and nothing else
+    """
+    if len(groups) != 2 or groups[0][1] >= first_token_end:
+        return False
+    start, end = groups[1]
+    return (
+        clause[start - 1] == "("
+        and first_token_end < start - 1
+        and end < len(clause)
+        and not clause[first_token_end : start - 1].strip(_FWS)
+        and not clause[end + 1 :].strip(_FWS)
+        and "(" not in clause[start:end]
+    )
+
+
+def _address_key(text):
+    """
+    Return a value equal for two spellings of one IP address.
+
+    Args:
+        text (string): a match of ``REGXIP`` or ``REGXIP6``
+
+    Returns:
+        the parsed address, or the text when it is no valid address
+    """
+    try:
+        return ipaddress.ip_address(text)
+    except ValueError:
+        return text
+
+
+def from_clause_addresses(clause):
+    """
+    Return the IP addresses the receiving server wrote in a ``from`` clause.
+
+    Within the clause two places hold the name the sender gave, and an
+    address there is tolerated beside the one of the server:
+
+    * **the first token** — the HELO name.  It may be an address
+      literal (``EHLO [8.8.8.8]``, the form RFC 5321 section 4.1.4 asks
+      of a client with no name), so it is never a candidate.
+    * **the argument of a HELO marker** inside a comment — Exim's
+      ``(helo=x)``, CommuniGate's ``(account a@b HELO x)``: the one
+      token after the marker.
+
+    Every other address of the clause is a candidate, wherever it
+    stands: in a comment, in a quoted string or bare.  A server that
+    records a HELO name of several words as it is lets the sender open
+    a quoted string or a comment around the comment the server writes
+    next; asking for an address "inside a group" then dropped the
+    address of the server and kept the sender's.  An address inside a
+    longer name (``static.4.3.2.1.example``) is a part of that name
+    and no candidate.
+
+    What is left is not all the server's: it writes text the sender
+    chose next to its own finding, after it (Postfix ``(Authenticated
+    sender: x)`` and ``(Client CN "x")``, Courier ``(AUTH: LOGIN x)``,
+    Exim ``ident=x``) or before it (a HELO name with a comment in it
+    that the server records as it is, a reverse name).  Position does
+    not tell them apart, so the clause must name **one** address,
+    however many times: with two different ones it is ambiguous and no
+    address is returned.  Taking the last one returned the sender's.
+
+    Inside a comment with a HELO marker only two things are read: the
+    first token, where Exim writes the connection address
+    (``([ip]:port helo=x)``), and the argument.  An address anywhere
+    else in it makes the clause ambiguous: between the first token and
+    the marker CommuniGate writes the account of the sender and a
+    server that wrote ``(rdns [ip] helo=x)`` would put its finding;
+    after the argument Exim writes the ident reply, and a marker the
+    sender left open (``(helo=y`` at the end of a HELO name) is
+    followed by the comment of the server itself.
+
+    The one concession is the Exim/CommuniGate layout ``from [ip]
+    (helo=x)``, where the MTA writes the address as the first token
+    precisely because it recorded the HELO name separately.  It is
+    accepted only when no other candidate exists, the HELO marker is
+    itself inside a group and the token is a literal, ``[ip]`` or
+    ``[ip]:port``, as both servers write it — the residual is a sender
+    who writes comment syntax into their own HELO name *and* whose MTA
+    records it verbatim, on a hop naming no other address.  A bare
+    address there is a name: qmail writes the reverse name of the
+    client first, and an ident reply ``helo=x`` turns its own
+    ``(ident@ip)`` comment into a HELO argument, which left
+    ``from 8.8.8.8 (HELO x) (helo=x@1.2.3.4)`` with ``8.8.8.8``.
+    The clause must also be that layout and nothing more, the token
+    and one comment with no comment inside: a HELO name ``[8.8.8.8]
+    (helo=x) "`` whose quote a later field closes hides the comment of
+    the server in a quoted string, and the literal was left alone.
+
+    Args:
+        clause (string): value of the ``from`` clause, without its keyword
+
+    Returns:
+        SenderAddresses: the addresses, and whether the clause is
+        ambiguous
+    """
+    if not clause:
+        return SenderAddresses([], False)
+    # Blank the "IPv6:" tag with a non-space filler of the same width:
+    # offsets stay aligned, and no new token boundary is created
+    # inside the sender's own token.
+    tag_ends = {match.end() for match in _IPV6_TAG_RE.finditer(clause)}
+    from_part = _IPV6_TAG_RE.sub(_IPV6_TAG_FILLER, clause)
+
+    groups = group_spans(from_part)
+    # A multi-word HELO can contain clause words and fake IPs. Once
+    # comments remain intact, excluding only its first token would
+    # promote the trailing sender text. Exclude through the enclosing
+    # group's end, while retaining the connection IP an MTA writes as
+    # the first token of that comment.
+    arguments = []
+    helo_spans = helo_argument_spans(from_part, groups, arguments)
+    first_token_end = len(from_part.split(" ", 1)[0])
+
+    # Merge both families positionally.  Choosing IPv4 over IPv6 by
+    # family let one private literal at EHLO suppress the IPv6 scan and
+    # hide the real sender.
+    matches = sorted(
+        (
+            match
+            for regex in (IPV4_TOKEN_RE, IPV6_TOKEN_RE)
+            for match in regex.finditer(from_part)
+            # The text as written: the filler of a tag is no name
+            # character, the tag after "8.8.8.8IPv6:" is.
+            if _is_address_token(clause, match, tag_ends)
+        ),
+        key=lambda m: m.start(),
+    )
+    kept = []
+    for match in matches:
+        index = _span_index(match.start(), helo_spans)
+        if index < 0:
+            kept.append(match)
+        elif not arguments[index][0] <= match.start() < arguments[index][1]:
+            return SenderAddresses([], True)
+
+    candidates = [m.group() for m in kept if m.start() >= first_token_end]
+    if (
+        not candidates
+        and helo_spans
+        and _is_token_and_comment(from_part, first_token_end, groups)
+    ):
+        # Exim/CommuniGate: the address is the first token because the
+        # HELO name was recorded in the comment instead.
+        first_token = from_part[:first_token_end]
+        candidates = [
+            m.group()
+            for m in kept
+            if m.start() < first_token_end
+            and _is_literal_token(first_token, m, tag_ends)
+        ]
+    if len({_address_key(address) for address in candidates}) > 1:
+        return SenderAddresses([], True)
+    return SenderAddresses(candidates, False)
+
+
+# The word "by" where the scanner would read a keyword if nothing
+# enclosed it: after white space or a delimiter, before white space.
+_BY_WORD_RE = re.compile(
+    r"(?:^|(?<=[ \t\r\n()\[\]\"<]))by(?=[ \t\r\n]|$)", re.I | re.A
+)
+
+
+def clause_sender_addresses(clauses):
+    """
+    Return the addresses of the ``from`` clause of split trace clauses.
+
+    The clause is read only when ``by`` follows it and comes once, the
+    order of RFC 5321 section 4.4. A server that records a HELO name
+    of several words as it is lets the sender write a keyword: in
+    ``from x ([8.8.8.8]) by z (rdns [1.2.3.4]) by mx`` the first
+    ``by`` ends the clause inside the name, before the comment of the
+    server, and what the clause then holds is the sender's alone. Such
+    a clause names no address, and it is ambiguous when it holds one.
+
+    The ``by`` clause must not hold the word again, inside a comment
+    or a quoted string: one opened after the keyword in the name and
+    closed by a later field of the sender (the recipient, the
+    authenticated user) hides the ``by`` of the server from the
+    scanner, and the sender's is then the only one. The word is not
+    looked for in the clauses after it: Exim writes the envelope
+    sender there, and ``<"x by q"@evil.example>`` would let every
+    sender take the address away from a hop that is in order.
+
+    Args:
+        clauses (list): (keyword, value) tuples of ``split_received()``
+
+    Returns:
+        SenderAddresses: the addresses, and whether the clause is
+        ambiguous
+    """
+    keywords = [keyword for keyword, _ in clauses]
+    if "from" not in keywords:
+        return SenderAddresses([], False)
+    index = keywords.index("from")
+    found = from_clause_addresses(clauses[index][1])
+    if (
+        keywords[index + 1 : index + 2] != ["by"]
+        or keywords.count("by") != 1
+        or _BY_WORD_RE.search(clauses[index + 1][1])
+    ):
+        return SenderAddresses([], bool(found.addresses) or found.ambiguous)
+    return found
+
+
+def sender_ip_candidates(received_header):
+    """
+    Return the IP addresses named in the ``from`` clause of a header.
+
+    Only the ``from`` clause is searched: the ``by`` clause holds the
+    receiving server, whose IP must never be reported as the sender's.
+    The clauses are split by the scanner that anchors on the RFC 5321
+    keywords — see ``get_from_clause()`` for why a substring search
+    for ``"by"`` is spoofable (CWE-345). Which clause is read is the
+    matter of ``clause_sender_addresses()``, what is read inside it of
+    ``from_clause_addresses()``.
+
+    Args:
+        received_header (string): The received header string
+
+    Returns:
+        SenderAddresses: the addresses, and whether the clause is
+        ambiguous
+    """
+    return clause_sender_addresses(_trace_clauses(received_header))
 
 
 def parse_received(received, *, defects=None):
@@ -2112,6 +2472,12 @@ def parse_received(received, *, defects=None):
             {"reason": reason, "recovered": recovered}
             for reason, recovered in reasons.items()
         )
+
+        # The clauses as split above: no second scan of the header.
+        if clause_sender_addresses(clauses).ambiguous:
+            defects.append(
+                {"reason": "ambiguous-sender-address", "recovered": False}
+            )
 
     if not values_by_clause:
         msg = "Unable to match any clauses in %s" % (received)
@@ -2770,6 +3136,11 @@ def write_attachments(attachments, base_path):  # pragma: no cover
     logged and skipped. ``MailParserPathError`` is deliberately not caught:
     a containment failure is not a per-attachment problem.
 
+    No attachment replaces another of the batch. Names are compared
+    first (``_deduplicate_filename()``), then the filesystem is asked
+    (``_BatchNames``): it alone knows every name it stores as one file.
+    A file left by an earlier batch is still replaced.
+
     Args:
         attachments (list): attachments as returned by MailParser
         base_path (string): directory the attachments are written to
@@ -2777,28 +3148,168 @@ def write_attachments(attachments, base_path):  # pragma: no cover
     Raises:
         MailParserPathError: if an attachment escapes ``base_path``
     """
-    used_filenames = {}
+    attachments = list(attachments)
+    names = _BatchNames(base_path, len(attachments))
 
     for a in attachments:
         try:
-            filename = _safe_attachment_filename(a["filename"])
+            filename = _disk_filename(a["filename"])
         except ValueError:
             log.warning(
                 f"Skipped attachment with invalid filename: {a['filename']!r}"
             )
             continue
 
-        filename = _deduplicate_filename(filename, used_filenames)
-
         try:
+            filename = names.free(filename)
             write_sample(
                 binary=a["binary"],
                 payload=a["payload"],
                 path=base_path,
                 filename=filename,
             )
+            names.wrote(filename)
         except (OSError, ValueError):
             log.warning(f"Skipped attachment {filename!r}", exc_info=True)
+
+
+# Lookups of one batch that may find a name taken, beyond two for each
+# attachment. See _BatchNames.
+_SPARE_LOOKUPS = 1000
+
+
+class _BatchNames:
+    """
+    The names handed out and the files written in one batch.
+
+    The comparison of names cannot know every rule of every filesystem:
+    NTFS keeps a short alias of a long name (``EVIDEN~1.PDF``), and
+    ``NUL`` is a device on Windows, where a write is lost. So each
+    candidate is looked up, and one that is a file written in this
+    batch, or no regular file, gives way to the next. A regular file
+    the batch did not write is the output of an earlier run and is
+    replaced, as before.
+
+    The lookups that find a name taken are counted for the whole batch.
+    A name is taken by a file of the batch behind an alias, or by an
+    entry that was in the directory; when a filesystem has a rule the
+    key does not hold, every spelling of one name starts its own row
+    of candidates and walks the names the others took, a quadratic
+    number of lookups for a sender who sends the spellings. Past the
+    allowance an attachment whose name is taken is skipped.
+
+    Args:
+        base_path (str): directory the attachments are written to
+        count (int): number of attachments in the batch
+    """
+
+    def __init__(self, base_path, count):
+        self._base_path = base_path
+        self._used = {}
+        self._written = set()
+        self._spare = 2 * count + _SPARE_LOOKUPS
+
+    def free(self, filename):
+        """
+        Return a name that no file of this batch is stored under.
+
+        Args:
+            filename (str): basename an attachment is to be written under
+
+        Returns:
+            a basename not yet used in this batch, by name or on disk
+
+        Raises:
+            OSError: the name is taken and the allowance of the batch
+                is spent
+            ValueError: the candidate is not the name it would be
+                written under
+        """
+        while True:
+            candidate = _deduplicate_filename(filename, self._used)
+            if _disk_filename(candidate) != candidate:
+                # write_sample() would write another file than the one
+                # looked up here and recorded by wrote().
+                raise ValueError(f"No name on disk is {candidate!r}")
+            if not self._taken(candidate):
+                return candidate
+            if not self._spare:
+                raise OSError(
+                    f"No free name on disk for attachment {filename!r}"
+                )
+            self._spare -= 1
+
+    def wrote(self, filename):
+        """
+        Record the file an attachment was written to.
+
+        Args:
+            filename (str): basename returned by ``free()``
+
+        Raises:
+            OSError: the file cannot be looked up
+        """
+        self._written.add(self._identity(self._status(filename)))
+
+    def _status(self, filename):
+        return os.stat(os.path.join(self._base_path, filename))
+
+    @staticmethod
+    def _identity(status):
+        return status.st_dev, status.st_ino
+
+    def _taken(self, candidate):
+        try:
+            status = self._status(candidate)
+        except (OSError, ValueError):
+            # Nothing is stored under the name, or the system refuses
+            # it: the write says which.
+            return False
+        return (
+            not stat.S_ISREG(status.st_mode)
+            or self._identity(status) in self._written
+        )
+
+
+# Win32 reads the text after a colon as the name of a stream of the file
+# before it: "a.txt:s" is hidden inside "a.txt", "Re: invoice.pdf" inside
+# an empty file "Re", and "a.txt::$DATA" is "a.txt" itself. It refuses
+# the other characters. Only the Win32 path parser does this, whatever
+# the filesystem, so the rule depends on the system the parser runs on.
+_WIN32 = os.name == "nt"
+_WIN32_UNUSABLE = dict.fromkeys(map(ord, '<>:"|?*'), "_")
+_WIN32_UNUSABLE.update(dict.fromkeys(range(1, 32), "_"))
+
+
+def _disk_filename(filename):
+    """
+    Return the basename an attachment is written under.
+
+    ``_safe_attachment_filename()`` is also the ``safe_filename`` of
+    the parsed mail, which must not depend on the system: the rules of
+    the system that writes are applied here, at write time.
+
+    On a volume without extended attributes (FAT, exFAT, some shares)
+    macOS keeps those of ``a.txt`` in a file ``._a.txt``, and writes
+    it when ``a.txt`` is written: an attachment of that name was
+    replaced, or set the attributes of the other. No name starts with
+    ``._``, on any system: the directory can be such a share.
+
+    Args:
+        filename (str): declared filename
+
+    Returns:
+        the basename, at most _MAX_FILENAME_BYTES bytes long
+
+    Raises:
+        ValueError: no usable basename
+    """
+    filename = _safe_attachment_filename(filename)
+    if _WIN32:
+        filename = filename.translate(_WIN32_UNUSABLE)
+    if filename.startswith("._"):
+        filename = _truncate_filename("_" + filename)
+    return filename
 
 
 def _safe_attachment_filename(filename):
@@ -2830,10 +3341,11 @@ def _split_attachment_extension(filename):
     """Split a filename while preserving common compressed-tar extensions."""
     lower_filename = filename.lower()
     for extension in _COMPOUND_ATTACHMENT_EXTENSIONS:
-        if lower_filename.endswith(extension) and len(filename) > len(
-            extension
-        ):
-            return filename[: -len(extension)], filename[-len(extension) :]
+        root = filename[: -len(extension)]
+        # A root of dots is no name: "..tar.gz" would get the candidates
+        # "._1.tar.gz", which no attachment is written under.
+        if lower_filename.endswith(extension) and root.strip("."):
+            return root, filename[-len(extension) :]
     return os.path.splitext(filename)
 
 
@@ -2904,15 +3416,57 @@ def _truncate_filename(filename):
     return _clamp_to_budget(root, budget) + extension
 
 
-def _deduplicate_filename(filename, used_filenames):
+# HFS+ reads the old Georgian capitals (U+10A0..U+10C5) and the modern
+# letters (U+10D0..U+10F5) as one name. The case fold of the capitals is
+# U+2D00..U+2D25, which the key maps to the modern letters.
+_HFS_GEORGIAN = {0x2D00 + index: 0x10D0 + index for index in range(0x26)}
+
+
+def _name_on_disk_key(filename):
     """
-    Return a unique filename within one write_attachments() operation.
+    Return the key two names share when some filesystem stores them as
+    one file.
 
     Names are compared case-insensitively. ``os.path.normcase()`` is the
     identity on POSIX, so two attachments differing only in case were
     treated as distinct while APFS, exFAT and SMB collapse them onto one
-    file: the second attachment silently overwrote the first. Folding
-    always costs at most a ``_1`` suffix; not folding costs evidence.
+    file: the second attachment silently overwrote the first.
+
+    Trailing dots and spaces are ignored: Win32 drops them from the last
+    component of a path, so ``evidence.pdf.`` and ``evidence.pdf`` are
+    one file on Windows and on a share it serves, whatever system the
+    parser runs on.
+
+    The two normalization forms of a name are one key, and format
+    characters (category ``Cf``: U+200C, U+FEFF) are left out: APFS
+    reads both forms as one name and HFS+ ignores those characters; it
+    also reads two Georgian alphabets as one (``_HFS_GEORGIAN``). A
+    name of eleven accented letters has 2048 spellings; with a key that
+    told them apart each one walked the candidates of the others on
+    disk.
+
+    Folding always costs at most a ``_1`` suffix; not folding costs
+    evidence.
+
+    Args:
+        filename (str): sanitized basename
+
+    Returns:
+        the folded name
+    """
+    folded = normalize("NFD", normalize("NFD", filename).casefold())
+    return "".join(
+        char
+        for char in folded.translate(_HFS_GEORGIAN)
+        if category(char) != "Cf"
+    ).rstrip(" .")
+
+
+def _deduplicate_filename(filename, used_filenames):
+    """
+    Return a unique filename within one write_attachments() operation.
+
+    Names are compared through ``_name_on_disk_key()``, on every system.
 
     Args:
         filename (str): sanitized basename
@@ -2938,16 +3492,16 @@ def _deduplicate_filename(filename, used_filenames):
     # sent. Long names differing only past the clamp share one candidate
     # namespace, so keying on the full name made each of them rescan the
     # whole occupied range: quadratic in the number of attachments.
-    key = (stem + extension).casefold()
+    key = _name_on_disk_key(stem + extension)
     suffix = used_filenames.get(key, 0)
     candidate = filename
 
-    while candidate.casefold() in used_filenames:
+    while _name_on_disk_key(candidate) in used_filenames:
         suffix += 1
         candidate = f"{stem}_{suffix}{extension}"
 
     used_filenames[key] = suffix
-    used_filenames.setdefault(candidate.casefold(), 0)
+    used_filenames.setdefault(_name_on_disk_key(candidate), 0)
     return candidate
 
 
@@ -2974,7 +3528,7 @@ def write_sample(binary, payload, path, filename):  # pragma: no cover
     else:
         content = payload.encode("utf-8", "surrogateescape")
 
-    filename = _safe_attachment_filename(filename)
+    filename = _disk_filename(filename)
     os.makedirs(path, exist_ok=True)
 
     base_path = os.path.realpath(path)
