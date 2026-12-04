@@ -444,3 +444,67 @@ def test_safe_filename_of_the_mail_keeps_the_declared_characters(
         "Re: a.txt",
         "._b.txt",
     ]
+
+
+def test_candidates_of_a_dot_name_are_names_on_disk(tmp_path, caplog):
+    """``..tar.gz`` split into a root of one dot gave the candidate
+    ``._1.tar.gz``: the file was written as ``_._1.tar.gz``, recorded
+    under the other name, and replaced by an attachment of that name."""
+    names = ["..tar.gz", "..tar.gz", "_._1.tar.gz"]
+
+    with caplog.at_level(logging.WARNING, logger="mailparser"):
+        write_attachments(_attachments(names), str(tmp_path))
+
+    assert caplog.text == ""
+    assert _contents(tmp_path) == [b"payload-0", b"payload-1", b"payload-2"]
+
+
+def test_every_candidate_is_the_name_it_is_written_under():
+    """The lookup and the write must mean one file."""
+    parts = [".", "_", "a", " ", ".tar.gz", ".TAR.XZ", ".txt", "\u200c"]
+    for length in range(1, 5):
+        for combination in itertools.product(parts, repeat=length):
+            try:
+                name = _disk_filename("".join(combination))
+            except ValueError:
+                continue
+            used = {}
+            for _ in range(3):
+                candidate = _deduplicate_filename(name, used)
+                assert _disk_filename(candidate) == candidate
+
+
+def test_candidate_that_is_no_name_on_disk_is_never_written(
+    tmp_path, monkeypatch, caplog
+):
+    """Should a candidate change when it is written, the attachment is
+    skipped: written under another name it would not be recorded."""
+    real = utils._deduplicate_filename
+    monkeypatch.setattr(
+        utils,
+        "_deduplicate_filename",
+        lambda name, used: "._x" if name == "a.txt" else real(name, used),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="mailparser"):
+        write_attachments(_attachments(["a.txt", "b.txt"]), str(tmp_path))
+
+    assert os.listdir(tmp_path) == ["b.txt"]
+    assert "Skipped attachment 'a.txt'" in caplog.text
+
+
+def test_georgian_alphabets_share_one_key():
+    """HFS+ reads the old capitals and the modern letters as one name."""
+    for index in range(0x26):
+        capital, modern = chr(0x10A0 + index), chr(0x10D0 + index)
+        assert _name_on_disk_key(f"{capital}.txt") == _name_on_disk_key(
+            f"{modern}.txt"
+        )
+    assert _name_on_disk_key("\u10a0") != _name_on_disk_key("\u10d1")
+
+
+def test_attachments_may_be_any_iterable(tmp_path):
+    """The batch is counted, not the object the caller passed."""
+    write_attachments(iter(_attachments(["a.txt", "b.txt"])), str(tmp_path))
+
+    assert _contents(tmp_path) == [b"payload-0", b"payload-1"]

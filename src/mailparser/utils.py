@@ -2932,6 +2932,7 @@ def write_attachments(attachments, base_path):  # pragma: no cover
     Raises:
         MailParserPathError: if an attachment escapes ``base_path``
     """
+    attachments = list(attachments)
     names = _BatchNames(base_path, len(attachments))
 
     for a in attachments:
@@ -3005,9 +3006,15 @@ class _BatchNames:
         Raises:
             OSError: the name is taken and the allowance of the batch
                 is spent
+            ValueError: the candidate is not the name it would be
+                written under
         """
         while True:
             candidate = _deduplicate_filename(filename, self._used)
+            if _disk_filename(candidate) != candidate:
+                # write_sample() would write another file than the one
+                # looked up here and recorded by wrote().
+                raise ValueError(f"No name on disk is {candidate!r}")
             if not self._taken(candidate):
                 return candidate
             if not self._spare:
@@ -3118,10 +3125,11 @@ def _split_attachment_extension(filename):
     """Split a filename while preserving common compressed-tar extensions."""
     lower_filename = filename.lower()
     for extension in _COMPOUND_ATTACHMENT_EXTENSIONS:
-        if lower_filename.endswith(extension) and len(filename) > len(
-            extension
-        ):
-            return filename[: -len(extension)], filename[-len(extension) :]
+        root = filename[: -len(extension)]
+        # A root of dots is no name: "..tar.gz" would get the candidates
+        # "._1.tar.gz", which no attachment is written under.
+        if lower_filename.endswith(extension) and root.strip("."):
+            return root, filename[-len(extension) :]
     return os.path.splitext(filename)
 
 
@@ -3192,6 +3200,12 @@ def _truncate_filename(filename):
     return _clamp_to_budget(root, budget) + extension
 
 
+# HFS+ reads the old Georgian capitals (U+10A0..U+10C5) and the modern
+# letters (U+10D0..U+10F5) as one name. The case fold of the capitals is
+# U+2D00..U+2D25, which the key maps to the modern letters.
+_HFS_GEORGIAN = {0x2D00 + index: 0x10D0 + index for index in range(0x26)}
+
+
 def _name_on_disk_key(filename):
     """
     Return the key two names share when some filesystem stores them as
@@ -3209,7 +3223,8 @@ def _name_on_disk_key(filename):
 
     The two normalization forms of a name are one key, and format
     characters (category ``Cf``: U+200C, U+FEFF) are left out: APFS
-    reads both forms as one name and HFS+ ignores those characters. A
+    reads both forms as one name and HFS+ ignores those characters; it
+    also reads two Georgian alphabets as one (``_HFS_GEORGIAN``). A
     name of eleven accented letters has 2048 spellings; with a key that
     told them apart each one walked the candidates of the others on
     disk.
@@ -3224,9 +3239,11 @@ def _name_on_disk_key(filename):
         the folded name
     """
     folded = normalize("NFD", normalize("NFD", filename).casefold())
-    return "".join(char for char in folded if category(char) != "Cf").rstrip(
-        " ."
-    )
+    return "".join(
+        char
+        for char in folded.translate(_HFS_GEORGIAN)
+        if category(char) != "Cf"
+    ).rstrip(" .")
 
 
 def _deduplicate_filename(filename, used_filenames):

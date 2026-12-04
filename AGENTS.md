@@ -541,7 +541,9 @@ batch did not write is the output of an earlier run and is replaced: do not turn
 
 The lookup is the second line, never the first: a rule the key does not hold makes every spelling
 of one name start its own row of `_1` candidates and walk on disk the names the others took. APFS
-reads both normalization forms as one name and HFS+ ignores format characters, so with a key of
+reads both normalization forms as one name, HFS+ ignores format characters and reads the old
+Georgian capitals as the modern letters (`_HFS_GEORGIAN`, the one class a scan of U+0021..U+2FFFF
+found beside those), so with a key of
 case and trailing dots alone 1000 spellings of an eleven-letter name cost 503 500 lookups, and past
 a limit of attempts the sender chose which attachment was skipped. Put a new rule in the key when a
 filesystem is found to have one. The lookups that find a name taken have one allowance for the
@@ -550,7 +552,11 @@ attachments it hits, logged, and a linear number of lookups.
 
 Two rules are applied at write time by `_disk_filename()`, used by `write_attachments()` and
 `write_sample()`, and never by `_safe_attachment_filename()`: that one is the `safe_filename` of
-the parsed mail, which must be the same on every system.
+the parsed mail, which must be the same on every system. Every candidate `free()` hands out must be
+a name `_disk_filename()` leaves as it is, or `write_sample()` writes another file than the one
+looked up and recorded: `..tar.gz` split into a root of one dot gave `._1.tar.gz`, written as
+`_._1.tar.gz` and then replaced by an attachment of that name. `free()` refuses such a candidate,
+and a test walks the candidates of generated names.
 
 - On Win32 only (`utils._WIN32`), `< > : " | ? *` and control characters are written as `_`. The
   lookup cannot see a stream that does not exist yet (`a.txt` then `a.txt:s` hid the second payload
