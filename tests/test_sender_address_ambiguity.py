@@ -565,3 +565,89 @@ def test_address_before_a_tag_is_part_of_a_name():
 
     assert mail.get_server_ipaddress("mx.example") == SERVER
     assert mail.received_header_defects == []
+
+
+@pytest.mark.parametrize("keyword", ["by", "via", "with", "id", "for", "from"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "x ([8.8.8.8])",
+        "x (8.8.8.8)",
+        "[8.8.8.8] (helo=x)",
+        # a private one would send the walk on to the forged hop
+        "x ([10.0.0.1])",
+        "[10.0.0.1] (helo=x)",
+    ],
+)
+@pytest.mark.parametrize(
+    "parse", [mailparser.parse_from_string, mailparser.parse_from_bytes]
+)
+def test_keyword_in_the_helo_name_does_not_end_the_clause(
+    parse, name, keyword
+):
+    """A HELO name of several words, recorded as it is, holds a keyword:
+    the clause would end before the comment of the server. It is read
+    only when ``by`` follows it and comes once."""
+    hop = (
+        f"from {name} {keyword} z (rdns.example [{SERVER}])\r\n {_TAIL}\r\n"
+        f" for <u@mx.example>; {DATE}"
+    )
+    wire = _wire(hop, OLDER)
+    mail = parse(
+        wire if parse is mailparser.parse_from_string else wire.encode()
+    )
+
+    assert mail.get_server_ipaddress("mx.example") is None
+    defects = mail.received_header_defects
+    assert [(d["reason"], d["occurrence"]) for d in defects] == [
+        ("ambiguous-sender-address", 0)
+    ]
+    assert defects[0]["raw"] == hop
+    # the clauses are kept as they were split
+    assert mail.received[-1]["from"].startswith(name)
+    assert mail.received[0]["from"] == "forged.example ([9.9.9.9])"
+
+
+@pytest.mark.parametrize(
+    ("hop", "expected", "reasons"),
+    [
+        # IBM writes a second "from" after "for"
+        (
+            f"from helo.example ([{SERVER}]) by mx.example with ESMTP id 1"
+            " for <u@mx.example> from <a@sender.example>",
+            SERVER,
+            [],
+        ),
+        (
+            f"from helo.example ([{SERVER}]) by mx.example via Frontend"
+            " Transport with ESMTP id 1",
+            SERVER,
+            [],
+        ),
+        # no address in the clause: nothing to doubt
+        ("from helo.example with ESMTP id 1", None, []),
+        ("from helo.example by a.example by mx.example", None, []),
+        # an address, and no "by" after the clause
+        (
+            f"from helo.example ([{SERVER}]) with ESMTP id mx.example",
+            None,
+            ["ambiguous-sender-address"],
+        ),
+        ("by mx.example with ESMTP id 1", None, []),
+    ],
+)
+def test_clause_is_read_when_one_by_follows_it(hop, expected, reasons):
+    """The order of RFC 5321 section 4.4 keeps its address."""
+    mail = mailparser.parse_from_string(_wire(f"{hop}; {DATE}"))
+
+    assert mail.get_server_ipaddress("mx.example") == expected
+    assert [d["reason"] for d in mail.received_header_defects] == reasons
+
+
+@pytest.mark.parametrize(
+    "clause",
+    ["[8.8.8.8](helo=x)", "[8.8.8.8] (helo=x", "(helo=x)", "[", "(", " "],
+)
+def test_clause_that_is_no_token_and_comment_gives_no_address(clause):
+    """Called on a clause of its own, the helper refuses these too."""
+    assert from_clause_addresses(clause) == SenderAddresses([], False)

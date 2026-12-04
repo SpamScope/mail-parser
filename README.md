@@ -269,7 +269,8 @@ ones none is returned, neither the first nor the last. The same holds for an add
 first word of a comment and a HELO marker later in it, where CommuniGate writes the account of the
 sender (`(account 8.8.8.8@evil.example HELO x)`). An address inside a longer name
 (`static.4.3.2.1.example`, the reverse name many providers give) is part of the name and no address.
-A hop that names no single address gets the `ambiguous-sender-address` entry in
+The clause is read only when `by` follows it and comes once: a keyword inside a HELO name would end
+it before the address the server wrote. A hop that names no single address gets the `ambiguous-sender-address` entry in
 `received_header_defects`, whether or not it is the trusted one. A candidate that is no valid IP
 address ends the search too: only a private address sends it on to the next trusted hop.
 

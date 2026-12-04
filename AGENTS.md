@@ -451,8 +451,15 @@ headers only while a hop names a *private* IP (an internal relay); a hop naming 
 search with `None`. Never resume the walk on that case — older `Received` headers are written by
 the sender, so "extraction failed" would become "returns the sender's chosen IP".
 
-Candidate addresses come only from the `from` clause (`utils.get_from_clause()`, which ends at the
-next top-level RFC 5321 keyword). Inside it, `utils.from_clause_addresses()` applies positional rules, because
+Candidate addresses come only from the `from` clause, which ends at the next top-level RFC 5321
+keyword, and only when `by` follows it and comes once in the header
+(`utils.clause_sender_addresses()`, the order of RFC 5321 section 4.4). A HELO name of several
+words that a server records as it is can hold a keyword: `from x ([8.8.8.8]) by z (rdns [ip]) by mx`
+ended the clause inside the name, before the comment of the server, and returned `8.8.8.8`; with
+`via`, `with`, `id` or `for` the same. Such a clause names no address, and the hop gets
+`ambiguous-sender-address` when it holds one. Test "the next clause is `by`" and "one `by`", not
+"one `from`": IBM writes `for <x> from <y>`. Inside the clause, `utils.from_clause_addresses()`
+applies positional rules, because
 **text cannot be classified by what it looks like** — a closed `[...]` pair the sender wrote is
 byte-identical to one the MTA wrote, and `EHLO [8.8.8.8]` is a form RFC 5321 §4.1.3 requires:
 

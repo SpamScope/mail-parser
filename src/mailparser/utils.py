@@ -2006,12 +2006,24 @@ def get_from_clause(received):
         string with the ``from`` clause value, or an empty string when the
         header has no ``from`` clause
     """
+    return next((v for k, v in _trace_clauses(received) if k == "from"), "")
+
+
+def _trace_clauses(received):
+    """
+    Return the clauses of a Received header, or none when it is ambiguous.
+
+    Args:
+        received (string): raw Received header value
+
+    Returns:
+        list of (keyword, value) tuples
+    """
     try:
-        clauses, _ = split_received(received)
+        return split_received(received)[0]
     except MailParserReceivedParsingError:
         # Ambiguous delimiters on the authoritative hop must stop the walk.
-        return ""
-    return next((value for key, value in clauses if key == "from"), "")
+        return []
 
 
 def group_spans(text):
@@ -2167,6 +2179,8 @@ def _is_token_and_comment(clause, first_token_end, groups):
     start, end = groups[1]
     return (
         clause[start - 1] == "("
+        and first_token_end < start - 1
+        and end < len(clause)
         and not clause[first_token_end : start - 1].strip(_FWS)
         and not clause[end + 1 :].strip(_FWS)
         and "(" not in clause[start:end]
@@ -2314,16 +2328,46 @@ def from_clause_addresses(clause):
     return SenderAddresses(candidates, False)
 
 
+def clause_sender_addresses(clauses):
+    """
+    Return the addresses of the ``from`` clause of split trace clauses.
+
+    The clause is read only when ``by`` follows it and comes once, the
+    order of RFC 5321 section 4.4. A server that records a HELO name
+    of several words as it is lets the sender write a keyword: in
+    ``from x ([8.8.8.8]) by z (rdns [1.2.3.4]) by mx`` the first
+    ``by`` ends the clause inside the name, before the comment of the
+    server, and what the clause then holds is the sender's alone. Such
+    a clause names no address, and it is ambiguous when it holds one.
+
+    Args:
+        clauses (list): (keyword, value) tuples of ``split_received()``
+
+    Returns:
+        SenderAddresses: the addresses, and whether the clause is
+        ambiguous
+    """
+    keywords = [keyword for keyword, _ in clauses]
+    if "from" not in keywords:
+        return SenderAddresses([], False)
+    index = keywords.index("from")
+    found = from_clause_addresses(clauses[index][1])
+    if keywords[index + 1 : index + 2] != ["by"] or keywords.count("by") != 1:
+        return SenderAddresses([], bool(found.addresses) or found.ambiguous)
+    return found
+
+
 def sender_ip_candidates(received_header):
     """
     Return the IP addresses named in the ``from`` clause of a header.
 
     Only the ``from`` clause is searched: the ``by`` clause holds the
     receiving server, whose IP must never be reported as the sender's.
-    The clause is isolated with ``get_from_clause()``, which anchors on
-    the RFC 5321 keywords — see its docstring for why a substring
-    search for ``"by"`` is spoofable (CWE-345). What is read inside it
-    is the matter of ``from_clause_addresses()``.
+    The clauses are split by the scanner that anchors on the RFC 5321
+    keywords — see ``get_from_clause()`` for why a substring search
+    for ``"by"`` is spoofable (CWE-345). Which clause is read is the
+    matter of ``clause_sender_addresses()``, what is read inside it of
+    ``from_clause_addresses()``.
 
     Args:
         received_header (string): The received header string
@@ -2332,7 +2376,7 @@ def sender_ip_candidates(received_header):
         SenderAddresses: the addresses, and whether the clause is
         ambiguous
     """
-    return from_clause_addresses(get_from_clause(received_header))
+    return clause_sender_addresses(_trace_clauses(received_header))
 
 
 def parse_received(received, *, defects=None):
@@ -2407,6 +2451,12 @@ def parse_received(received, *, defects=None):
             for reason, recovered in reasons.items()
         )
 
+        # The clauses as split above: no second scan of the header.
+        if clause_sender_addresses(clauses).ambiguous:
+            defects.append(
+                {"reason": "ambiguous-sender-address", "recovered": False}
+            )
+
     if not values_by_clause:
         msg = "Unable to match any clauses in %s" % (received)
         raise MailParserReceivedParsingError(msg)
@@ -2479,15 +2529,6 @@ def receiveds_parsing(
                     )
                     for key, item in values_by_clause.items()
                 }
-                # The clause as split above: no second scan of the header.
-                origin = values_by_clause.get("from", "")
-                if from_clause_addresses(origin).ambiguous:
-                    diagnostics.append(
-                        {
-                            "reason": "ambiguous-sender-address",
-                            "recovered": False,
-                        }
-                    )
         if unit.failed:
             # Only the unit's own evidence survives: the raw hop.
             hop = {"raw": raw_evidence}
