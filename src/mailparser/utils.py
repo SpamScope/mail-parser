@@ -32,6 +32,7 @@ import email.utils
 import functools
 import hashlib
 import inspect
+import ipaddress
 import json
 import logging
 import os
@@ -2077,24 +2078,66 @@ class SenderAddresses(NamedTuple):
 
     Attributes:
         addresses (list): IP address strings the receiving server wrote,
-            in the order they appear; empty when ``ambiguous``
-        ambiguous (bool): an address stands where the clause does not say
-            whether the server or the sender wrote it
+            in the order they appear, all of them the same address;
+            empty when ``ambiguous``
+        ambiguous (bool): the clause does not say which address the
+            server found: one stands where the server or the sender may
+            have written it, or the clause names more than one
     """
 
     addresses: list
     ambiguous: bool
 
 
-def sender_ip_candidates(received_header):
-    """
-    Return the IP addresses named in the ``from`` clause of a header.
+# A name may hold the text of an address ("static.4.3.2.1.example", the
+# reverse name many providers give): these characters around a match make
+# it a part of a name, not an address. ASCII only, so that an octet reads
+# the same whether it was decoded, escaped or replaced.
+_NAME_CHARS = frozenset(string.ascii_letters + string.digits + "._-")
+_IPV6_NAME_CHARS = _NAME_CHARS | {":"}
 
-    Only the ``from`` clause is searched: the ``by`` clause holds the
-    receiving server, whose IP must never be reported as the sender's.
-    The clause is isolated with ``get_from_clause()``, which anchors on
-    the RFC 5321 keywords — see its docstring for why a substring
-    search for ``"by"`` is spoofable (CWE-345).
+
+def _is_address_token(text, match, tag_ends):
+    """
+    Tell an address written on its own from one inside a longer name.
+
+    Args:
+        text (string): the ``from`` clause, its ``IPv6:`` tags blanked
+        match (re.Match): a match of ``REGXIP`` or ``REGXIP6`` in it
+        tag_ends (set): the offsets that follow a blanked ``IPv6:`` tag
+
+    Returns:
+        bool: False when a name character touches the match, as in
+        ``4.3.2.1.example``, ``host-1.2.3.4`` or ``1.2.3.4.5``
+    """
+    start, end = match.span()
+    glue = _IPV6_NAME_CHARS if ":" in match.group() else _NAME_CHARS
+    if start in tag_ends:
+        start -= len("IPv6:")
+    return text[start - 1 : start] not in glue and text[end : end + 1] not in (
+        glue
+    )
+
+
+def _address_key(text):
+    """
+    Return a value equal for two spellings of one IP address.
+
+    Args:
+        text (string): a match of ``REGXIP`` or ``REGXIP6``
+
+    Returns:
+        the parsed address, or the text when it is no valid address
+    """
+    try:
+        return ipaddress.ip_address(text)
+    except ValueError:
+        return text
+
+
+def from_clause_addresses(clause):
+    """
+    Return the IP addresses the receiving server wrote in a ``from`` clause.
 
     Within the clause two regions are sender-written, and both are
     excluded rather than trusted to look harmless:
@@ -2106,21 +2149,28 @@ def sender_ip_candidates(received_header):
       ``(helo=x)``, CommuniGate's ``(account a@b HELO x)`` — and what
       follows it in that comment.
 
-    Everything else was written by the receiving MTA, and a candidate
-    must additionally sit inside a ``(``/``[`` group, which is where an
-    MTA puts its own findings.  That last rule is what makes a
+    A candidate must additionally sit inside a ``(``/``[`` group, which
+    is where an MTA puts its own findings.  That rule is what makes a
     truncated clause fail closed: a multi-word HELO can end the clause
     early, but whatever it leaves behind is bare and so is not a
-    candidate.
+    candidate.  An address inside a longer name
+    (``static.4.3.2.1.example``) is a part of that name and no
+    candidate either.
 
-    A third region is nobody's for certain: what stands between the
-    first token of a comment and a HELO marker that comes later in it.
-    Exim writes nothing there, CommuniGate writes the account of the
-    sender, and a server that wrote ``(rdns [ip] helo=x)`` would put
-    the connection address there.  The two are the same text, so an
-    address in that region makes the clause ambiguous: no address is
-    returned, not even the others the clause names, because choosing
-    one would be choosing between the server and the sender.
+    What is left is not all the server's: it writes text the sender
+    chose next to its own finding, after it (Postfix ``(Authenticated
+    sender: x)`` and ``(Client CN "x")``, Courier ``(AUTH: LOGIN x)``,
+    Exim ``ident=x``) or before it (a HELO name with a comment in it
+    that the server records as it is, a reverse name).  Position does
+    not tell them apart, so the clause must name **one** address,
+    however many times: with two different ones it is ambiguous and no
+    address is returned.  Taking the last one returned the sender's.
+
+    The same holds for an address between the first token of a comment
+    and a HELO marker that comes later in it.  Exim writes nothing
+    there, CommuniGate writes the account of the sender, and a server
+    that wrote ``(rdns [ip] helo=x)`` would put the connection address
+    there: one text, two authors.
 
     The one concession is the Exim/CommuniGate layout ``from [ip]
     (helo=x)``, where the MTA writes the address as the first token
@@ -2131,18 +2181,19 @@ def sender_ip_candidates(received_header):
     verbatim, on a hop naming no other address.
 
     Args:
-        received_header (string): The received header string
+        clause (string): value of the ``from`` clause, without its keyword
 
     Returns:
         SenderAddresses: the addresses, and whether the clause is
         ambiguous
     """
+    if not clause:
+        return SenderAddresses([], False)
     # Blank the "IPv6:" tag with a non-space filler of the same width:
     # offsets stay aligned, and no new token boundary is created
     # inside the sender's own token.
-    from_part = _IPV6_TAG_RE.sub("_____", get_from_clause(received_header))
-    if not from_part:
-        return SenderAddresses([], False)
+    tag_ends = {match.end() for match in _IPV6_TAG_RE.finditer(clause)}
+    from_part = _IPV6_TAG_RE.sub("_____", clause)
 
     groups = group_spans(from_part)
     # A multi-word HELO can contain clause words and fake IPs. Once
@@ -2158,7 +2209,12 @@ def sender_ip_candidates(received_header):
     # family let one private literal at EHLO suppress the IPv6 scan and
     # hide the real sender.
     matches = sorted(
-        list(REGXIP.finditer(from_part)) + list(REGXIP6.finditer(from_part)),
+        (
+            match
+            for regex in (REGXIP, REGXIP6)
+            for match in regex.finditer(from_part)
+            if _is_address_token(from_part, match, tag_ends)
+        ),
         key=lambda m: m.start(),
     )
     kept = []
@@ -2178,7 +2234,30 @@ def sender_ip_candidates(received_header):
         # Exim/CommuniGate: the address is the first token because the
         # HELO name was recorded in the comment instead.
         candidates = [m.group() for m in kept if m.start() < first_token_end]
+    if len({_address_key(address) for address in candidates}) > 1:
+        return SenderAddresses([], True)
     return SenderAddresses(candidates, False)
+
+
+def sender_ip_candidates(received_header):
+    """
+    Return the IP addresses named in the ``from`` clause of a header.
+
+    Only the ``from`` clause is searched: the ``by`` clause holds the
+    receiving server, whose IP must never be reported as the sender's.
+    The clause is isolated with ``get_from_clause()``, which anchors on
+    the RFC 5321 keywords — see its docstring for why a substring
+    search for ``"by"`` is spoofable (CWE-345). What is read inside it
+    is the matter of ``from_clause_addresses()``.
+
+    Args:
+        received_header (string): The received header string
+
+    Returns:
+        SenderAddresses: the addresses, and whether the clause is
+        ambiguous
+    """
+    return from_clause_addresses(get_from_clause(received_header))
 
 
 def parse_received(received, *, defects=None):
@@ -2325,15 +2404,15 @@ def receiveds_parsing(
                     )
                     for key, item in values_by_clause.items()
                 }
-            # Only a clause with a HELO marker can be ambiguous: the
-            # test keeps the address scan away from every other header.
-            if (
-                "helo" in value.lower()
-                and sender_ip_candidates(value).ambiguous
-            ):
-                diagnostics.append(
-                    {"reason": "ambiguous-sender-address", "recovered": False}
-                )
+                # The clause as split above: no second scan of the header.
+                origin = values_by_clause.get("from", "")
+                if from_clause_addresses(origin).ambiguous:
+                    diagnostics.append(
+                        {
+                            "reason": "ambiguous-sender-address",
+                            "recovered": False,
+                        }
+                    )
         if unit.failed:
             # Only the unit's own evidence survives: the raw hop.
             hop = {"raw": raw_evidence}

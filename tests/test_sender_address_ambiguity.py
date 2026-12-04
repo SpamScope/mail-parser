@@ -1,0 +1,360 @@
+"""The ``from`` clause of a trusted hop names one sender address, or none.
+
+A receiving server writes text the sender chose next to the address it
+found: the authenticated user, the name of a certificate, an ident
+reply after it, a HELO name or a reverse name before it. The clause is
+attributed only when every address it names is the same one.
+"""
+
+import sys
+
+import pytest
+from work_budget import bounded_text_work
+
+import mailparser
+from mailparser import utils
+from mailparser.const import REGXIP
+from mailparser.core import MailParser
+from mailparser.utils import SenderAddresses, from_clause_addresses
+
+DATE = "Thu, 01 Oct 2026 12:00:00 +0000"
+SERVER = "45.33.32.156"
+OLDER = f"from forged.example ([9.9.9.9]) by mx.example; {DATE}"
+_AMBIGUOUS = {
+    "reason": "ambiguous-sender-address",
+    "recovered": False,
+    "header": "received",
+    "occurrence": 0,
+}
+
+
+def _wire(*received):
+    """Return a message with the given trace headers, newest first."""
+    return (
+        "".join(f"Received: {value}\r\n" for value in received)
+        + "Subject: intact\r\n\r\nbody"
+    )
+
+
+def _mail(origin, *, older=OLDER):
+    """Parse a trusted hop with ``origin`` above a hop the sender wrote."""
+    hop = f"from {origin} by mx.example with ESMTP id 4Xk1; {DATE}"
+    return mailparser.parse_from_bytes(_wire(hop, older).encode())
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        # Postfix: the SASL user and the certificate name follow the
+        # address the server found
+        f"helo.example (rdns.example [{SERVER}])"
+        " (Authenticated sender: 8.8.8.8)",
+        f"helo.example (rdns.example [{SERVER}])"
+        " (Authenticated sender: user@[8.8.8.8])",
+        f"helo.example (rdns.example [{SERVER}])"
+        " (using TLSv1.3 with cipher TLS_AES_256_GCM_SHA384 (256/256 bits))"
+        ' (Client CN "8.8.8.8", Issuer "ca" (verified OK))',
+        # Courier
+        f"helo.example (rdns.example [{SERVER}]) (AUTH: LOGIN 8.8.8.8)",
+        # Exim without a HELO marker: the ident reply
+        f"helo.example ([{SERVER}] ident=8.8.8.8)",
+        f"helo.example ([{SERVER}]:45321 ident=[IPv6:2001:4860:4860::8888])",
+        # a private one would send the walk on to the forged hop
+        f"helo.example (rdns.example [{SERVER}])"
+        " (Authenticated sender: 10.0.0.1)",
+        f"helo.example ({SERVER}) (8.8.8.8)",
+    ],
+)
+def test_identity_text_after_the_server_address_is_ambiguous(origin):
+    """An address in text the sender chose is never the sender IP."""
+    mail = _mail(origin)
+
+    assert mail.get_server_ipaddress("mx.example") is None
+    assert mail.has_defects is True
+    defect = mail.received_header_defects[0]
+    assert {key: defect[key] for key in _AMBIGUOUS} == _AMBIGUOUS
+    assert (
+        defect["raw"]
+        == f"from {origin} by mx.example with ESMTP id 4Xk1; {DATE}"
+    )
+    assert len(mail.received_header_defects) == 1
+    # the evidence stays whole, and so does the neighbouring hop
+    assert mail.received[-1]["from"] == origin
+    assert mail.received[-1]["by"] == "mx.example"
+    assert mail.received[0]["from"] == "forged.example ([9.9.9.9])"
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        # a HELO name with a comment in it, recorded as it is
+        f"evil.example (8.8.8.8) (unknown [{SERVER}])",
+        f"evil.example (rdns.example [8.8.8.8]) (unknown [{SERVER}])",
+        # the reverse name and the ident user come first
+        f"helo.example (8.8.8.8 [{SERVER}] (may be forged))",
+        f"helo.example (8.8.8.8@rdns.example [{SERVER}])",
+        # a HELO word before a literal is a marker or a host named so
+        f"unknown (HELO [192.168.1.2]) ({SERVER})",
+        f"unknown (EHLO [8.8.8.8]) ({SERVER})",
+    ],
+)
+def test_identity_text_before_the_server_address_is_ambiguous(origin):
+    """Position does not tell the two authors apart: no first, no last."""
+    mail = _mail(origin)
+
+    assert mail.get_server_ipaddress("mx.example") is None
+    assert [d["reason"] for d in mail.received_header_defects] == [
+        "ambiguous-sender-address"
+    ]
+    assert mail.received[-1]["from"] == origin
+
+
+@pytest.mark.parametrize(
+    ("origin", "expected"),
+    [
+        (f"helo.example (rdns.example [{SERVER}])", SERVER),
+        (
+            f"helo.example (rdns.example [{SERVER}])"
+            " (using TLSv1.3 with cipher TLS_AES_256_GCM_SHA384"
+            " (256/256 bits)) (Client did not present a certificate)"
+            " (Authenticated sender: user@sender.example)",
+            SERVER,
+        ),
+        # one address, named more than once
+        (f"{SERVER} (EHLO helo.example) ({SERVER})", SERVER),
+        (f"helo.example ({SERVER}) (rdns.example [{SERVER}])", SERVER),
+        (f"unknown (HELO [{SERVER}]) ({SERVER})", SERVER),
+        (f"helo.example ([{SERVER}] ident={SERVER})", SERVER),
+        # two spellings of one address: the last is returned as written
+        (
+            "helo.example ([IPv6:2600:3c01::1]) ([2600:3C01:0::1])",
+            "2600:3C01:0::1",
+        ),
+        ("helo.example (softdnserr [::ffff:45.33.32.156])", SERVER),
+        (f"helo.example (HELO helo.example) (user@{SERVER})", SERVER),
+        ("helo.example (Authenticated sender: user@sender.example)", None),
+    ],
+)
+def test_clause_that_names_one_address_is_attributed(origin, expected):
+    """The layouts of the servers keep their address and report nothing."""
+    mail = _mail(origin)
+
+    assert mail.get_server_ipaddress("mx.example") == expected
+    assert mail.received_header_defects == []
+    assert mail.has_defects is False
+
+
+@pytest.mark.parametrize(
+    ("origin", "expected"),
+    [
+        # reverse names that hold the address, or the address reversed
+        (
+            "helo.example (static.156.32.33.45.clients.your-server.de"
+            f" [{SERVER}])",
+            SERVER,
+        ),
+        (f"helo.example (45.33.32.156.dynamic.example [{SERVER}])", SERVER),
+        (f"helo.example (host-8.8.8.8.example [{SERVER}])", SERVER),
+        (f"helo.example (8.8.8.8.evil.example [{SERVER}])", SERVER),
+        (f"helo.example (8.8.8.8. [{SERVER}])", SERVER),
+        (f"helo.example (ip8.8.8.8 [{SERVER}])", SERVER),
+        (f"helo.example (1.2.3.4.5 [{SERVER}])", SERVER),
+        (f"helo.example (2001:db8::1:x [{SERVER}])", SERVER),
+        (
+            f"helo.example (rdns.example [{SERVER}])"
+            " (Authenticated sender: user@8.8.8.8.evil.example)",
+            SERVER,
+        ),
+        # a name alone is no address either
+        ("helo.example (8.8.8.8.evil.example)", None),
+        ("8.8.8.8.evil.example (helo=x)", None),
+    ],
+)
+def test_address_inside_a_name_is_no_address(origin, expected):
+    """A name that holds the text of an address stays a name."""
+    mail = _mail(origin)
+
+    assert mail.get_server_ipaddress("mx.example") == expected
+    assert mail.received_header_defects == []
+
+
+@pytest.mark.parametrize(
+    ("origin", "expected"),
+    [
+        (f"{SERVER} (EHLO 192.168.1.2) ({SERVER})", SERVER),
+        (f"unknown (EHLO 8.8.8.8) ({SERVER})", SERVER),
+        (f"unknown (ehlo=8.8.8.8) ({SERVER})", SERVER),
+        (f"helo.example ([{SERVER}] EHLO 8.8.8.8)", SERVER),
+        # a host named "ehlo" in front of the address the server found
+        (f"8.8.8.8 (ehlo [{SERVER}])", SERVER),
+        ("unknown (EHLO 8.8.8.8)", None),
+    ],
+)
+def test_ehlo_marker_excludes_its_argument(origin, expected):
+    """The name after EHLO is the sender's, as the one after HELO."""
+    mail = _mail(origin)
+
+    assert mail.get_server_ipaddress("mx.example") == expected
+    assert mail.received_header_defects == []
+
+
+@pytest.mark.parametrize(
+    "parse", [mailparser.parse_from_string, mailparser.parse_from_bytes]
+)
+@pytest.mark.parametrize(
+    "digits",
+    [
+        "٨.٨.٨.٨",
+        "８.８.８.８",
+        "8.8.8.٨",
+    ],
+)
+def test_digits_of_another_script_are_no_address(parse, digits):
+    """RFC 5321 section 4.1.3 builds an address from ASCII digits."""
+    assert REGXIP.fullmatch(digits) is None
+    hop = f"from helo.example (rdns.example [{digits}]) by mx.example; {DATE}"
+    wire = _wire(hop, OLDER)
+    mail = parse(
+        wire if parse is mailparser.parse_from_string else wire.encode()
+    )
+
+    # no address on the trusted hop: the walk ends there
+    assert mail.get_server_ipaddress("mx.example") is None
+    assert [d["reason"] for d in mail.received_header_defects] in (
+        [],
+        ["invalid-utf8"],
+    )
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 9, 5),
+    reason="ipaddress accepts a leading zero before Python 3.9.5",
+)
+def test_candidate_that_is_no_address_ends_the_walk():
+    """Only a private address sends the walk on to an older hop."""
+    mail = _mail("helo.example (rdns.example [01.2.3.4])")
+
+    assert mail.get_server_ipaddress("mx.example") is None
+    assert mail.received_header_defects == []
+
+
+def test_unparsable_candidate_is_not_read_as_private(monkeypatch):
+    """Whatever the candidate is, the forged hop below is not reached."""
+    answers = iter([["no-address"], ["9.9.9.9"]])
+    monkeypatch.setattr(
+        MailParser, "_sender_ip_candidates", lambda self, header: next(answers)
+    )
+
+    assert _mail("helo.example").get_server_ipaddress("mx.example") is None
+
+
+def test_private_address_still_follows_the_chain():
+    """An internal relay is no sender: the next trusted hop is read."""
+    older = f"from helo.example ([{SERVER}]) by mx.example; {DATE}"
+    mail = _mail("relay.internal (relay.internal [10.0.0.5])", older=older)
+
+    assert mail.get_server_ipaddress("mx.example") == SERVER
+
+
+def test_attribution_reads_the_text_the_parse_read():
+    """NFC joins ``=`` and U+0338 into another character: the marker of
+    the stored text must stay a marker when the address is attributed."""
+    origin = f"helo.example ([{SERVER}] helo≠ 8.8.8.8)"
+    hop = f"from {origin} by mx.example; {DATE}"
+    mail = mailparser.parse_from_string(_wire(hop, OLDER))
+
+    assert mail.get_server_ipaddress("mx.example") == SERVER
+    assert mail.received_header_defects == []
+
+
+@pytest.mark.parametrize(
+    "parse", [mailparser.parse_from_string, mailparser.parse_from_bytes]
+)
+def test_octet_outside_ascii_is_no_name_character(parse):
+    """The bytes entry point indexes it as U+FFFD, the str one as a
+    letter: both readings, and the parse, must agree on the clause."""
+    hop = (
+        f"from helo.example (r\u00e98.8.8.8 [{SERVER}]) by mx.example; {DATE}"
+    )
+    wire = _wire(hop, OLDER)
+    mail = parse(
+        wire if parse is mailparser.parse_from_string else wire.encode()
+    )
+
+    assert mail.get_server_ipaddress("mx.example") is None
+    assert [d["reason"] for d in mail.received_header_defects] == [
+        "ambiguous-sender-address"
+    ]
+
+
+def test_trust_string_is_still_compared_after_normalisation():
+    """The caller's string matches a hop whose name is written decomposed."""
+    hop = f"from helo.example ([{SERVER}]) by mx.café.example; {DATE}"
+    mail = mailparser.parse_from_string(_wire(hop))
+
+    assert mail.get_server_ipaddress("mx.café.example") == SERVER
+
+
+@pytest.mark.parametrize(
+    ("clause", "expected"),
+    [
+        ("", SenderAddresses([], False)),
+        ("helo.example", SenderAddresses([], False)),
+        (f"helo.example ([{SERVER}])", SenderAddresses([SERVER], False)),
+        (
+            f"helo.example ({SERVER}) ([{SERVER}])",
+            SenderAddresses([SERVER, SERVER], False),
+        ),
+        (f"helo.example ([{SERVER}]) (8.8.8.8)", SenderAddresses([], True)),
+        # the first token is the HELO name, never a second address
+        (f"[8.8.8.8] ([{SERVER}])", SenderAddresses([SERVER], False)),
+        (f"[{SERVER}] (helo=x)", SenderAddresses([SERVER], False)),
+    ],
+)
+def test_from_clause_addresses(clause, expected):
+    """The helper says what the clause names and whether it is ambiguous."""
+    assert from_clause_addresses(clause) == expected
+
+
+def test_only_the_ambiguous_hop_is_reported():
+    """Each hop carries its own occurrence; its neighbours report nothing."""
+    clean = f"from a.example (a.example [{SERVER}]) by mx.example; {DATE}"
+    doubt = (
+        f"from b.example (b.example [{SERVER}])"
+        f" (Authenticated sender: 8.8.8.8) by mx.example; {DATE}"
+    )
+    mail = mailparser.parse_from_bytes(_wire(clean, doubt, clean).encode())
+
+    assert [
+        (d["reason"], d["occurrence"], d["raw"])
+        for d in mail.received_header_defects
+    ] == [("ambiguous-sender-address", 1, doubt)]
+    assert [hop["by"] for hop in mail.received] == ["mx.example"] * 3
+    # the hop above it is trusted and names one address
+    assert mail.get_server_ipaddress("mx.example") == SERVER
+
+
+def test_hops_are_scanned_within_the_parse_budget():
+    """Every hop is examined once more at parse time, in linear work."""
+    hop = (
+        f"from helo.example (rdns.example [{SERVER}]) (8.8.8.8)"
+        f" by mx.example; {DATE}"
+    )
+    raw = _wire(*[hop] * 400)
+
+    names = ("split_received", "helo_argument_spans")
+    with bounded_text_work(utils, names, len(raw)):
+        mail = mailparser.parse_from_string(raw)
+
+    assert len(mail.received_header_defects) == 400
+
+
+def test_many_distinct_addresses_are_compared_in_linear_work():
+    """An attacker-sized clause is one scan and one set of addresses."""
+    count = 20000
+    origin = "helo.example " + " ".join(
+        f"({index >> 8 & 255}.{index & 255}.1.1)" for index in range(count)
+    )
+
+    with bounded_text_work(utils, ("group_spans",), len(origin)):
+        assert from_clause_addresses(origin) == SenderAddresses([], True)

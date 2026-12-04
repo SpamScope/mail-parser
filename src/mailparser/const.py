@@ -35,10 +35,12 @@ BOUNDARY_NOT_BCHARS_RE = re.compile(r"[^0-9A-Za-z'()+_,\-./:=? ]")
 # class followed by one bounded run cannot backtrack.
 _BASE64_PAYLOAD_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 
-# IPv4 pattern - validates octet range (0-255) per RFC 791
+# IPv4 pattern - validates octet range (0-255) per RFC 791.  The digits
+# are ASCII: ``\d`` also matches the digits of every other script, which
+# are no address (RFC 5321 section 4.1.3 builds Snum from DIGIT).
 REGXIP = re.compile(
-    r"(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}"
-    r"(?:25[0-5]|2[0-4]\d|[01]?\d\d?)"
+    r"(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}"
+    r"(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)"
 )
 
 # IPv6 pattern - matches standard and common compressed forms per RFC 5952

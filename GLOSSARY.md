@@ -40,6 +40,18 @@ The ordered sequence of hops a message declares, first hop first. It is the
 sender's and relays' claim, not a verified route.
 _Avoid_: Route, graph
 
+**Sender address**:
+The network address a receiving server found for the client that handed it the
+message, as that server declares it in its own hop. A hop that names two
+different addresses declares none.
+_Avoid_: Sender IP of the message, origin IP
+
+**Identity text**:
+Text of a hop that the receiving server copied from what the sender said of
+itself: the greeting name, the authenticated user, the certificate name, the
+reverse name. It is evidence of the claim, never a sender address.
+_Avoid_: Client info
+
 **Message structure**:
 The combined view of a message: its main headers, its delivery path and its
 MIME tree. The delivery path and the MIME tree are separate structures with no

@@ -261,10 +261,17 @@ cannot be interpreted keeps `hop`, `delay` and `raw`, the header as written, and
 that contains the string `trust` (the name of your own mail server). Only the `from` clause of that
 hop is searched, the sender-supplied HELO name is excluded, and the result is `None` when the hop
 names no public IP. Attribution never falls back to older `Received` headers, which the sender is
-free to forge. It is also `None` when an address stands where the hop does not say who wrote it:
-between the first word of a comment and a HELO marker later in it, where CommuniGate writes the
-account of the sender (`(account 8.8.8.8@evil.example HELO x)`). Such a hop gets the
-`ambiguous-sender-address` entry in `received_header_defects`, whether or not it is the trusted one.
+free to forge. It is also `None` when the hop does not say which address its server found. A server
+writes text the sender chose next to its own finding: the authenticated user
+(`(Authenticated sender: 8.8.8.8)`), the name of a client certificate, an ident reply, a HELO name
+with a comment in it. So the clause must name one address, however many times: with two different
+ones none is returned, neither the first nor the last. The same holds for an address between the
+first word of a comment and a HELO marker later in it, where CommuniGate writes the account of the
+sender (`(account 8.8.8.8@evil.example HELO x)`). An address inside a longer name
+(`static.4.3.2.1.example`, the reverse name many providers give) is part of the name and no address.
+A hop that names no single address gets the `ambiguous-sender-address` entry in
+`received_header_defects`, whether or not it is the trusted one. A candidate that is no valid IP
+address ends the search too: only a private address sends it on to the next trusted hop.
 
 ## Message structure
 

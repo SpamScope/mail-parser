@@ -11,6 +11,9 @@ _KEYWORD = re.compile(
     re.I,
 )
 _FWS = " \t\r\n"
+# Words a server writes before the name the client gave: qmail and
+# CommuniGate write HELO, Yahoo EHLO, whichever command the client sent.
+_HELO_MARKERS = ("helo", "ehlo", "ehelo")
 _ENVELOPE_MARKERS = {
     name: re.compile(re.escape(name) + r"\s+<", re.I | re.ASCII)
     for name in ("envelope-from", "envelope-sender")
@@ -162,7 +165,7 @@ def helo_argument_spans(value, groups, markers=None):
             if index > start and value[index - 1] not in _FWS + "(":
                 continue
             width = 5 if value[index : index + 5].lower() == "ehelo" else 4
-            if value[index : index + width].lower() not in ("helo", "ehelo"):
+            if value[index : index + width].lower() not in _HELO_MARKERS:
                 continue
             argument = index + width
             if argument >= end or value[argument] not in _FWS + "=":

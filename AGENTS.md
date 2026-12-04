@@ -452,7 +452,7 @@ search with `None`. Never resume the walk on that case — older `Received` head
 the sender, so "extraction failed" would become "returns the sender's chosen IP".
 
 Candidate addresses come only from the `from` clause (`utils.get_from_clause()`, which ends at the
-next top-level RFC 5321 keyword). Inside it, `utils.sender_ip_candidates()` applies one positional rule, because
+next top-level RFC 5321 keyword). Inside it, `utils.from_clause_addresses()` applies positional rules, because
 **text cannot be classified by what it looks like** — a closed `[...]` pair the sender wrote is
 byte-identical to one the MTA wrote, and `EHLO [8.8.8.8]` is a form RFC 5321 §4.1.3 requires:
 
@@ -466,13 +466,29 @@ byte-identical to one the MTA wrote, and `EHLO [8.8.8.8]` is a form RFC 5321 §4
   `(account 8.8.8.8@evil.example HELO x)` while only the marker's tail was excluded;
 - an address **between that first token and the marker** makes the clause **ambiguous**: the same text
   is the sender's account in `[ip] (account 8.8.8.8 HELO x)` and the connection address in
-  `8.8.8.8 (rdns [ip] helo=x)`. `sender_ip_candidates()` then returns no address at all, not even the
+  `8.8.8.8 (rdns [ip] helo=x)`. `from_clause_addresses()` then returns no address at all, not even the
   first token of the clause or of the comment, and `receiveds_parsing()` records
   `ambiguous-sender-address` for that hop at parse time, trusted or not. Do not test the shape of
   that text instead (`8.8.8.8` alone, `[8.8.8.8]@evil` and `ident=8.8.8.8` pass any lexical check,
   and qmail's `(user@ip)` fails one), and do not choose one of the two readings;
 - a candidate must sit **inside a `(`/`[` group** (`utils.group_spans()`), which is what makes a
   clause truncated by a multi-word HELO fail closed — what it leaves behind is bare;
+- the clause must name **one address**, however many times (`_address_key()` compares the parsed
+  addresses): two different candidates make it ambiguous as above. A server writes sender text
+  after its finding (Postfix `(Authenticated sender: x)` and `(Client CN "x")`, Courier
+  `(AUTH: LOGIN x)`, Exim `ident=x`) and before it (a multi-word HELO recorded as it is, a reverse
+  name, an ident user), so neither "the last" nor "the first group" is the server's: the last
+  returned `8.8.8.8` for `(rdns [ip]) (Authenticated sender: 8.8.8.8)`, the first would for
+  `evil (8.8.8.8) (unknown [ip])`. `(HELO [192.168.1.2]) (ip)` is ambiguous for the same reason: a
+  HELO word before a literal is a marker or a host named so;
+- an address **inside a longer name** is no candidate (`_is_address_token()`: a match touched by an
+  ASCII letter, digit, `.`, `-` or `_`; `:` too for IPv6). Reverse names hold addresses, often
+  reversed (`static.4.3.2.1.clients.example [1.2.3.4]`), and would make most such hops ambiguous.
+  This is the one lexical test, and it only tells a name from an address written on its own, never
+  the server from the sender. Keep the characters ASCII: the attribution reads the header index and
+  the parse reads the stored text, and an octet outside ASCII is a letter in one and U+FFFD or an
+  escape in the other. `REGXIP` uses `[0-9]` for the same reason and because `\d` matches the digits
+  of every script;
 - IPv4 and IPv6 matches are merged **positionally**, never family-first: choosing IPv4 first let
   one private literal at EHLO suppress the IPv6 scan and hide the real sender.
 
@@ -481,7 +497,15 @@ each candidate makes attribution quadratic on attacker-chosen trace fields.
 
 Only concession: `from [ip] (helo=x)` (Exim/CommuniGate), accepted when there is no other
 candidate and the marker is in a group. Keep marker recognition inside the structural scanner; do not reintroduce regex
-lookbehind patches for each new HELO layout.
+lookbehind patches for each new HELO layout. The marker words are `helo`, `ehlo` and `ehelo`.
+
+The parse and the attribution read the same clause the same way: `receiveds_parsing()` gives the
+`from` clause it split to `utils.from_clause_addresses()` for every hop (no pre-filter on the text:
+any clause can be ambiguous), and `get_server_ipaddress()` gives it the header as stored. Only the
+trust string is compared with the NFC text, never the structure: NFC joins `=` or `>` with U+0338
+into another character, and `helo=` stopped being a marker for the attribution alone. A candidate
+that `ipaddress` refuses (`01.2.3.4`) ends the walk like a missing one; only a private address is
+an internal relay.
 
 **Unexpected-exception nets**: two nets keep an unexpected exception from leaving the documented
 hierarchy (CWE-248). The outer net turns any `Exception` that is not a `MailParserError` into

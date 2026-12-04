@@ -435,7 +435,8 @@ def test_many_ip_groups_have_bounded_attribution_work(monkeypatch):
     header = "from sender " + "(9.9.9.9) " * count + f"by mx.example; {DATE}"
     mail = _mail(header)
     assert mail.get_server_ipaddress("mx.example") == "9.9.9.9"
-    assert accesses < 20 * count
+    # Two scans of the clause: the parse and the attribution.
+    assert accesses < 40 * count
 
 
 @pytest.mark.parametrize("malformed", [False, True])
