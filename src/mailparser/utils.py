@@ -2207,23 +2207,24 @@ def from_clause_addresses(clause):
     """
     Return the IP addresses the receiving server wrote in a ``from`` clause.
 
-    Within the clause two regions are sender-written, and both are
-    excluded rather than trusted to look harmless:
+    Within the clause two places hold the name the sender gave, and an
+    address there is tolerated beside the one of the server:
 
     * **the first token** — the HELO name.  It may be an address
       literal (``EHLO [8.8.8.8]``, the form RFC 5321 section 4.1.4 asks
       of a client with no name), so it is never a candidate.
-    * **an explicit HELO argument** inside a comment — Exim's
-      ``(helo=x)``, CommuniGate's ``(account a@b HELO x)`` — and what
-      follows it in that comment.
+    * **the argument of a HELO marker** inside a comment — Exim's
+      ``(helo=x)``, CommuniGate's ``(account a@b HELO x)``: the one
+      token after the marker.
 
-    A candidate must additionally sit inside a ``(``/``[`` group, which
-    is where an MTA puts its own findings.  That rule is what makes a
-    truncated clause fail closed: a multi-word HELO can end the clause
-    early, but whatever it leaves behind is bare and so is not a
-    candidate.  An address inside a longer name
-    (``static.4.3.2.1.example``) is a part of that name and no
-    candidate either.
+    Every other address of the clause is a candidate, wherever it
+    stands: in a comment, in a quoted string or bare.  A server that
+    records a HELO name of several words as it is lets the sender open
+    a quoted string or a comment around the comment the server writes
+    next; asking for an address "inside a group" then dropped the
+    address of the server and kept the sender's.  An address inside a
+    longer name (``static.4.3.2.1.example``) is a part of that name
+    and no candidate.
 
     What is left is not all the server's: it writes text the sender
     chose next to its own finding, after it (Postfix ``(Authenticated
@@ -2234,11 +2235,15 @@ def from_clause_addresses(clause):
     however many times: with two different ones it is ambiguous and no
     address is returned.  Taking the last one returned the sender's.
 
-    The same holds for an address between the first token of a comment
-    and a HELO marker that comes later in it.  Exim writes nothing
-    there, CommuniGate writes the account of the sender, and a server
-    that wrote ``(rdns [ip] helo=x)`` would put the connection address
-    there: one text, two authors.
+    Inside a comment with a HELO marker only two things are read: the
+    first token, where Exim writes the connection address
+    (``([ip]:port helo=x)``), and the argument.  An address anywhere
+    else in it makes the clause ambiguous: between the first token and
+    the marker CommuniGate writes the account of the sender and a
+    server that wrote ``(rdns [ip] helo=x)`` would put its finding;
+    after the argument Exim writes the ident reply, and a marker the
+    sender left open (``(helo=y`` at the end of a HELO name) is
+    followed by the comment of the server itself.
 
     The one concession is the Exim/CommuniGate layout ``from [ip]
     (helo=x)``, where the MTA writes the address as the first token
@@ -2278,8 +2283,8 @@ def from_clause_addresses(clause):
     # promote the trailing sender text. Exclude through the enclosing
     # group's end, while retaining the connection IP an MTA writes as
     # the first token of that comment.
-    markers = []
-    helo_spans = helo_argument_spans(from_part, groups, markers)
+    arguments = []
+    helo_spans = helo_argument_spans(from_part, groups, arguments)
     first_token_end = len(from_part.split(" ", 1)[0])
 
     # Merge both families positionally.  Choosing IPv4 over IPv6 by
@@ -2301,14 +2306,10 @@ def from_clause_addresses(clause):
         index = _span_index(match.start(), helo_spans)
         if index < 0:
             kept.append(match)
-        elif match.start() < markers[index]:
+        elif not arguments[index][0] <= match.start() < arguments[index][1]:
             return SenderAddresses([], True)
 
-    candidates = [
-        m.group()
-        for m in kept
-        if m.start() >= first_token_end and _span_index(m.start(), groups) >= 0
-    ]
+    candidates = [m.group() for m in kept if m.start() >= first_token_end]
     if (
         not candidates
         and helo_spans
@@ -2328,6 +2329,13 @@ def from_clause_addresses(clause):
     return SenderAddresses(candidates, False)
 
 
+# The word "by" where the scanner would read a keyword if nothing
+# enclosed it: after white space or a delimiter, before white space.
+_BY_WORD_RE = re.compile(
+    r"(?:^|(?<=[ \t\r\n()\[\]\"<]))by(?=[ \t\r\n]|$)", re.I | re.A
+)
+
+
 def clause_sender_addresses(clauses):
     """
     Return the addresses of the ``from`` clause of split trace clauses.
@@ -2339,6 +2347,15 @@ def clause_sender_addresses(clauses):
     ``by`` ends the clause inside the name, before the comment of the
     server, and what the clause then holds is the sender's alone. Such
     a clause names no address, and it is ambiguous when it holds one.
+
+    The ``by`` clause must not hold the word again, inside a comment
+    or a quoted string: one opened after the keyword in the name and
+    closed by a later field of the sender (the recipient, the
+    authenticated user) hides the ``by`` of the server from the
+    scanner, and the sender's is then the only one. The word is not
+    looked for in the clauses after it: Exim writes the envelope
+    sender there, and ``<"x by q"@evil.example>`` would let every
+    sender take the address away from a hop that is in order.
 
     Args:
         clauses (list): (keyword, value) tuples of ``split_received()``
@@ -2352,7 +2369,11 @@ def clause_sender_addresses(clauses):
         return SenderAddresses([], False)
     index = keywords.index("from")
     found = from_clause_addresses(clauses[index][1])
-    if keywords[index + 1 : index + 2] != ["by"] or keywords.count("by") != 1:
+    if (
+        keywords[index + 1 : index + 2] != ["by"]
+        or keywords.count("by") != 1
+        or _BY_WORD_RE.search(clauses[index + 1][1])
+    ):
         return SenderAddresses([], bool(found.addresses) or found.ambiguous)
     return found
 

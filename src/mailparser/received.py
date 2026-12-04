@@ -111,14 +111,15 @@ def extract_envelope_address(value, *, marker=None, defects=None):
     return address
 
 
-def helo_argument_spans(value, groups, markers=None):
+def helo_argument_spans(value, groups, arguments=None):
     """Return sender-controlled HELO tails within ordered comment spans.
 
     Args:
         value (str): the from clause, excluding its keyword.
         groups (list): structural spans from the trace scanner.
-        markers (list): optional destination for the offset of the HELO
-            marker of each exclusion, in the same order.
+        arguments (list): optional destination for the (start, end) of
+            the HELO argument of each exclusion, in the same order: the
+            one token after the marker, empty when a comment follows it.
 
     Returns:
         list: ordered (start, end) exclusions, at most one per comment.
@@ -187,8 +188,8 @@ def helo_argument_spans(value, groups, markers=None):
                 and value[argument] in "(["
             ):
                 continue
-            if markers is not None:
-                markers.append(index)
+            if arguments is not None:
+                arguments.append(_argument_token(value, argument, end))
             if not first_token:
                 # Never past the marker: one glued inside the first token
                 # ("rdns(helo=x).example") keeps its argument excluded.
@@ -196,6 +197,27 @@ def helo_argument_spans(value, groups, markers=None):
             spans.append((index, end))
             break
     return spans
+
+
+def _argument_token(value, start, end):
+    """Return the span of the one token a HELO marker introduces.
+
+    Args:
+        value (str): the from clause, excluding its keyword.
+        start (int): offset that follows the marker and its white space.
+        end (int): offset that follows the last character of the comment.
+
+    Returns:
+        tuple: (start, stop). A HELO argument is one word (RFC 5321
+        section 4.1.1.1); a comment in its place is no argument, so the
+        text a server writes after a marker the sender left open is
+        never taken for one.
+    """
+    stop = start
+    if start < end and value[start] != "(":
+        while stop < end and value[stop] not in _FWS:
+            stop += 1
+    return start, stop
 
 
 def _first_token_end(value, start, end):

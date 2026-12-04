@@ -12,7 +12,7 @@ import pytest
 from work_budget import bounded_text_work
 
 import mailparser
-from mailparser import utils
+from mailparser import received, utils
 from mailparser.const import IPV4_TOKEN_RE, IPV6_TOKEN_RE, REGXIP
 from mailparser.core import MailParser
 from mailparser.utils import SenderAddresses, from_clause_addresses
@@ -204,9 +204,9 @@ def test_ehlo_marker_excludes_its_argument(origin, expected):
 @pytest.mark.parametrize(
     "digits",
     [
-        "٨.٨.٨.٨",
-        "８.８.８.８",
-        "8.8.8.٨",
+        "\u0668.\u0668.\u0668.\u0668",
+        "\uff18.\uff18.\uff18.\uff18",
+        "8.8.8.\u0668",
     ],
 )
 def test_digits_of_another_script_are_no_address(parse, digits):
@@ -259,7 +259,7 @@ def test_private_address_still_follows_the_chain():
 def test_attribution_reads_the_text_the_parse_read():
     """NFC joins ``=`` and U+0338 into another character: the marker of
     the stored text must stay a marker when the address is attributed."""
-    origin = f"helo.example ([{SERVER}] helo≠ 8.8.8.8)"
+    origin = f"helo.example ([{SERVER}] helo=\u03388.8.8.8)"
     hop = f"from {origin} by mx.example; {DATE}"
     mail = mailparser.parse_from_string(_wire(hop, OLDER))
 
@@ -289,10 +289,10 @@ def test_octet_outside_ascii_is_no_name_character(parse):
 
 def test_trust_string_is_still_compared_after_normalisation():
     """The caller's string matches a hop whose name is written decomposed."""
-    hop = f"from helo.example ([{SERVER}]) by mx.café.example; {DATE}"
+    hop = f"from helo.example ([{SERVER}]) by mx.cafe\u0301.example; {DATE}"
     mail = mailparser.parse_from_string(_wire(hop))
 
-    assert mail.get_server_ipaddress("mx.café.example") == SERVER
+    assert mail.get_server_ipaddress("mx.caf\u00e9.example") == SERVER
 
 
 @pytest.mark.parametrize(
@@ -651,3 +651,95 @@ def test_clause_is_read_when_one_by_follows_it(hop, expected, reasons):
 def test_clause_that_is_no_token_and_comment_gives_no_address(clause):
     """Called on a clause of its own, the helper refuses these too."""
     assert from_clause_addresses(clause) == SenderAddresses([], False)
+
+
+@pytest.mark.parametrize(
+    "hop",
+    [
+        # a quoted string opened after the sender's "by", closed by the
+        # recipient: the "by" of the server is inside it
+        f'from x ([8.8.8.8]) by z " (rdns.example [{SERVER}]) {_TAIL}'
+        ' for <"a\\"b"@mx.example>',
+        f'from x ([10.0.0.1]) by z " (rdns.example [{SERVER}]) {_TAIL}'
+        ' for <"a\\"b"@mx.example>',
+        # the same with a comment
+        f"from x ([8.8.8.8]) by z ( (rdns.example [{SERVER}]) {_TAIL}"
+        ' for <")\\""@mx.example>',
+        f"from x ([8.8.8.8]) by z ( (rdns.example [{SERVER}]) {_TAIL}"
+        " for <u)@mx.example>",
+        # no keyword in the name: the "by" comes from the recipient
+        f'from x ([8.8.8.8]) " (rdns.example [{SERVER}]) {_TAIL}'
+        ' for <" by z \\""@mx.example>',
+        # the quote hides the comment of the server alone
+        f'from x ([8.8.8.8]) " (rdns.example [{SERVER}])'
+        f' (Authenticated sender: a"(b) {_TAIL}',
+        f'from x ([10.0.0.1]) " (rdns.example [{SERVER}])'
+        f' (Authenticated sender: a"(b) {_TAIL}',
+        # a HELO marker left open takes the comment of the server in
+        f"from x ([8.8.8.8]) (helo=y (rdns.example [{SERVER}])"
+        f" (Authenticated sender: a)) {_TAIL}",
+        # an address outside every group is one more address
+        f"from x 8.8.8.8 (rdns.example [{SERVER}]) {_TAIL}",
+    ],
+)
+@pytest.mark.parametrize(
+    "parse", [mailparser.parse_from_string, mailparser.parse_from_bytes]
+)
+def test_address_of_the_server_cannot_be_hidden(parse, hop):
+    """Where a server records the name of the sender as it is, a quoted
+    string or a comment opened in it runs over the text the server
+    writes next. Every address of the clause counts, whatever encloses
+    it, and the ``by`` clause must not hold another ``by``."""
+    wire = _wire(f"{hop}; {DATE}", OLDER)
+    mail = parse(
+        wire if parse is mailparser.parse_from_string else wire.encode()
+    )
+
+    assert mail.get_server_ipaddress("mx.example") is None
+    assert [
+        (d["reason"], d["occurrence"]) for d in mail.received_header_defects
+    ] == [("ambiguous-sender-address", 0)]
+
+
+@pytest.mark.parametrize(
+    "hop",
+    [
+        # Exim writes the envelope sender after "by": its text does not
+        # take the address away
+        f"from [{SERVER}] (helo=helo.example) by mx.example with esmtp"
+        ' (Exim 4.94) (envelope-from <"x 6.6.6.6 by q"@evil.example>)'
+        " id 1abc for v@mx.example",
+        f"from helo.example (rdns.example [{SERVER}]) {_TAIL}"
+        ' for <"a b"@mx.example>',
+        f"from rdns.example ([{SERVER}]:4532 helo=[192.168.1.2])"
+        " by mx.example with esmtps (TLS1.3) (Exim 4.96) id 1x",
+    ],
+)
+def test_sender_text_after_the_by_clause_changes_nothing(hop):
+    """The clauses after ``by`` are not searched for the word."""
+    mail = mailparser.parse_from_string(_wire(f"{hop}; {DATE}", OLDER))
+
+    assert mail.get_server_ipaddress("mx.example") == SERVER
+    assert mail.received_header_defects == []
+
+
+@pytest.mark.parametrize(
+    ("comment", "argument"),
+    [
+        ("helo=x", "x"),
+        ("HELO  x  y", "x"),
+        ("helo= [8.8.8.8] z", "[8.8.8.8]"),
+        ("a HELO x(8.8.8.8) z", "x(8.8.8.8)"),
+        ("helo= (x)", ""),
+        ("HELO ", ""),
+        ("helo=", ""),
+    ],
+)
+def test_helo_argument_is_the_one_word_after_the_marker(comment, argument):
+    """A comment in its place is no argument."""
+    clause = f"h ({comment})"
+    arguments = []
+
+    received.helo_argument_spans(clause, utils.group_spans(clause), arguments)
+
+    assert [clause[start:end] for start, end in arguments] == [argument]

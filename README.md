@@ -265,9 +265,11 @@ free to forge. It is also `None` when the hop does not say which address its ser
 writes text the sender chose next to its own finding: the authenticated user
 (`(Authenticated sender: 8.8.8.8)`), the name of a client certificate, an ident reply, a HELO name
 with a comment in it. So the clause must name one address, however many times: with two different
-ones none is returned, neither the first nor the last. The same holds for an address between the
-first word of a comment and a HELO marker later in it, where CommuniGate writes the account of the
-sender (`(account 8.8.8.8@evil.example HELO x)`). An address inside a longer name
+ones none is returned, neither the first nor the last. Every address of the clause counts, in a
+comment or outside. Inside a comment with a HELO marker
+only the first word and the one-word argument of the marker are read: an address elsewhere in it,
+such as the account CommuniGate writes (`(account 8.8.8.8@evil.example HELO x)`), makes the hop
+ambiguous too. An address inside a longer name
 (`static.4.3.2.1.example`, the reverse name many providers give) is part of the name and no address.
 The clause is read only when `by` follows it and comes once: a keyword inside a HELO name would end
 it before the address the server wrote. A hop that names no single address gets the `ambiguous-sender-address` entry in
