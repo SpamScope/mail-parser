@@ -46,6 +46,19 @@ MIME tree. The delivery path and the MIME tree are separate structures with no
 links between them.
 _Avoid_: Graph, email graph
 
+## Attachments
+
+**Declared filename**:
+The name a MIME part gives to its content in the message. It is the sender's
+text and part of the original evidence.
+_Avoid_: Real name, original name
+
+**Name on disk**:
+The name under which an attachment is stored when the attachments of a message
+are written to a directory. It can differ from the declared filename, and two
+attachments of one message never share one, on any filesystem.
+_Avoid_: Output name, final name
+
 ## Security
 
 **Message defect**:

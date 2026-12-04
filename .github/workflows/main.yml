@@ -75,6 +75,28 @@ jobs:
           user: ${{ secrets.PYPI_USERNAME }}
           password: ${{ secrets.PYPI_PASSWORD }}
 
+  windows:
+    # Win32 drops the trailing dots and spaces of a file name, which no
+    # Linux run can show: the tests that write attachments to a directory
+    # run on Windows too.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install uv
+          uv sync
+
+      - name: Run the tests that write attachments
+        run: |
+          uv run pytest --no-cov tests/test_attachment_names_on_disk.py
+
   docker:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
