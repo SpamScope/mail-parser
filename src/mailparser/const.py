@@ -17,6 +17,7 @@ limitations under the License.
 """
 
 import re
+import string
 
 # Each component stops at a question mark, keeping token scans bounded.
 _ENCODED_WORD_RE = re.compile(r"=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=")
@@ -66,7 +67,24 @@ REGXIP6 = re.compile(
 # happily starts matching at the ``6`` of the tag and yields
 # ``6:2a00:1450:4864:20::`` — a different, valid, routable address that an
 # analyst would then act on.  Blank the tag before scanning.
-_IPV6_TAG_RE = re.compile(r"IPv6:", re.I)
+# ASCII: without the flag "ıPv6:" (U+0131) is the tag too, for a str
+# only, and the two entry points read one clause in two ways.
+_IPV6_TAG_RE = re.compile(r"IPv6:", re.I | re.A)
+
+# A name may hold the text of an address ("static.4.3.2.1.example", the
+# reverse name many providers give): these characters around a match make
+# it a part of a name, not an address. ASCII only, so that an octet reads
+# the same whether it was decoded, escaped or replaced.
+NAME_CHARS = string.ascii_letters + string.digits + "._-"
+
+# The two patterns for a scan of a whole clause: a match starts only
+# where no name character precedes it. The plain patterns try every
+# offset of a run like "ffff:ffff:ffff:" (0.5 s per megabyte) to find
+# matches inside names, which are no addresses.
+IPV4_TOKEN_RE = re.compile(rf"(?<![{re.escape(NAME_CHARS)}])" + REGXIP.pattern)
+IPV6_TOKEN_RE = re.compile(
+    rf"(?<![{re.escape(NAME_CHARS)}:])" + REGXIP6.pattern
+)
 
 # SendGrid non-standard date format (no semicolon)
 _SENDGRID_DATE_RE = re.compile(

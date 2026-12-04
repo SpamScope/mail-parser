@@ -69,9 +69,10 @@ from mailparser.const import (
     _SPACED_ENCODED_WORD_RE,
     ADDRESSES_HEADERS,
     BOUNDARY_NOT_BCHARS_RE,
+    IPV4_TOKEN_RE,
+    IPV6_TOKEN_RE,
+    NAME_CHARS,
     OTHERS_PARTS,
-    REGXIP,
-    REGXIP6,
 )
 from mailparser.dates import date_diagnostics, parse_mail_date
 from mailparser.exceptions import (
@@ -2089,33 +2090,61 @@ class SenderAddresses(NamedTuple):
     ambiguous: bool
 
 
-# A name may hold the text of an address ("static.4.3.2.1.example", the
-# reverse name many providers give): these characters around a match make
-# it a part of a name, not an address. ASCII only, so that an octet reads
-# the same whether it was decoded, escaped or replaced.
-_NAME_CHARS = frozenset(string.ascii_letters + string.digits + "._-")
+_NAME_CHARS = frozenset(NAME_CHARS)
 _IPV6_NAME_CHARS = _NAME_CHARS | {":"}
+_IPV6_TAG = "IPv6:"
+# No space, so that the first token stays one token, and no name
+# character, so that the address after the tag starts a match.
+_IPV6_TAG_FILLER = "/" * len(_IPV6_TAG)
+# What may follow the address of a literal that is a whole token.
+_LITERAL_END_RE = re.compile(r"\](?::[0-9]{1,5})?")
 
 
 def _is_address_token(text, match, tag_ends):
     """
     Tell an address written on its own from one inside a longer name.
 
+    The patterns already refuse a name character before the match; what
+    is left is the character after it and the one before its tag.
+
     Args:
         text (string): the ``from`` clause, its ``IPv6:`` tags blanked
-        match (re.Match): a match of ``REGXIP`` or ``REGXIP6`` in it
+        match (re.Match): a match of ``IPV4_TOKEN_RE`` or
+            ``IPV6_TOKEN_RE`` in it
         tag_ends (set): the offsets that follow a blanked ``IPv6:`` tag
 
     Returns:
         bool: False when a name character touches the match, as in
-        ``4.3.2.1.example``, ``host-1.2.3.4`` or ``1.2.3.4.5``
+        ``1.2.3.4.example``, ``1.2.3.4.5`` or ``rdnsIPv6:2001:db8::1``
     """
     start, end = match.span()
     glue = _IPV6_NAME_CHARS if ":" in match.group() else _NAME_CHARS
     if start in tag_ends:
-        start -= len("IPv6:")
-    return text[start - 1 : start] not in glue and text[end : end + 1] not in (
-        glue
+        tag = start - len(_IPV6_TAG)
+        if text[max(tag - 1, 0) : tag] in glue:
+            return False
+    return text[end : end + 1] not in glue
+
+
+def _is_literal_token(token, match, tag_ends):
+    """
+    Tell whether a match is the address of a literal that is the token.
+
+    Args:
+        token (string): the first token of the ``from`` clause
+        match (re.Match): an address match inside it
+        tag_ends (set): the offsets that follow a blanked ``IPv6:`` tag
+
+    Returns:
+        bool: True for ``[ip]``, ``[IPv6:ip]`` and ``[ip]:port``
+    """
+    start = match.start()
+    if start in tag_ends:
+        start -= len(_IPV6_TAG)
+    return (
+        start == 1
+        and token[0] == "["
+        and _LITERAL_END_RE.fullmatch(token, match.end()) is not None
     )
 
 
@@ -2175,10 +2204,15 @@ def from_clause_addresses(clause):
     The one concession is the Exim/CommuniGate layout ``from [ip]
     (helo=x)``, where the MTA writes the address as the first token
     precisely because it recorded the HELO name separately.  It is
-    accepted only when no other candidate exists and the HELO marker
-    is itself inside a group — the residual is a sender who writes
-    comment syntax into their own HELO name *and* whose MTA records it
-    verbatim, on a hop naming no other address.
+    accepted only when no other candidate exists, the HELO marker is
+    itself inside a group and the token is a literal, ``[ip]`` or
+    ``[ip]:port``, as both servers write it — the residual is a sender
+    who writes comment syntax into their own HELO name *and* whose MTA
+    records it verbatim, on a hop naming no other address.  A bare
+    address there is a name: qmail writes the reverse name of the
+    client first, and an ident reply ``helo=x`` turns its own
+    ``(ident@ip)`` comment into a HELO argument, which left
+    ``from 8.8.8.8 (HELO x) (helo=x@1.2.3.4)`` with ``8.8.8.8``.
 
     Args:
         clause (string): value of the ``from`` clause, without its keyword
@@ -2193,7 +2227,7 @@ def from_clause_addresses(clause):
     # offsets stay aligned, and no new token boundary is created
     # inside the sender's own token.
     tag_ends = {match.end() for match in _IPV6_TAG_RE.finditer(clause)}
-    from_part = _IPV6_TAG_RE.sub("_____", clause)
+    from_part = _IPV6_TAG_RE.sub(_IPV6_TAG_FILLER, clause)
 
     groups = group_spans(from_part)
     # A multi-word HELO can contain clause words and fake IPs. Once
@@ -2211,7 +2245,7 @@ def from_clause_addresses(clause):
     matches = sorted(
         (
             match
-            for regex in (REGXIP, REGXIP6)
+            for regex in (IPV4_TOKEN_RE, IPV6_TOKEN_RE)
             for match in regex.finditer(from_part)
             if _is_address_token(from_part, match, tag_ends)
         ),
@@ -2233,7 +2267,13 @@ def from_clause_addresses(clause):
     if not candidates and helo_spans:
         # Exim/CommuniGate: the address is the first token because the
         # HELO name was recorded in the comment instead.
-        candidates = [m.group() for m in kept if m.start() < first_token_end]
+        first_token = from_part[:first_token_end]
+        candidates = [
+            m.group()
+            for m in kept
+            if m.start() < first_token_end
+            and _is_literal_token(first_token, m, tag_ends)
+        ]
     if len({_address_key(address) for address in candidates}) > 1:
         return SenderAddresses([], True)
     return SenderAddresses(candidates, False)

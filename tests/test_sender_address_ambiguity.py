@@ -13,7 +13,7 @@ from work_budget import bounded_text_work
 
 import mailparser
 from mailparser import utils
-from mailparser.const import REGXIP
+from mailparser.const import IPV4_TOKEN_RE, IPV6_TOKEN_RE, REGXIP
 from mailparser.core import MailParser
 from mailparser.utils import SenderAddresses, from_clause_addresses
 
@@ -358,3 +358,129 @@ def test_many_distinct_addresses_are_compared_in_linear_work():
 
     with bounded_text_work(utils, ("group_spans",), len(origin)):
         assert from_clause_addresses(origin) == SenderAddresses([], True)
+
+
+@pytest.mark.parametrize("marker", ["helo=x", "ehlo=x", "HELO=x"])
+@pytest.mark.parametrize("name", ["8.8.8.8", "10.0.0.1"])
+def test_bare_first_token_is_never_the_sender_address(marker, name):
+    """qmail writes the reverse name first and ``(ident@ip)`` last: an
+    ident reply that reads as a HELO marker hides the address the server
+    found, and the name the sender chose must not take its place. A
+    private one would send the walk on to the forged hop."""
+    mail = _mail(f"{name} (HELO helo.example) ({marker}@{SERVER})")
+
+    assert mail.get_server_ipaddress("mx.example") is None
+
+
+@pytest.mark.parametrize(
+    ("origin", "expected"),
+    [
+        (f"[{SERVER}] (helo=helo.example)", SERVER),
+        (f"[{SERVER}]:45321 (helo=helo.example)", SERVER),
+        (f"[{SERVER}] (port=45321 helo=helo.example)", SERVER),
+        (f"[{SERVER}] (account a@b.example HELO helo.example)", SERVER),
+        ("[IPv6:2600:3c01::1] (helo=helo.example)", "2600:3c01::1"),
+        # no literal that is the whole token
+        (f"{SERVER} (helo=helo.example)", None),
+        (f"[{SERVER}]x (helo=helo.example)", None),
+        (f"[{SERVER}]:x (helo=helo.example)", None),
+        (f"x[{SERVER}] (helo=helo.example)", None),
+        (f"[{SERVER}],[8.8.8.8] (helo=helo.example)", None),
+    ],
+)
+def test_first_token_is_the_address_only_as_a_literal(origin, expected):
+    """Exim and CommuniGate write ``[ip]`` there, with nothing around."""
+    mail = _mail(origin)
+
+    assert mail.get_server_ipaddress("mx.example") == expected
+    assert mail.received_header_defects == []
+
+
+def test_empty_helo_argument_is_a_marker():
+    """qmail writes ``(HELO )`` for a client that gave no name."""
+    mail = _mail("unknown (HELO ) (185.137.84.106)")
+    assert mail.get_server_ipaddress("mx.example") == "185.137.84.106"
+    assert mail.received_header_defects == []
+
+    mail = _mail(f"[{SERVER}] (account 8.8.8.8 HELO )")
+    assert mail.get_server_ipaddress("mx.example") is None
+    assert [d["reason"] for d in mail.received_header_defects] == [
+        "ambiguous-sender-address"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("origin", "expected", "reasons"),
+    [
+        # U+0131 matches "i" when a pattern ignores case without re.ASCII
+        (
+            f"helo.example (rdns.example [{SERVER}])"
+            " (\u0131Pv6:2001:4860:4860::8888)",
+            SERVER,
+            [],
+        ),
+        (
+            f"helo.example (rdns.example [{SERVER}]) w\u0131th (8.8.8.8)",
+            None,
+            ["ambiguous-sender-address"],
+        ),
+    ],
+)
+def test_both_entry_points_read_one_clause(origin, expected, reasons):
+    """The keywords and the tag are ASCII: a str and the same octets give
+    one address and one list of defects."""
+    hop = f"from {origin} by mx.example; {DATE}"
+    wire = _wire(hop, OLDER)
+
+    for mail in (
+        mailparser.parse_from_string(wire),
+        mailparser.parse_from_bytes(wire.encode()),
+    ):
+        assert mail.get_server_ipaddress("mx.example") == expected
+        assert [d["reason"] for d in mail.received_header_defects] == reasons
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff: ",
+        "1111:2222:3333:4444:5555:6666:7777x ",
+        "1.1.1.",
+        "a:",
+    ],
+)
+def test_runs_of_address_text_start_one_match_per_token(unit):
+    """The scan of every hop does not try each offset of a long token."""
+    text = unit * 2000
+    tokens = len(text.split())
+
+    for pattern in (IPV4_TOKEN_RE, IPV6_TOKEN_RE):
+        assert sum(1 for _ in pattern.finditer(text)) <= tokens
+    assert from_clause_addresses(f"helo.example ({text})").addresses == []
+
+
+@pytest.mark.parametrize(
+    ("text", "found"),
+    [
+        (f"[{SERVER}]", [SERVER]),
+        (f"user@{SERVER}", [SERVER]),
+        (f"ident={SERVER}", [SERVER]),
+        # the caller drops the second: a name character follows it
+        (f"::ffff:{SERVER}", [SERVER, "::ffff:45"]),
+        (f"x{SERVER}", []),
+        (f"host-{SERVER}", []),
+        (f"4.3.2.1.{SERVER}", ["4.3.2.1"]),
+        ("[2600:3c01::1]", ["2600:3c01::1"]),
+        ("x:2600:3c01::1", []),
+        ("1:2600:3c01::1:x", ["1:2600:3c01::1"]),
+    ],
+)
+def test_token_patterns_start_after_no_name_character(text, found):
+    """What follows the match is checked by the caller."""
+    matches = [
+        match.group()
+        for pattern in (IPV4_TOKEN_RE, IPV6_TOKEN_RE)
+        for match in pattern.finditer(text)
+    ]
+
+    assert matches == found

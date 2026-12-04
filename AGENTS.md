@@ -496,8 +496,13 @@ Use ordered span lookup for IP candidates: rescanning all comment groups for
 each candidate makes attribution quadratic on attacker-chosen trace fields.
 
 Only concession: `from [ip] (helo=x)` (Exim/CommuniGate), accepted when there is no other
-candidate and the marker is in a group. Keep marker recognition inside the structural scanner; do not reintroduce regex
-lookbehind patches for each new HELO layout. The marker words are `helo`, `ehlo` and `ehelo`.
+candidate, the marker is in a group and the first token is a literal, `[ip]` or `[ip]:port`
+(`_is_literal_token()`). A bare address there is a name: qmail writes the reverse name of the client
+first and `(ident@ip)` last, and an ident reply `helo=x` makes that comment a HELO argument, which
+returned the name for `from 8.8.8.8 (HELO x) (helo=x@1.2.3.4)` and sent the walk on for
+`from 10.0.0.1 ...`. Keep marker recognition inside the structural scanner; do not reintroduce regex
+lookbehind patches for each new HELO layout. The marker words are `helo`, `ehlo` and `ehelo`, and
+the argument may be empty (`(HELO )`, which qmail writes).
 
 The parse and the attribution read the same clause the same way: `receiveds_parsing()` gives the
 `from` clause it split to `utils.from_clause_addresses()` for every hop (no pre-filter on the text:
@@ -505,7 +510,14 @@ any clause can be ambiguous), and `get_server_ipaddress()` gives it the header a
 trust string is compared with the NFC text, never the structure: NFC joins `=` or `>` with U+0338
 into another character, and `helo=` stopped being a marker for the attribution alone. A candidate
 that `ipaddress` refuses (`01.2.3.4`) ends the walk like a missing one; only a private address is
-an internal relay.
+an internal relay. The words the scanner knows are ASCII: `received._KEYWORD` and
+`const._IPV6_TAG_RE` ignore case with `re.ASCII`, or `wıth` and `ıPv6:` (U+0131) are a keyword and
+the tag for a str and not for the same octets, which the header index holds as U+FFFD.
+
+The clause is scanned with `const.IPV4_TOKEN_RE` and `IPV6_TOKEN_RE`, the two address patterns
+behind a lookbehind for a name character: the plain `REGXIP6` tries every offset of
+`ffff:ffff:ffff:` (0.5 s per megabyte) for matches the name test drops, and the scan runs on every
+hop of every parse. The `IPv6:` tag is blanked with `/`, no space and no name character.
 
 **Unexpected-exception nets**: two nets keep an unexpected exception from leaving the documented
 hierarchy (CWE-248). The outer net turns any `Exception` that is not a `MailParserError` into

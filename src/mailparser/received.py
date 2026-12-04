@@ -8,7 +8,8 @@ from mailparser.exceptions import MailParserReceivedParsingError
 _KEYWORD = re.compile(
     r"(from|by|via|with|id|for|envelope-from|envelope-sender)"
     r"(?=[ \t\r\n])",
-    re.I,
+    # ASCII: without it "wıth" (U+0131) is a keyword, for a str only.
+    re.I | re.A,
 )
 _FWS = " \t\r\n"
 # Words a server writes before the name the client gave: qmail and
@@ -126,6 +127,8 @@ def helo_argument_spans(value, groups, markers=None):
     followed by an MTA address group. Preserve that layout, while an
     equals sign explicitly marks an argument even when it is a literal.
     Neither a top-level hostname nor a domain literal introduces a marker.
+    The argument may be empty: qmail writes ``(HELO )`` for a client
+    that gave no name.
 
     A marker that opens its comment excludes from itself to the end of
     the comment. A later marker, one that opens a nested comment
@@ -177,8 +180,11 @@ def helo_argument_spans(value, groups, markers=None):
                 argument += 1
                 while argument < end and value[argument] in _FWS:
                     argument += 1
-            if not explicit and (
-                argument == end or (first_token and value[argument] in "([")
+            if (
+                not explicit
+                and first_token
+                and argument < end
+                and value[argument] in "(["
             ):
                 continue
             if markers is not None:
