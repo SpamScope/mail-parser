@@ -522,26 +522,45 @@ in malformed boundaries.
 
 **Names on disk**: `write_attachments()` gives every attachment of a batch a name of its own
 through `utils._deduplicate_filename()`, which compares names with `_name_on_disk_key()`: case
-folded and without trailing dots and spaces, on every system. Win32 drops those from the last
+folded, in one normalization form (`NFD` of the case fold of `NFD`), without format characters
+(category `Cf`) and without trailing dots and spaces, on every system. Win32 drops those from the last
 component of a path, so `evidence.pdf.` followed by `evidence.pdf` was one file on Windows and the
 second attachment replaced the first with no error, log or defect. Never make the key depend on
 `os.name`: the output directory can be a share served by another system. Every name the function
 looks up or stores goes through that one key, the `_1` candidates included. The Windows job of the
 CI runs `tests/test_attachment_names_on_disk.py`, the only place where these names collide.
 
-The key cannot hold every rule of every filesystem, so `_free_filename()` also asks the filesystem:
-one `os.stat()` per candidate, and a candidate that is a file written in this batch (the set of
-`(st_dev, st_ino)` kept by `write_attachments()`) or no regular file gives way to the next. Measured
-on `windows-latest`: `a.txt::$DATA` and the short alias `EVIDEN~1.PDF` replaced the file written
+The key cannot hold every rule of every filesystem, so `_BatchNames.free()` also asks the
+filesystem: one `os.stat()` per candidate, and a candidate that is a file written in this batch (the
+set of `(st_dev, st_ino)` it keeps) or no regular file gives way to the next. Measured on
+`windows-latest`: `a.txt::$DATA` and the short alias `EVIDEN~1.PDF` replaced the file written
 before them, and a write to `NUL` was lost (`CON`, `AUX`, `COM1` are regular files in a directory
 there; an older Windows that makes them devices is covered by the same test). A regular file the
 batch did not write is the output of an earlier run and is replaced: do not turn the lookup into
-"exists". Take both identities from `os.stat()` of the path, never one from `os.fstat()`. The
-lookup cannot see a stream that does not exist yet (`a.txt` then `a.txt:s` hid the second payload
-inside the first file, and `a.txt` after `a.txt:s` deleted the stream), so on Win32 only
-(`utils._WIN32`) `_safe_attachment_filename()` writes `< > : " | ? *` and control characters as
-`_`. That rule may depend on `os.name`, unlike the key: the Win32 path parser reads the colon,
-not the filesystem, and a POSIX system stores it as a character of the name.
+"exists". Take both identities from `os.stat()` of the path, never one from `os.fstat()`.
+
+The lookup is the second line, never the first: a rule the key does not hold makes every spelling
+of one name start its own row of `_1` candidates and walk on disk the names the others took. APFS
+reads both normalization forms as one name and HFS+ ignores format characters, so with a key of
+case and trailing dots alone 1000 spellings of an eleven-letter name cost 503 500 lookups, and past
+a limit of attempts the sender chose which attachment was skipped. Put a new rule in the key when a
+filesystem is found to have one. The lookups that find a name taken have one allowance for the
+batch (two per attachment and `_SPARE_LOOKUPS`), so that a rule nobody knows yet costs the
+attachments it hits, logged, and a linear number of lookups.
+
+Two rules are applied at write time by `_disk_filename()`, used by `write_attachments()` and
+`write_sample()`, and never by `_safe_attachment_filename()`: that one is the `safe_filename` of
+the parsed mail, which must be the same on every system.
+
+- On Win32 only (`utils._WIN32`), `< > : " | ? *` and control characters are written as `_`. The
+  lookup cannot see a stream that does not exist yet (`a.txt` then `a.txt:s` hid the second payload
+  inside the first file, and `a.txt` after `a.txt:s` deleted the stream). This rule may depend on
+  `os.name`, unlike the key: the Win32 path parser reads the colon, not the filesystem, and a POSIX
+  system stores it as a character of the name.
+- No name starts with `._`, on any system: it gets a `_` in front. On a volume without extended
+  attributes (FAT, exFAT, some shares) macOS keeps those of `a.txt` in an AppleDouble file
+  `._a.txt` and writes it when `a.txt` is written, so an attachment `._a.txt` was replaced (measured
+  on a FAT image), or set the attributes of the other.
 
 **Outlook support**: `parse_from_file_msg()` prefers the optional `extract-msg`
 Python backend (`uv sync --extra outlook`). When unavailable, it falls back to

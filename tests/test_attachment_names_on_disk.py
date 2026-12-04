@@ -9,6 +9,7 @@ on Windows in CI, the only place where most of the names collide.
 """
 
 import base64
+import itertools
 import logging
 import os
 
@@ -19,6 +20,8 @@ import mailparser
 from mailparser import utils
 from mailparser.utils import (
     _deduplicate_filename,
+    _disk_filename,
+    _name_on_disk_key,
     _safe_attachment_filename,
     write_attachments,
 )
@@ -190,15 +193,16 @@ def test_attachment_without_a_free_name_is_skipped(
 ):
     """A directory where every name is taken costs one attachment, with a
     warning, never the batch and never an endless search."""
-    monkeypatch.setattr(utils, "_MAX_NAME_ATTEMPTS", 3)
-    for name in ("a.txt", "a_1.txt", "a_2.txt"):
+    monkeypatch.setattr(utils, "_SPARE_LOOKUPS", 0)
+    # two attachments: four lookups may find a name taken
+    for name in ("a.txt", "a_1.txt", "a_2.txt", "a_3.txt", "a_4.txt"):
         (tmp_path / name).mkdir()
 
     with caplog.at_level(logging.WARNING, logger="mailparser"):
         write_attachments(_attachments(["a.txt", "b.txt"]), str(tmp_path))
 
     assert (tmp_path / "b.txt").read_bytes() == b"payload-1"
-    assert not (tmp_path / "a_3.txt").exists()
+    assert not (tmp_path / "a_5.txt").exists()
     assert "Skipped attachment 'a.txt'" in caplog.text
 
 
@@ -220,10 +224,12 @@ def test_win32_characters_are_replaced_on_win32_only(
     """A colon starts a stream name for Win32 alone: elsewhere the name is
     stored as declared."""
     monkeypatch.setattr(utils, "_WIN32", True)
-    assert _safe_attachment_filename(declared) == expected
+    assert _disk_filename(declared) == expected
+    # the safe_filename of the parsed mail does not depend on the system
+    assert _safe_attachment_filename(declared) == declared
 
     monkeypatch.setattr(utils, "_WIN32", False)
-    assert _safe_attachment_filename(declared) == declared
+    assert _disk_filename(declared) == declared
 
 
 def test_lookups_scale_linearly(tmp_path, monkeypatch):
@@ -294,3 +300,147 @@ def test_trailing_dot_names_scale_linearly():
     ]
 
     assert len({name.casefold().rstrip(" .") for name in handed_out}) == 8000
+
+
+def _spellings(count):
+    """Return ``count`` names that differ in the normalization form of
+    their letters only: APFS reads them all as one name."""
+    forms = ("\u00e9", "e\u0301")
+    return [
+        "".join(letters) + ".txt"
+        for letters in itertools.islice(
+            itertools.product(forms, repeat=11), count
+        )
+    ]
+
+
+def test_normalization_forms_share_one_key():
+    """Whatever the filesystem, the comparison sees one name."""
+    assert len({_name_on_disk_key(name) for name in _spellings(2048)}) == 1
+    assert _name_on_disk_key("\u00c9.TXT") == _name_on_disk_key("e\u0301.txt")
+
+
+@pytest.mark.parametrize(
+    "ignored",
+    ["\u200c", "\u200d", "\u200e", "\u200f", "\u202a", "\u202e", "\ufeff"],
+)
+def test_format_characters_are_left_out_of_the_key(ignored):
+    """HFS+ ignores them anywhere in a name."""
+    for name in (f"a{ignored}.txt", f"{ignored}a.txt", f"a.tx{ignored}t"):
+        assert _name_on_disk_key(name) == _name_on_disk_key("a.txt")
+
+
+def test_spellings_of_one_name_cost_a_fixed_number_of_lookups(
+    tmp_path, monkeypatch
+):
+    """Each spelling started its own row of candidates and walked the
+    names the others took: 500 000 lookups for 1000 attachments."""
+    lookups = 0
+    real_stat = os.stat
+
+    def counted(path, *args, **kwargs):
+        nonlocal lookups
+        lookups += 1
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(utils.os, "stat", counted)
+    names = _spellings(600)
+
+    write_attachments(_attachments(names), str(tmp_path))
+
+    assert _contents(tmp_path) == sorted(
+        f"payload-{i}".encode() for i in range(len(names))
+    )
+    assert lookups <= 8 * len(names)
+
+
+def test_declared_candidates_in_another_form_do_not_hide_an_attachment(
+    tmp_path,
+):
+    """The sender names ``é_1.txt`` ... itself, composed, and then
+    ``é.txt`` decomposed: no name is tried on disk a thousand times and
+    no attachment is skipped."""
+    names = (
+        ["\u00e9.txt"]
+        + [f"\u00e9_{i}.txt" for i in range(1, 60)]
+        + ["e\u0301.txt"]
+    )
+
+    write_attachments(_attachments(names), str(tmp_path))
+
+    assert _contents(tmp_path) == sorted(
+        f"payload-{i}".encode() for i in range(len(names))
+    )
+
+
+def test_lookups_of_a_batch_have_an_allowance(tmp_path, monkeypatch, caplog):
+    """A rule of the filesystem that the key does not hold costs the
+    attachments it hits, never a quadratic search: the lookup is made to
+    answer that every name is a file of the batch."""
+    monkeypatch.setattr(utils, "_SPARE_LOOKUPS", 10)
+    lookups = 0
+    real_stat = os.stat
+    first = None
+
+    def one_file(path, *args, **kwargs):
+        nonlocal lookups, first
+        lookups += 1
+        if os.path.basename(str(path)).startswith("x"):
+            first = first or real_stat(path, *args, **kwargs)
+            return first
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(utils.os, "stat", one_file)
+    names = ["x.txt"] * 50 + ["b.txt"]
+
+    with caplog.at_level(logging.WARNING, logger="mailparser"):
+        write_attachments(_attachments(names), str(tmp_path))
+
+    assert (tmp_path / "b.txt").read_bytes() == b"payload-50"
+    assert (tmp_path / "x.txt").read_bytes() == b"payload-0"
+    assert caplog.text.count("Skipped attachment 'x.txt'") == 49
+    assert lookups <= 8 * len(names) + 10
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["._a.txt", "a.txt"],
+        ["a.txt", "._a.txt"],
+        ["._a.txt", "_._a.txt", "a.txt"],
+        ["._", "._._a.txt"],
+    ],
+)
+def test_no_name_on_disk_starts_like_an_appledouble_file(tmp_path, names):
+    """macOS keeps the attributes of ``a.txt`` in ``._a.txt`` on a volume
+    without extended attributes, and replaces an attachment of that
+    name."""
+    write_attachments(_attachments(names), str(tmp_path))
+
+    assert not [n for n in os.listdir(tmp_path) if n.startswith("._")]
+    assert _contents(tmp_path) == [
+        f"payload-{i}".encode() for i in range(len(names))
+    ]
+
+
+def test_appledouble_prefix_keeps_the_name_within_the_limit():
+    """The underscore put in front counts in the length of the name."""
+    name = _disk_filename("._" + "a" * 300 + ".txt")
+
+    assert name.startswith("_._a") and name.endswith(".txt")
+    assert len(name.encode()) <= 240
+    assert _disk_filename(name) == name
+
+
+def test_safe_filename_of_the_mail_keeps_the_declared_characters(
+    monkeypatch,
+):
+    """The parsed mail is the same on every system: only the name on disk
+    follows the rules of the system that writes."""
+    monkeypatch.setattr(utils, "_WIN32", True)
+    mail = mailparser.parse_from_bytes(_message(["Re: a.txt", "._b.txt"]))
+
+    assert [a["safe_filename"] for a in mail.attachments] == [
+        "Re: a.txt",
+        "._b.txt",
+    ]

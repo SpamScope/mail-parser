@@ -51,7 +51,7 @@ from email.header import decode_header
 from email.message import Message
 from email.policy import Compat32
 from typing import Any, NamedTuple
-from unicodedata import normalize
+from unicodedata import category, normalize
 
 from mailparser.addresses import (
     encoded_word_charset,
@@ -2922,8 +2922,8 @@ def write_attachments(attachments, base_path):  # pragma: no cover
 
     No attachment replaces another of the batch. Names are compared
     first (``_deduplicate_filename()``), then the filesystem is asked
-    (``_free_filename()``): it alone knows every name it stores as one
-    file. A file left by an earlier batch is still replaced.
+    (``_BatchNames``): it alone knows every name it stores as one file.
+    A file left by an earlier batch is still replaced.
 
     Args:
         attachments (list): attachments as returned by MailParser
@@ -2932,12 +2932,11 @@ def write_attachments(attachments, base_path):  # pragma: no cover
     Raises:
         MailParserPathError: if an attachment escapes ``base_path``
     """
-    used_filenames = {}
-    written = set()
+    names = _BatchNames(base_path, len(attachments))
 
     for a in attachments:
         try:
-            filename = _safe_attachment_filename(a["filename"])
+            filename = _disk_filename(a["filename"])
         except ValueError:
             log.warning(
                 f"Skipped attachment with invalid filename: {a['filename']!r}"
@@ -2945,67 +2944,108 @@ def write_attachments(attachments, base_path):  # pragma: no cover
             continue
 
         try:
-            filename = _free_filename(
-                filename, base_path, used_filenames, written
-            )
+            filename = names.free(filename)
             write_sample(
                 binary=a["binary"],
                 payload=a["payload"],
                 path=base_path,
                 filename=filename,
             )
-            status = os.stat(os.path.join(base_path, filename))
+            names.wrote(filename)
         except (OSError, ValueError):
             log.warning(f"Skipped attachment {filename!r}", exc_info=True)
-        else:
-            written.add((status.st_dev, status.st_ino))
 
 
-# Names tried for one attachment before it is skipped. A file of the
-# batch stands behind one candidate, so only a directory that already
-# holds that many entries of another kind gets there.
-_MAX_NAME_ATTEMPTS = 1000
+# Lookups of one batch that may find a name taken, beyond two for each
+# attachment. See _BatchNames.
+_SPARE_LOOKUPS = 1000
 
 
-def _free_filename(filename, base_path, used_filenames, written):
+class _BatchNames:
     """
-    Return a name that no file of this batch is stored under.
+    The names handed out and the files written in one batch.
 
     The comparison of names cannot know every rule of every filesystem:
-    NTFS keeps a short alias of a long name (``EVIDEN~1.PDF``), HFS+
-    ignores some code points, APFS reads two normalization forms as one
-    name, and ``NUL`` is a device on Windows, where a write is lost. So
-    each candidate is looked up, and one that is a file written in this
-    batch, or no regular file, gives way to the next. A regular file the
-    batch did not write is the output of an earlier run and is replaced,
-    as before.
+    NTFS keeps a short alias of a long name (``EVIDEN~1.PDF``), and
+    ``NUL`` is a device on Windows, where a write is lost. So each
+    candidate is looked up, and one that is a file written in this
+    batch, or no regular file, gives way to the next. A regular file
+    the batch did not write is the output of an earlier run and is
+    replaced, as before.
+
+    The lookups that find a name taken are counted for the whole batch.
+    A name is taken by a file of the batch behind an alias, or by an
+    entry that was in the directory; when a filesystem has a rule the
+    key does not hold, every spelling of one name starts its own row
+    of candidates and walks the names the others took, a quadratic
+    number of lookups for a sender who sends the spellings. Past the
+    allowance an attachment whose name is taken is skipped.
 
     Args:
-        filename (str): sanitized basename
         base_path (str): directory the attachments are written to
-        used_filenames (dict): state of ``_deduplicate_filename()``
-        written (set): ``(st_dev, st_ino)`` of the files of this batch
-
-    Returns:
-        a basename not yet used in this batch, by name or on disk
-
-    Raises:
-        OSError: no free name within ``_MAX_NAME_ATTEMPTS``
+        count (int): number of attachments in the batch
     """
-    for _ in range(_MAX_NAME_ATTEMPTS):
-        candidate = _deduplicate_filename(filename, used_filenames)
+
+    def __init__(self, base_path, count):
+        self._base_path = base_path
+        self._used = {}
+        self._written = set()
+        self._spare = 2 * count + _SPARE_LOOKUPS
+
+    def free(self, filename):
+        """
+        Return a name that no file of this batch is stored under.
+
+        Args:
+            filename (str): basename an attachment is to be written under
+
+        Returns:
+            a basename not yet used in this batch, by name or on disk
+
+        Raises:
+            OSError: the name is taken and the allowance of the batch
+                is spent
+        """
+        while True:
+            candidate = _deduplicate_filename(filename, self._used)
+            if not self._taken(candidate):
+                return candidate
+            if not self._spare:
+                raise OSError(
+                    f"No free name on disk for attachment {filename!r}"
+                )
+            self._spare -= 1
+
+    def wrote(self, filename):
+        """
+        Record the file an attachment was written to.
+
+        Args:
+            filename (str): basename returned by ``free()``
+
+        Raises:
+            OSError: the file cannot be looked up
+        """
+        self._written.add(self._identity(self._status(filename)))
+
+    def _status(self, filename):
+        return os.stat(os.path.join(self._base_path, filename))
+
+    @staticmethod
+    def _identity(status):
+        return status.st_dev, status.st_ino
+
+    def _taken(self, candidate):
         try:
-            status = os.stat(os.path.join(base_path, candidate))
+            status = self._status(candidate)
         except (OSError, ValueError):
             # Nothing is stored under the name, or the system refuses
             # it: the write says which.
-            return candidate
-        if (
-            stat.S_ISREG(status.st_mode)
-            and (status.st_dev, status.st_ino) not in written
-        ):
-            return candidate
-    raise OSError(f"No free name on disk for attachment {filename!r}")
+            return False
+        return (
+            not stat.S_ISREG(status.st_mode)
+            or self._identity(status) in self._written
+        )
 
 
 # Win32 reads the text after a colon as the name of a stream of the file
@@ -3018,6 +3058,37 @@ _WIN32_UNUSABLE = dict.fromkeys(map(ord, '<>:"|?*'), "_")
 _WIN32_UNUSABLE.update(dict.fromkeys(range(1, 32), "_"))
 
 
+def _disk_filename(filename):
+    """
+    Return the basename an attachment is written under.
+
+    ``_safe_attachment_filename()`` is also the ``safe_filename`` of
+    the parsed mail, which must not depend on the system: the rules of
+    the system that writes are applied here, at write time.
+
+    On a volume without extended attributes (FAT, exFAT, some shares)
+    macOS keeps those of ``a.txt`` in a file ``._a.txt``, and writes
+    it when ``a.txt`` is written: an attachment of that name was
+    replaced, or set the attributes of the other. No name starts with
+    ``._``, on any system: the directory can be such a share.
+
+    Args:
+        filename (str): declared filename
+
+    Returns:
+        the basename, at most _MAX_FILENAME_BYTES bytes long
+
+    Raises:
+        ValueError: no usable basename
+    """
+    filename = _safe_attachment_filename(filename)
+    if _WIN32:
+        filename = filename.translate(_WIN32_UNUSABLE)
+    if filename.startswith("._"):
+        filename = _truncate_filename("_" + filename)
+    return filename
+
+
 def _safe_attachment_filename(filename):
     """Return an attachment filename without any directory components."""
     if not isinstance(filename, str) or "\x00" in filename:
@@ -3026,8 +3097,6 @@ def _safe_attachment_filename(filename):
     # Treat both POSIX and Windows separators as directory separators on every
     # OS.
     filename = os.path.basename(filename.replace("\\", "/"))
-    if _WIN32:
-        filename = filename.translate(_WIN32_UNUSABLE)
     if filename in ("", ".", ".."):
         raise ValueError("Invalid attachment filename")
 
@@ -3138,6 +3207,13 @@ def _name_on_disk_key(filename):
     one file on Windows and on a share it serves, whatever system the
     parser runs on.
 
+    The two normalization forms of a name are one key, and format
+    characters (category ``Cf``: U+200C, U+FEFF) are left out: APFS
+    reads both forms as one name and HFS+ ignores those characters. A
+    name of eleven accented letters has 2048 spellings; with a key that
+    told them apart each one walked the candidates of the others on
+    disk.
+
     Folding always costs at most a ``_1`` suffix; not folding costs
     evidence.
 
@@ -3147,7 +3223,10 @@ def _name_on_disk_key(filename):
     Returns:
         the folded name
     """
-    return filename.casefold().rstrip(" .")
+    folded = normalize("NFD", normalize("NFD", filename).casefold())
+    return "".join(char for char in folded if category(char) != "Cf").rstrip(
+        " ."
+    )
 
 
 def _deduplicate_filename(filename, used_filenames):
@@ -3216,7 +3295,7 @@ def write_sample(binary, payload, path, filename):  # pragma: no cover
     else:
         content = payload.encode("utf-8", "surrogateescape")
 
-    filename = _safe_attachment_filename(filename)
+    filename = _disk_filename(filename)
     os.makedirs(path, exist_ok=True)
 
     base_path = os.path.realpath(path)
