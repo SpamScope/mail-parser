@@ -107,12 +107,14 @@ def extract_envelope_address(value, *, marker=None, defects=None):
     return address
 
 
-def helo_argument_spans(value, groups):
+def helo_argument_spans(value, groups, markers=None):
     """Return sender-controlled HELO tails within ordered comment spans.
 
     Args:
         value (str): the from clause, excluding its keyword.
         groups (list): structural spans from the trace scanner.
+        markers (list): optional destination for the offset of the HELO
+            marker of each exclusion, in the same order.
 
     Returns:
         list: ordered (start, end) exclusions, at most one per comment.
@@ -121,6 +123,17 @@ def helo_argument_spans(value, groups):
     followed by an MTA address group. Preserve that layout, while an
     equals sign explicitly marks an argument even when it is a literal.
     Neither a top-level hostname nor a domain literal introduces a marker.
+
+    A marker that opens its comment excludes from itself to the end of
+    the comment. A later marker, one that opens a nested comment
+    included, excludes from the end of the comment's first token. RFC
+    5321 section 4.4 puts nothing of the client inside the comment, so
+    the vendor layouts decide, and in the ones that record a HELO name
+    there only the first token is the server's.
+    Exim writes the connection address there (``([ip]:port helo=x)``);
+    CommuniGate writes the word ``account`` and then the account of the
+    sender, which is no more the server's finding than the HELO name
+    (``(account 8.8.8.8@evil.example HELO x)``).
     """
     spans = []
     for start, end in groups:
@@ -139,7 +152,8 @@ def helo_argument_spans(value, groups):
                 initial = False
                 continue
             if char == "(":
-                initial = True
+                # A nested comment opens no comment of the server: only
+                # the first token of the top-level one is its own.
                 continue
             if char in _FWS:
                 continue
@@ -164,9 +178,34 @@ def helo_argument_spans(value, groups):
                 argument == end or (first_token and value[argument] in "([")
             ):
                 continue
+            if markers is not None:
+                markers.append(index)
+            if not first_token:
+                # Never past the marker: one glued inside the first token
+                # ("rdns(helo=x).example") keeps its argument excluded.
+                index = min(index, _first_token_end(value, start, end))
             spans.append((index, end))
             break
     return spans
+
+
+def _first_token_end(value, start, end):
+    """Return the offset that follows the first token of a comment.
+
+    Args:
+        value (str): the from clause, excluding its keyword.
+        start (int): offset of the first character of the comment.
+        end (int): offset that follows the last character of the comment.
+
+    Returns:
+        int: the offset of the white space that ends the first token, or
+        ``end`` when the comment holds a single token.
+    """
+    while start < end and value[start] in _FWS:
+        start += 1
+    while start < end and value[start] not in _FWS:
+        start += 1
+    return start
 
 
 def _clause_value(value):

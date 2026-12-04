@@ -24,24 +24,19 @@ import ipaddress
 import json
 import logging
 import re
-from bisect import bisect_right
 from email.feedparser import BytesFeedParser
 from itertools import islice
 
 from mailparser.const import (
-    _IPV6_TAG_RE,
     ADDRESSES_HEADERS,
     COMPUTED_PARTS,
     EPILOGUE_DEFECTS,
-    REGXIP,
-    REGXIP6,
 )
 from mailparser.dates import date_diagnostics, parse_mail_date
 from mailparser.exceptions import (
     MailParserRecursionError,
     MailParserUnexpectedError,
 )
-from mailparser.received import helo_argument_spans
 from mailparser.serialization import (
     SerializationBudget,
     SerializationLimitError,
@@ -65,10 +60,8 @@ from mailparser.utils import (
     fetch_header,
     find_between,
     get_addresses,
-    get_from_clause,
     get_mail_keys,
     get_to_domains,
-    group_spans,
     literal_text,
     mime_boundary,
     mime_charset,
@@ -79,6 +72,7 @@ from mailparser.utils import (
     random_string,
     raw_payload,
     receiveds_parsing,
+    sender_ip_candidates,
     stored_text,
     text_items,
     write_attachments,
@@ -395,16 +389,6 @@ def _declared_headers(part):
         ],
         _DECLARED_LINE_LIMIT,
     )
-
-
-def _in_sorted_spans(position, spans):
-    """Check ordered disjoint spans without rescanning every preceding group.
-
-    HELO exclusions may share an end within one comment; the latest start
-    still identifies membership. Both span lists come from lexical order.
-    """
-    index = bisect_right(spans, (position, float("inf"))) - 1
-    return index >= 0 and position < spans[index][1]
 
 
 # Octets asked of a binary file object at a time.
@@ -2170,84 +2154,15 @@ class MailParser:
         """
         Return the IP addresses named in the ``from`` clause of a header.
 
-        Only the ``from`` clause is searched: the ``by`` clause holds the
-        receiving server, whose IP must never be reported as the sender's.
-        The clause is isolated with ``get_from_clause()``, which anchors on
-        the RFC 5321 keywords — see its docstring for why a substring
-        search for ``"by"`` is spoofable (CWE-345).
-
-        Within the clause exactly two regions are sender-written, and both
-        are excluded rather than trusted to look harmless:
-
-        * **the first token** — the HELO name.  It may be an address
-          literal (``EHLO [8.8.8.8]``, the form RFC 5321 §4.1.3 requires of
-          a client with no FQDN), so it is never a candidate.
-        * **an explicit HELO argument** inside a comment — Exim's
-          ``(helo=x)``, CommuniGate's ``(account a@b HELO x)``.
-
-        Everything else was written by the receiving MTA, and a candidate
-        must additionally sit inside a ``(``/``[`` group, which is where an
-        MTA puts its own findings.  That last rule is what makes a
-        truncated clause fail closed: a multi-word HELO can end the clause
-        early, but whatever it leaves behind is bare and so is not a
-        candidate.
-
-        The one concession is the Exim/CommuniGate layout ``from [ip]
-        (helo=x)``, where the MTA writes the address as the first token
-        precisely because it recorded the HELO name separately.  It is
-        accepted only when no other candidate exists and the HELO marker
-        is itself inside a group — the residual is a sender who writes
-        comment syntax into their own HELO name *and* whose MTA records it
-        verbatim, on a hop naming no other address.
-
         Args:
             received_header (string): The received header string
 
         Returns:
-            list of IP address strings, in the order they appear
+            list of IP address strings, in the order they appear; empty
+            when the clause names none or names one ambiguously, see
+            ``utils.sender_ip_candidates()``
         """
-        # Blank the "IPv6:" tag with a non-space filler of the same width:
-        # offsets stay aligned, and no new token boundary is created
-        # inside the sender's own token.
-        from_part = _IPV6_TAG_RE.sub("_____", get_from_clause(received_header))
-        if not from_part:
-            return []
-
-        groups = group_spans(from_part)
-        # A multi-word HELO can contain clause words and fake IPs. Once
-        # comments remain intact, excluding only its first token would
-        # promote the trailing sender text. Exclude through the enclosing
-        # group's end, while retaining a connection IP before the marker.
-        helo_spans = helo_argument_spans(from_part, groups)
-        first_token_end = len(from_part.split(" ", 1)[0])
-
-        # Merge both families positionally.  Choosing IPv4 over IPv6 by
-        # family let one private literal at EHLO suppress the IPv6 scan and
-        # hide the real sender.
-        matches = sorted(
-            list(REGXIP.finditer(from_part))
-            + list(REGXIP6.finditer(from_part)),
-            key=lambda m: m.start(),
-        )
-        matches = [
-            m for m in matches if not _in_sorted_spans(m.start(), helo_spans)
-        ]
-
-        candidates = [
-            m.group()
-            for m in matches
-            if m.start() >= first_token_end
-            and _in_sorted_spans(m.start(), groups)
-        ]
-        if candidates:
-            return candidates
-
-        if helo_spans:
-            # Exim/CommuniGate: the address is the first token because the
-            # HELO name was recorded in the comment instead.
-            return [m.group() for m in matches if m.start() < first_token_end]
-
-        return []
+        return sender_ip_candidates(received_header).addresses
 
     def _public_ip(self, check):
         """

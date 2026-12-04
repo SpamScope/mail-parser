@@ -452,14 +452,25 @@ search with `None`. Never resume the walk on that case — older `Received` head
 the sender, so "extraction failed" would become "returns the sender's chosen IP".
 
 Candidate addresses come only from the `from` clause (`utils.get_from_clause()`, which ends at the
-next top-level RFC 5321 keyword). Inside it, `_sender_ip_candidates()` applies one positional rule, because
+next top-level RFC 5321 keyword). Inside it, `utils.sender_ip_candidates()` applies one positional rule, because
 **text cannot be classified by what it looks like** — a closed `[...]` pair the sender wrote is
 byte-identical to one the MTA wrote, and `EHLO [8.8.8.8]` is a form RFC 5321 §4.1.3 requires:
 
 - the **first token** is the HELO name, whatever its shape, and is never a candidate;
 - an explicit **HELO marker inside a comment group** (`(helo=x)`, `(account a@b HELO x)`) is
   located structurally by `received.helo_argument_spans()`; its argument and the remainder of that comment
-  are sender text and are excluded;
+  are sender text and are excluded. A marker that does not open its top-level comment (one that opens a
+  nested comment opens nothing: `(account 8.8.8.8 (helo z) HELO y)`) excludes from the end of
+  the comment's **first token**: Exim writes the connection address there (`([ip]:port helo=x)`),
+  CommuniGate the word `account` followed by the sender's account, which returned `8.8.8.8` for
+  `(account 8.8.8.8@evil.example HELO x)` while only the marker's tail was excluded;
+- an address **between that first token and the marker** makes the clause **ambiguous**: the same text
+  is the sender's account in `[ip] (account 8.8.8.8 HELO x)` and the connection address in
+  `8.8.8.8 (rdns [ip] helo=x)`. `sender_ip_candidates()` then returns no address at all, not even the
+  first token of the clause or of the comment, and `receiveds_parsing()` records
+  `ambiguous-sender-address` for that hop at parse time, trusted or not. Do not test the shape of
+  that text instead (`8.8.8.8` alone, `[8.8.8.8]@evil` and `ident=8.8.8.8` pass any lexical check,
+  and qmail's `(user@ip)` fails one), and do not choose one of the two readings;
 - a candidate must sit **inside a `(`/`[` group** (`utils.group_spans()`), which is what makes a
   clause truncated by a multi-word HELO fail closed — what it leaves behind is bare;
 - IPv4 and IPv6 matches are merged **positionally**, never family-first: choosing IPv4 first let
