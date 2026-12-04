@@ -245,7 +245,13 @@ Write them to disk with `mail.write_attachments(base_path)`. It validates contai
 symlink destinations and deduplicates names within the batch: case-insensitively, because APFS,
 exFAT and SMB collapse `Invoice.pdf` and `invoice.pdf`, and without their trailing dots and spaces,
 because Windows stores `evidence.pdf.` as `evidence.pdf`. The second of two such names gets a `_1`
-suffix on every system, so the name on disk can differ from the declared filename. A single unusable attachment never costs
+suffix on every system, so the name on disk can differ from the declared filename. Names that only
+the filesystem reads as one (the short alias `EVIDEN~1.PDF` of a long name on NTFS, two
+normalization forms on APFS) are found by looking each name up before it is written: a name that is
+a file of the same batch, or no regular file (`NUL` on Windows), gives way to the next `_1`. A file
+left by an earlier batch is still replaced. On Windows the characters a file name cannot hold
+(`< > : " | ? *` and control characters) are written as `_`: a colon would hide the attachment in
+a stream of another file (`Re: invoice.pdf` inside an empty `Re`). A single unusable attachment never costs
 the rest of the batch: a name that cannot be sanitized, a payload that cannot be decoded or a failed
 write is logged and skipped. A containment failure raises `MailParserPathError` and stops the batch.
 

@@ -529,6 +529,20 @@ second attachment replaced the first with no error, log or defect. Never make th
 looks up or stores goes through that one key, the `_1` candidates included. The Windows job of the
 CI runs `tests/test_attachment_names_on_disk.py`, the only place where these names collide.
 
+The key cannot hold every rule of every filesystem, so `_free_filename()` also asks the filesystem:
+one `os.stat()` per candidate, and a candidate that is a file written in this batch (the set of
+`(st_dev, st_ino)` kept by `write_attachments()`) or no regular file gives way to the next. Measured
+on `windows-latest`: `a.txt::$DATA` and the short alias `EVIDEN~1.PDF` replaced the file written
+before them, and a write to `NUL` was lost (`CON`, `AUX`, `COM1` are regular files in a directory
+there; an older Windows that makes them devices is covered by the same test). A regular file the
+batch did not write is the output of an earlier run and is replaced: do not turn the lookup into
+"exists". Take both identities from `os.stat()` of the path, never one from `os.fstat()`. The
+lookup cannot see a stream that does not exist yet (`a.txt` then `a.txt:s` hid the second payload
+inside the first file, and `a.txt` after `a.txt:s` deleted the stream), so on Win32 only
+(`utils._WIN32`) `_safe_attachment_filename()` writes `< > : " | ? *` and control characters as
+`_`. That rule may depend on `os.name`, unlike the key: the Win32 path parser reads the colon,
+not the filesystem, and a POSIX system stores it as a character of the name.
+
 **Outlook support**: `parse_from_file_msg()` prefers the optional `extract-msg`
 Python backend (`uv sync --extra outlook`). When unavailable, it falls back to
 the deprecated system `msgconvert` Perl tool (`libemail-outlook-message-perl`)

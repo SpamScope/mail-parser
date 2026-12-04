@@ -2,17 +2,21 @@
 
 Win32 drops the trailing dots and spaces of a file name, so
 ``evidence.pdf.`` and ``evidence.pdf`` are one file there, and on a
-share mounted from another system. These tests also run on Windows in
-CI, the only place where the names collide.
+share mounted from another system. It also keeps a short alias of a long
+name, reads a colon as the start of a stream name and ``NUL`` as a
+device; other filesystems have rules of their own. These tests also run
+on Windows in CI, the only place where most of the names collide.
 """
 
 import base64
+import logging
 import os
 
 import pytest
 from work_budget import CountedNames
 
 import mailparser
+from mailparser import utils
 from mailparser.utils import (
     _deduplicate_filename,
     _safe_attachment_filename,
@@ -80,30 +84,167 @@ def test_each_attachment_is_a_file_of_its_own(tmp_path, names):
     ]
 
 
+def _attachments(names, payload="payload"):
+    """Return one binary attachment per name; ``i`` holds ``payload-i``."""
+    return [
+        {
+            "filename": name,
+            "payload": base64.b64encode(f"{payload}-{i}".encode()).decode(),
+            "binary": True,
+        }
+        for i, name in enumerate(names)
+    ]
+
+
 @pytest.mark.parametrize(
     "names",
     [
         pytest.param(["evidence.pdf ", "evidence.pdf"], id="space"),
         pytest.param(["evidence.pdf. .", "evidence.pdf"], id="dot-space-dot"),
         pytest.param(["evidence.pdf", "evidence.pdf  "], id="spaces-last"),
+        # NTFS: the default stream of a file is the file
+        pytest.param(["a.txt", "a.txt::$DATA"], id="default-stream"),
+        pytest.param(["a.txt::$data", "a.txt"], id="default-stream-first"),
+        # NTFS: a named stream is hidden inside the file before the colon
+        pytest.param(["a.txt", "a.txt:s"], id="stream"),
+        pytest.param(["a.txt:s", "a.txt"], id="stream-first"),
+        pytest.param(["a.txt:s", "a.txt:t"], id="two-streams"),
+        pytest.param(["Re: invoice.pdf", "Re"], id="colon-in-subject"),
+        # NTFS: the short alias of a long name
+        pytest.param(
+            ["evidence-long-name.pdf", "EVIDEN~1.PDF"], id="short-alias"
+        ),
+        pytest.param(
+            ["EVIDEN~1.PDF", "evidence-long-name.pdf"], id="short-alias-first"
+        ),
+        # Win32: a write to the NUL device is lost
+        pytest.param(["NUL", "b.txt"], id="device"),
+        pytest.param(["nul", "NUL", "Nul"], id="device-thrice"),
+        pytest.param(["CON", "AUX", "COM1", "LPT1"], id="old-devices"),
+        # Win32 refuses these characters; the files were skipped
+        pytest.param(["a<b.txt", "a>b.txt", 'a"b.txt'], id="refused"),
+        pytest.param(["a|b?.txt", "a*b\t.txt"], id="refused-more"),
+        # Win32: three dots are the directory itself
+        pytest.param(["...", "b.txt"], id="dots-only"),
+        # APFS reads both normalization forms as one name
+        pytest.param(["\u00e9.txt", "e\u0301.txt"], id="normalization"),
+        # HFS+ ignores some code points
+        pytest.param(["a\u200c.txt", "a.txt"], id="ignorable"),
+        pytest.param(["a.txt", "\ufeffa.txt"], id="ignorable-last"),
+        pytest.param(["a.txt", "\uff41.txt"], id="full-width"),
     ],
 )
 def test_names_given_by_the_caller_are_files_of_their_own(tmp_path, names):
-    """A trailing space reaches the disk only through the caller."""
-    attachments = [
-        {
-            "filename": name,
-            "payload": base64.b64encode(f"payload-{i}".encode()).decode(),
-            "binary": True,
-        }
-        for i, name in enumerate(names)
-    ]
-
-    write_attachments(attachments, str(tmp_path))
+    """Whatever the filesystem makes of two names, both payloads are kept
+    in a file that the directory lists."""
+    write_attachments(_attachments(names), str(tmp_path))
 
     assert _contents(tmp_path) == [
         f"payload-{i}".encode() for i in range(len(names))
     ]
+
+
+def test_file_of_an_earlier_batch_is_replaced(tmp_path):
+    """Only the files of the batch itself are kept apart."""
+    names = ["a.txt", "b.txt", "A.TXT"]
+    write_attachments(_attachments(names, "old"), str(tmp_path))
+    listed = sorted(os.listdir(tmp_path))
+
+    write_attachments(_attachments(names), str(tmp_path))
+
+    assert sorted(os.listdir(tmp_path)) == listed
+    assert _contents(tmp_path) == [b"payload-0", b"payload-1", b"payload-2"]
+
+
+def test_name_of_a_directory_gives_way_to_the_next(tmp_path):
+    """An entry that is no regular file is never written to."""
+    (tmp_path / "a.txt").mkdir()
+
+    write_attachments(_attachments(["a.txt", "b.txt"]), str(tmp_path))
+
+    assert sorted(os.listdir(tmp_path)) == ["a.txt", "a_1.txt", "b.txt"]
+    assert (tmp_path / "a_1.txt").read_bytes() == b"payload-0"
+    assert (tmp_path / "b.txt").read_bytes() == b"payload-1"
+
+
+def test_file_the_filesystem_stores_under_two_names(tmp_path, monkeypatch):
+    """The lookup, not the comparison of names, finds the collision: a
+    filesystem that reads ``b.txt`` as ``a.txt`` is simulated here."""
+    real_stat = os.stat
+
+    def aliased(path, *args, **kwargs):
+        directory, name = os.path.split(str(path))
+        alias = {"b.txt": "a.txt", "b_1.txt": "c.txt"}.get(name, name)
+        return real_stat(os.path.join(directory, alias), *args, **kwargs)
+
+    monkeypatch.setattr(utils.os, "stat", aliased)
+
+    write_attachments(_attachments(["a.txt", "c.txt", "b.txt"]), str(tmp_path))
+
+    assert sorted(os.listdir(tmp_path)) == ["a.txt", "b_2.txt", "c.txt"]
+    assert (tmp_path / "b_2.txt").read_bytes() == b"payload-2"
+
+
+def test_attachment_without_a_free_name_is_skipped(
+    tmp_path, monkeypatch, caplog
+):
+    """A directory where every name is taken costs one attachment, with a
+    warning, never the batch and never an endless search."""
+    monkeypatch.setattr(utils, "_MAX_NAME_ATTEMPTS", 3)
+    for name in ("a.txt", "a_1.txt", "a_2.txt"):
+        (tmp_path / name).mkdir()
+
+    with caplog.at_level(logging.WARNING, logger="mailparser"):
+        write_attachments(_attachments(["a.txt", "b.txt"]), str(tmp_path))
+
+    assert (tmp_path / "b.txt").read_bytes() == b"payload-1"
+    assert not (tmp_path / "a_3.txt").exists()
+    assert "Skipped attachment 'a.txt'" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("declared", "expected"),
+    [
+        ("a.txt:s", "a.txt_s"),
+        ("a.txt::$DATA", "a.txt__$DATA"),
+        ("Re: invoice.pdf", "Re_ invoice.pdf"),
+        ('a<b>c"d|e?f*g.txt', "a_b_c_d_e_f_g.txt"),
+        ("a\tb\x1fc.txt", "a_b_c.txt"),
+        (":", "_"),
+        ("plain.txt", "plain.txt"),
+    ],
+)
+def test_win32_characters_are_replaced_on_win32_only(
+    monkeypatch, declared, expected
+):
+    """A colon starts a stream name for Win32 alone: elsewhere the name is
+    stored as declared."""
+    monkeypatch.setattr(utils, "_WIN32", True)
+    assert _safe_attachment_filename(declared) == expected
+
+    monkeypatch.setattr(utils, "_WIN32", False)
+    assert _safe_attachment_filename(declared) == declared
+
+
+def test_lookups_scale_linearly(tmp_path, monkeypatch):
+    """One lookup per name handed out, also when every name collides."""
+    lookups = 0
+    real_stat = os.stat
+
+    def counted(path, *args, **kwargs):
+        nonlocal lookups
+        lookups += 1
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(utils.os, "stat", counted)
+    count = 300
+
+    write_attachments(_attachments(["a.bin", "A.BIN."] * count), str(tmp_path))
+
+    assert len(os.listdir(tmp_path)) == 2 * count
+    # a fixed number per attachment: the lookup before the write, the
+    # one after it and those of write_sample() itself
+    assert lookups <= 8 * (2 * count)
 
 
 @pytest.mark.parametrize(

@@ -37,6 +37,7 @@ import logging
 import os
 import random
 import re
+import stat
 import string
 import subprocess
 import sys
@@ -2919,6 +2920,11 @@ def write_attachments(attachments, base_path):  # pragma: no cover
     logged and skipped. ``MailParserPathError`` is deliberately not caught:
     a containment failure is not a per-attachment problem.
 
+    No attachment replaces another of the batch. Names are compared
+    first (``_deduplicate_filename()``), then the filesystem is asked
+    (``_free_filename()``): it alone knows every name it stores as one
+    file. A file left by an earlier batch is still replaced.
+
     Args:
         attachments (list): attachments as returned by MailParser
         base_path (string): directory the attachments are written to
@@ -2927,6 +2933,7 @@ def write_attachments(attachments, base_path):  # pragma: no cover
         MailParserPathError: if an attachment escapes ``base_path``
     """
     used_filenames = {}
+    written = set()
 
     for a in attachments:
         try:
@@ -2937,17 +2944,78 @@ def write_attachments(attachments, base_path):  # pragma: no cover
             )
             continue
 
-        filename = _deduplicate_filename(filename, used_filenames)
-
         try:
+            filename = _free_filename(
+                filename, base_path, used_filenames, written
+            )
             write_sample(
                 binary=a["binary"],
                 payload=a["payload"],
                 path=base_path,
                 filename=filename,
             )
+            status = os.stat(os.path.join(base_path, filename))
         except (OSError, ValueError):
             log.warning(f"Skipped attachment {filename!r}", exc_info=True)
+        else:
+            written.add((status.st_dev, status.st_ino))
+
+
+# Names tried for one attachment before it is skipped. A file of the
+# batch stands behind one candidate, so only a directory that already
+# holds that many entries of another kind gets there.
+_MAX_NAME_ATTEMPTS = 1000
+
+
+def _free_filename(filename, base_path, used_filenames, written):
+    """
+    Return a name that no file of this batch is stored under.
+
+    The comparison of names cannot know every rule of every filesystem:
+    NTFS keeps a short alias of a long name (``EVIDEN~1.PDF``), HFS+
+    ignores some code points, APFS reads two normalization forms as one
+    name, and ``NUL`` is a device on Windows, where a write is lost. So
+    each candidate is looked up, and one that is a file written in this
+    batch, or no regular file, gives way to the next. A regular file the
+    batch did not write is the output of an earlier run and is replaced,
+    as before.
+
+    Args:
+        filename (str): sanitized basename
+        base_path (str): directory the attachments are written to
+        used_filenames (dict): state of ``_deduplicate_filename()``
+        written (set): ``(st_dev, st_ino)`` of the files of this batch
+
+    Returns:
+        a basename not yet used in this batch, by name or on disk
+
+    Raises:
+        OSError: no free name within ``_MAX_NAME_ATTEMPTS``
+    """
+    for _ in range(_MAX_NAME_ATTEMPTS):
+        candidate = _deduplicate_filename(filename, used_filenames)
+        try:
+            status = os.stat(os.path.join(base_path, candidate))
+        except (OSError, ValueError):
+            # Nothing is stored under the name, or the system refuses
+            # it: the write says which.
+            return candidate
+        if (
+            stat.S_ISREG(status.st_mode)
+            and (status.st_dev, status.st_ino) not in written
+        ):
+            return candidate
+    raise OSError(f"No free name on disk for attachment {filename!r}")
+
+
+# Win32 reads the text after a colon as the name of a stream of the file
+# before it: "a.txt:s" is hidden inside "a.txt", "Re: invoice.pdf" inside
+# an empty file "Re", and "a.txt::$DATA" is "a.txt" itself. It refuses
+# the other characters. Only the Win32 path parser does this, whatever
+# the filesystem, so the rule depends on the system the parser runs on.
+_WIN32 = os.name == "nt"
+_WIN32_UNUSABLE = dict.fromkeys(map(ord, '<>:"|?*'), "_")
+_WIN32_UNUSABLE.update(dict.fromkeys(range(1, 32), "_"))
 
 
 def _safe_attachment_filename(filename):
@@ -2958,6 +3026,8 @@ def _safe_attachment_filename(filename):
     # Treat both POSIX and Windows separators as directory separators on every
     # OS.
     filename = os.path.basename(filename.replace("\\", "/"))
+    if _WIN32:
+        filename = filename.translate(_WIN32_UNUSABLE)
     if filename in ("", ".", ".."):
         raise ValueError("Invalid attachment filename")
 
