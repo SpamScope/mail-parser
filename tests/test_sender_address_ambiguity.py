@@ -484,3 +484,84 @@ def test_token_patterns_start_after_no_name_character(text, found):
     ]
 
     assert matches == found
+
+
+_TAIL = "by mx.example (Postfix) with ESMTP id 4Xk1"
+
+
+@pytest.mark.parametrize(
+    "hop",
+    [
+        # a quote in the HELO name, closed by the recipient
+        f'from [8.8.8.8] (helo=x) " (rdns.example [{SERVER}]) {_TAIL}'
+        ' for <user+"@mx.example>',
+        f'from [10.0.0.1] (helo=x) " (rdns.example [{SERVER}]) {_TAIL}'
+        ' for <user+"@mx.example>',
+        f'from [8.8.8.8] (HELO ) " (rdns.example [{SERVER}]) {_TAIL}'
+        ' for <user+"@mx.example>',
+        # a comment left open in the HELO name
+        f"from [8.8.8.8] (helo=x (rdns.example [{SERVER}]) {_TAIL}"
+        " for <user+)@mx.example>",
+        f"from [8.8.8.8] (helo=x (rdns.example [{SERVER}])"
+        f" (Authenticated sender: a)) {_TAIL}",
+        f"from [8.8.8.8] (helo=x) (helo=y (rdns.example [{SERVER}])) {_TAIL}",
+        f"from [8.8.8.8] (helo=x) x {_TAIL}",
+    ],
+)
+@pytest.mark.parametrize(
+    "parse", [mailparser.parse_from_string, mailparser.parse_from_bytes]
+)
+def test_literal_of_the_sender_is_no_address_beside_other_text(parse, hop):
+    """The first token is the address in ``[ip] (text)`` and nowhere
+    else: a HELO name that hides the comment of the server in a quoted
+    string or in its own comment leaves more than that."""
+    wire = _wire(f"{hop}; {DATE}", OLDER)
+    mail = parse(
+        wire if parse is mailparser.parse_from_string else wire.encode()
+    )
+
+    assert mail.get_server_ipaddress("mx.example") is None
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        "2024-01-01 00:00:00.123456789 +0000 UTC m=+1.1",
+        "\u0662\u0660\u0662\u0664-\u0660\u0661-\u0660\u0661"
+        " \u0660\u0660:\u0660\u0660:\u0660\u0660.123456789"
+        " +0000 UTC m=+1.1",
+    ],
+)
+def test_date_without_separator_ends_the_header(stamp):
+    """A SendGrid date in the middle is text of its clause: it does not
+    cut off the comment of the server that follows it."""
+    hop = (
+        f"from [8.8.8.8] (helo=x) {stamp} (rdns.example [{SERVER}])"
+        " by mx.example with SMTP id 4Xk1"
+    )
+    wire = _wire(hop, OLDER)
+
+    for mail in (
+        mailparser.parse_from_string(wire),
+        mailparser.parse_from_bytes(wire.encode()),
+    ):
+        assert mail.get_server_ipaddress("mx.example") == SERVER
+        assert "date" not in mail.received[-1]
+
+
+def test_date_without_separator_is_still_read_at_the_end():
+    """The layout SendGrid writes keeps its date."""
+    stamp = "2024-01-01 00:00:00.123456789 +0000 UTC"
+    hop = f"from helo.example by mx.example with SMTP id 4Xk1 {stamp} m=+1.1"
+    mail = mailparser.parse_from_string(_wire(hop))
+
+    assert mail.received[0]["date"] == stamp
+    assert mail.received[0]["by"] == "mx.example"
+
+
+def test_address_before_a_tag_is_part_of_a_name():
+    """The tag is blanked for the scan, not for the name test."""
+    mail = _mail(f"helo.example (rdns.example [{SERVER}]) (8.8.8.8IPv6:)")
+
+    assert mail.get_server_ipaddress("mx.example") == SERVER
+    assert mail.received_header_defects == []

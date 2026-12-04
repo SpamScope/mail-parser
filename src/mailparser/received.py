@@ -269,6 +269,7 @@ def split_received(value, *, defects=None, groups=None):
     separators = []
     group_start = 0
     sendgrid = None
+    content_end = len(value.rstrip(_FWS))
     for index, char in enumerate(value):
         if escaped:
             escaped = False
@@ -327,7 +328,12 @@ def split_received(value, *, defects=None, groups=None):
                     ].lower().startswith("cipher"):
                         boundaries.append((index, match.end(), keyword))
                 elif char.isdigit() and sendgrid is None:
+                    # A date ends the header. One in the middle would
+                    # cut the clauses after it off: sender text before
+                    # the address the server found, in a HELO name.
                     sendgrid = _SENDGRID_DATE_RE.match(value, index)
+                    if sendgrid and sendgrid.end() != content_end:
+                        sendgrid = None
 
     if (comment or literal) and groups is not None:
         groups.append((group_start, len(value)))

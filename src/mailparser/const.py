@@ -86,11 +86,12 @@ IPV6_TOKEN_RE = re.compile(
     rf"(?<![{re.escape(NAME_CHARS)}:])" + REGXIP6.pattern
 )
 
-# SendGrid non-standard date format (no semicolon)
+# SendGrid non-standard date format (no semicolon). ASCII: the digits of
+# another script are a date for a str only, not for the same octets.
 _SENDGRID_DATE_RE = re.compile(
     r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{9}\s+\+0000\s+UTC)"
     r"\s+m=\+\d+\.\d+",
-    re.I,
+    re.I | re.A,
 )
 
 EPILOGUE_DEFECTS = {"StartBoundaryNotFoundDefect"}

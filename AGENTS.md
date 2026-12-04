@@ -500,7 +500,13 @@ candidate, the marker is in a group and the first token is a literal, `[ip]` or 
 (`_is_literal_token()`). A bare address there is a name: qmail writes the reverse name of the client
 first and `(ident@ip)` last, and an ident reply `helo=x` makes that comment a HELO argument, which
 returned the name for `from 8.8.8.8 (HELO x) (helo=x@1.2.3.4)` and sent the walk on for
-`from 10.0.0.1 ...`. Keep marker recognition inside the structural scanner; do not reintroduce regex
+`from 10.0.0.1 ...`. The clause must also be that layout and nothing more
+(`_is_token_and_comment()`: the token, one comment with no comment inside, nothing else). Where the
+first token is the HELO name, a name `[8.8.8.8] (helo=x) "` whose quote a later field closes
+(`for <user+"@mx>`) hides the comment of the server in a quoted string, and one that leaves a
+comment open swallows it. For the same reason `split_received()` reads a SendGrid date (no `;`)
+only where it ends the header: one in the middle of a HELO name cut the clauses after it off.
+Keep marker recognition inside the structural scanner; do not reintroduce regex
 lookbehind patches for each new HELO layout. The marker words are `helo`, `ehlo` and `ehelo`, and
 the argument may be empty (`(HELO )`, which qmail writes).
 

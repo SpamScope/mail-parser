@@ -324,7 +324,8 @@ def test_first_token_scan_of_marker_comments_is_linear():
     assert all(origin[start] == " " for start, _ in spans)
     assert all(origin[marker : marker + 4] == "HELO" for marker in markers)
     header = f"from {origin}by mx.example; {DATE}"
-    assert _mail(header).get_server_ipaddress("mx.example") == "1.2.3.4"
+    # a literal and 200 comments is no layout of a server
+    assert _mail(header).get_server_ipaddress("mx.example") is None
 
 
 def test_legacy_extra_separator_recovers_with_evidence():

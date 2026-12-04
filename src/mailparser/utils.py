@@ -84,6 +84,7 @@ from mailparser.exceptions import (
     MailParserRecursionError,
 )
 from mailparser.received import (
+    _FWS,
     extract_envelope_address,
     helo_argument_spans,
     split_received,
@@ -2148,6 +2149,30 @@ def _is_literal_token(token, match, tag_ends):
     )
 
 
+def _is_token_and_comment(clause, first_token_end, groups):
+    """
+    Tell whether a clause is one literal token and one flat comment.
+
+    Args:
+        clause (string): the ``from`` clause
+        first_token_end (int): the offset that follows its first token
+        groups (list): the spans of its groups, in order
+
+    Returns:
+        bool: True for ``[ip] (text)``: the literal of the token, then
+        a comment with no comment inside, and nothing else
+    """
+    if len(groups) != 2 or groups[0][1] >= first_token_end:
+        return False
+    start, end = groups[1]
+    return (
+        clause[start - 1] == "("
+        and not clause[first_token_end : start - 1].strip(_FWS)
+        and not clause[end + 1 :].strip(_FWS)
+        and "(" not in clause[start:end]
+    )
+
+
 def _address_key(text):
     """
     Return a value equal for two spellings of one IP address.
@@ -2213,6 +2238,10 @@ def from_clause_addresses(clause):
     client first, and an ident reply ``helo=x`` turns its own
     ``(ident@ip)`` comment into a HELO argument, which left
     ``from 8.8.8.8 (HELO x) (helo=x@1.2.3.4)`` with ``8.8.8.8``.
+    The clause must also be that layout and nothing more, the token
+    and one comment with no comment inside: a HELO name ``[8.8.8.8]
+    (helo=x) "`` whose quote a later field closes hides the comment of
+    the server in a quoted string, and the literal was left alone.
 
     Args:
         clause (string): value of the ``from`` clause, without its keyword
@@ -2247,7 +2276,9 @@ def from_clause_addresses(clause):
             match
             for regex in (IPV4_TOKEN_RE, IPV6_TOKEN_RE)
             for match in regex.finditer(from_part)
-            if _is_address_token(from_part, match, tag_ends)
+            # The text as written: the filler of a tag is no name
+            # character, the tag after "8.8.8.8IPv6:" is.
+            if _is_address_token(clause, match, tag_ends)
         ),
         key=lambda m: m.start(),
     )
@@ -2264,7 +2295,11 @@ def from_clause_addresses(clause):
         for m in kept
         if m.start() >= first_token_end and _span_index(m.start(), groups) >= 0
     ]
-    if not candidates and helo_spans:
+    if (
+        not candidates
+        and helo_spans
+        and _is_token_and_comment(from_part, first_token_end, groups)
+    ):
         # Exim/CommuniGate: the address is the first token because the
         # HELO name was recorded in the comment instead.
         first_token = from_part[:first_token_end]
