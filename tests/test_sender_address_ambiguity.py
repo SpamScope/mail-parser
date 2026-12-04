@@ -743,3 +743,52 @@ def test_helo_argument_is_the_one_word_after_the_marker(comment, argument):
     received.helo_argument_spans(clause, utils.group_spans(clause), arguments)
 
     assert [clause[start:end] for start, end in arguments] == [argument]
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        # the comment "(y" is left open in the HELO name; the server
+        # writes "(helo [ip])" for a client whose reverse name is "helo"
+        f"x (8.8.8.8) (y (helo [{SERVER}]) (Authenticated sender: a))",
+        f"x (10.0.0.9) (y (helo [{SERVER}]) (Authenticated sender: a))",
+        f'x (8.8.8.8) (y (helo [{SERVER}]) (Client CN "a)", Issuer "b")',
+        f"x (8.8.8.8) (y (helo [{SERVER}] (may be forged))"
+        " (Authenticated sender: a))",
+        f"x (8.8.8.8) (y (EHLO [{SERVER}]) (Authenticated sender: a))",
+        f"x (8.8.8.8) (y ( helo [{SERVER}]) (Authenticated sender: a))",
+    ],
+)
+@pytest.mark.parametrize(
+    "parse", [mailparser.parse_from_string, mailparser.parse_from_bytes]
+)
+def test_reverse_name_helo_in_a_nested_comment_is_a_host(parse, origin):
+    """A host named ``helo`` before a literal is no marker, in the comment
+    the server writes and in the same comment nested in one the sender
+    left open: its literal stays an address of the clause."""
+    hop = f"from {origin} by mx.example (Postfix) with ESMTPSA id A; {DATE}"
+    wire = _wire(hop, OLDER)
+    mail = parse(
+        wire if parse is mailparser.parse_from_string else wire.encode()
+    )
+
+    assert mail.get_server_ipaddress("mx.example") is None
+    assert [d["reason"] for d in mail.received_header_defects] == [
+        "ambiguous-sender-address"
+    ]
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        f"helo (helo [{SERVER}])",
+        f"x (y (helo [{SERVER}]) (Authenticated sender: a))",
+        f"8.8.8.8 ((helo [{SERVER}]))",
+    ],
+)
+def test_host_named_helo_keeps_its_address(origin):
+    """With no other address in the clause, the literal is the sender's."""
+    mail = _mail(origin)
+
+    assert mail.get_server_ipaddress("mx.example") == SERVER
+    assert mail.received_header_defects == []

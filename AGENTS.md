@@ -500,7 +500,10 @@ What is read inside it (`utils.from_clause_addresses()`):
   Exim writes the ident reply, and a marker the sender left open (`(helo=y` at the end of a HELO
   name) is followed by the comment of the server itself. A marker that opens a nested comment
   opens nothing of the server's (`(account 8.8.8.8 (helo z) HELO y)`), and one glued inside the
-  first token keeps its argument left out (`rdns(helo=8.8.8.8).example`). Do not test the shape
+  first token keeps its argument left out (`rdns(helo=8.8.8.8).example`). A marker word followed
+  by a group, without `=`, is a host of that name where it opens a comment, the top-level one or
+  a nested one: with a comment left open by the sender, `(y (helo [ip]) ...`, the reverse name
+  `helo` turned the address of the server into an argument. Do not test the shape
   of the text instead (`8.8.8.8` alone, `[8.8.8.8]@evil` and `ident=8.8.8.8` pass any lexical
   check, and qmail's `(user@ip)` fails one);
 - an address **inside a longer name** is no candidate (`_is_address_token()`: a match touched by an

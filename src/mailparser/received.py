@@ -127,6 +127,10 @@ def helo_argument_spans(value, groups, arguments=None):
     A comment's first token can be a hostname literally named ``helo``
     followed by an MTA address group. Preserve that layout, while an
     equals sign explicitly marks an argument even when it is a literal.
+    The same holds for the first token of a nested comment: a comment
+    the sender left open before the one the server writes makes that
+    one a nested comment, and a reverse name ``helo`` would turn the
+    address of the server into a HELO argument.
     Neither a top-level hostname nor a domain literal introduces a marker.
     The argument may be empty: qmail writes ``(HELO )`` for a client
     that gave no name.
@@ -147,25 +151,28 @@ def helo_argument_spans(value, groups, arguments=None):
         if value[start - 1] != "(":
             continue
         initial = True
+        opens = True
         escaped = False
         for index in range(start, end):
             char = value[index]
             if escaped:
                 escaped = False
-                initial = False
+                initial = opens = False
                 continue
             if char == "\\":
                 escaped = True
-                initial = False
+                initial = opens = False
                 continue
             if char == "(":
                 # A nested comment opens no comment of the server: only
                 # the first token of the top-level one is its own.
+                opens = True
                 continue
             if char in _FWS:
                 continue
             first_token = initial
-            initial = False
+            opens_comment = opens
+            initial = opens = False
             if index > start and value[index - 1] not in _FWS + "(":
                 continue
             width = 5 if value[index : index + 5].lower() == "ehelo" else 4
@@ -183,7 +190,7 @@ def helo_argument_spans(value, groups, arguments=None):
                     argument += 1
             if (
                 not explicit
-                and first_token
+                and opens_comment
                 and argument < end
                 and value[argument] in "(["
             ):
