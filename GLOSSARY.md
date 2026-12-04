@@ -68,7 +68,8 @@ _Avoid_: Real name, original name
 **Name on disk**:
 The name under which an attachment is stored when the attachments of a message
 are written to a directory. It can differ from the declared filename, and two
-attachments of one message never share one, on any filesystem.
+attachments of one message never share one, on any filesystem: it is the
+filesystem, not the spelling, that says whether two names are one.
 _Avoid_: Output name, final name
 
 ## Security
