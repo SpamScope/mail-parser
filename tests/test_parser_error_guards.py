@@ -745,17 +745,12 @@ class TestEpilogueRecovery:
 
     @staticmethod
     def _failing(monkeypatch, error):
-        """Make the build of the recovered part, not of the message, fail."""
-        original = core.email.message_from_string
-        calls = []
+        """Inject a failure while reading the selected entity."""
 
-        def wrapper(text, *args, **kwargs):
-            calls.append(text)
-            if len(calls) > 1:
-                raise error
-            return original(text, *args, **kwargs)
+        def fail(*_):
+            raise error
 
-        monkeypatch.setattr(core.email, "message_from_string", wrapper)
+        monkeypatch.setattr(core.EpilogueFeedParser, "feed", fail)
 
     def test_recovery_still_finds_the_hidden_part(self):
         mail = mailparser.parse_from_string(self.RAW)
@@ -789,11 +784,16 @@ class TestEpilogueRecovery:
         assert len(entry["raw"]) <= utils.PARSER_ERROR_RAW_LIMIT
         assert entry["truncated"] is True
 
-    def test_too_deep_part_ends_the_parse(self, monkeypatch):
-        """Nesting too deep fails the parse here as it does anywhere."""
+    def test_too_deep_part_keeps_original_message(self, monkeypatch):
+        """A depth failure is local to the optional continuation."""
         self._failing(monkeypatch, RecursionError("deep"))
-        with pytest.raises(MailParserRecursionError):
-            mailparser.parse_from_string(self.RAW)
+        mail = mailparser.parse_from_string(self.RAW)
+        assert mail.text_plain == ["visible"]
+        assert not mail.attachments
+        assert (
+            mail.resource_limit_defects[0]["reason"]
+            == "epilogue-recovery-limit"
+        )
 
     def test_memory_error_propagates(self, monkeypatch):
         self._failing(monkeypatch, MemoryError())
@@ -807,7 +807,7 @@ class TestEpilogueRecovery:
 
 
 class TestNestedEpilogueOnTheCallerRoute:
-    """A hidden part nested too deep ends every route the same way."""
+    """The optional continuation respects its depth limit on every route."""
 
     @staticmethod
     def _raw(depth=1000):
@@ -824,25 +824,40 @@ class TestNestedEpilogueOnTheCallerRoute:
             f"--A\n{nested}payload\n--A--\n"
         )
 
-    def test_caller_message_raises_the_documented_error(self):
-        message = email.message_from_string(self._raw())
-        with pytest.raises(MailParserRecursionError) as raised:
-            MailParser(message)
-        assert isinstance(raised.value.__cause__, RecursionError)
-
-    def test_direct_parse_raises_the_documented_error(self):
-        mail = MailParser()
-        mail._message = email.message_from_string(self._raw())
-        with pytest.raises(MailParserRecursionError):
+    @pytest.mark.parametrize("entry_point", ["caller", "parse", "factory"])
+    def test_depth_limit_keeps_the_rest_of_the_message(self, entry_point):
+        raw = self._raw()
+        if entry_point == "caller":
+            mail = MailParser(email.message_from_string(raw))
+        elif entry_point == "parse":
+            mail = MailParser()
+            mail._message = email.message_from_string(raw)
             mail.parse()
+        else:
+            mail = mailparser.parse_from_string(raw)
 
-    def test_factory_raises_the_documented_error(self):
-        with pytest.raises(MailParserRecursionError):
-            mailparser.parse_from_string(self._raw())
+        assert mail.text_plain == ["visible"]
+        assert mail.has_defects
+        assert mail.resource_limit_defects == [
+            {
+                "reason": "epilogue-recovery-limit",
+                "part": 0,
+                "filename": None,
+                "recovered": False,
+            }
+        ]
+        assert mail.message is not None
+        assert "payload" in mail.message.epilogue
+        assert not any(node["recovered"] for node in mail.mime_tree)
 
     def test_shallow_hidden_part_still_parses(self):
         mail = MailParser(email.message_from_string(self._raw(3)))
-        assert mail.text_plain == ["visible"]
+        assert mail.text_plain == ["visible", "payload"]
+        assert any(
+            detail.endswith("recovery incomplete")
+            for group in mail.defects
+            for detail in group.get("mime-epilogue", [])
+        )
 
 
 class TestMimeTreeEntries:

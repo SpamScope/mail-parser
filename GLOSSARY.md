@@ -28,7 +28,7 @@ enclosing other parts or a leaf carrying content.
 
 **MIME tree**:
 The nesting of the MIME parts of a message as found in the original evidence,
-containers included, independent of how each part is later classified.
+containers included, with identified recovered parts marked separately.
 _Avoid_: Graph, body structure
 
 **Hop**:
