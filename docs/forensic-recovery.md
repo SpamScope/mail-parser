@@ -349,17 +349,29 @@ The other parameters of the header are read as usual. Each case is a
 
 ### Epilogue recovery
 
-A "bad epilogue" has no separate category or `epilogue_defects` property:
-`StartBoundaryNotFoundDefect` activates an attempt to recover a part between
-the declared boundary markers in the top-level `mail.message.epilogue`, and
-recovered content enters the usual text and attachment outputs without a
-separate recovery-success diagnostic. This is a limited recovery path, not a
-scan of every nested epilogue; the one exception is the epilogue of the
-enclosing part of an inner `B--` boundary, read once for that clash. An
-unexpected exception during the attempt is a `ParserErrorDefect`
-(`epilogue-recovery`), never a silent loss. An ordinary epilogue is permitted
-by [RFC 2046 section 5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)
-and is not itself a defect.
+An ordinary epilogue stays in `mail.message.epilogue` and raises no defect
+under [RFC 2046 section 5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1).
+The parser checks the root multipart's epilogue for a possible MIME
+continuation using complete lines matching the declared boundary and a
+header block with an explicit MIME field. It recovers complete entities
+into the usual text and attachment outputs and identifies their nodes
+with `mime_tree[i]["recovered"]`. The root gets a `MimeEpilogueDefect` in
+the `mime-epilogue` group, including the number of entities recovered and
+whether recovery was incomplete. The diagnostic describes the parser's
+interpretation of the epilogue. Its original text is still available.
+
+Existing collision recovery has precedence when it accounts for the same
+epilogue. `StartBoundaryNotFoundDefect` gates the legacy fallback for
+boundary collisions and empty boundaries.
+An unexpected exception during recovery is a `ParserErrorDefect`
+(`epilogue-recovery`).
+
+The continuation scan is linear in the epilogue length. Rebuilding the
+selected entities is limited to 8 Mi characters of work, including repeated
+parent header reads, 4,096 new MIME nodes and 32 nested levels per entity.
+At the limit the parser keeps the parts
+already recovered, preserves the epilogue, and records `ResourceLimitDefect`
+with reason `epilogue-recovery-limit` on the root.
 
 ## Resource limits for container representations
 
@@ -411,7 +423,7 @@ diagnostics. `mail.has_defects` becomes `True`, `mail.defects_categories`
 holds the category names, and `mail.defects` holds a list of dictionaries
 mapping a content type (for example `multipart/mixed`) or a diagnostic group
 (`address-headers`, `received-headers`, `date-headers`, `header-decoding`,
-`mime-headers`, `mime-resources`, `parser-errors`) to lists of textual
+`mime-headers`, `mime-epilogue`, `mime-resources`, `parser-errors`) to lists of textual
 descriptions.
 
 `CharsetDecodeDefect`, `MimeHeaderDefect`, `PayloadEncodingDefect` and the

@@ -24,6 +24,7 @@ import ipaddress
 import json
 import logging
 import re
+from email import errors
 from email.feedparser import BytesFeedParser
 from itertools import islice
 
@@ -33,6 +34,11 @@ from mailparser.const import (
     EPILOGUE_DEFECTS,
 )
 from mailparser.dates import date_diagnostics, parse_mail_date
+from mailparser.epilogue import (
+    EpilogueFeedParser,
+    EpilogueLimitError,
+    epilogue_spans,
+)
 from mailparser.exceptions import (
     MailParserRecursionError,
     MailParserUnexpectedError,
@@ -85,6 +91,21 @@ _SURROGATES = re.compile("[\ud800-\udfff]")
 # CRLF is one break: the alternation tries it first and ``\r(?![\n \t])``
 # never matches the CR of a CRLF fold.
 _BARE_BREAK = re.compile(r"\r\n(?![ \t])|\r(?![\n \t])|\n(?![ \t])")
+_EPILOGUE_CHARACTER_LIMIT = 8 * 1024**2
+_EPILOGUE_PART_LIMIT = 4096
+_INCOMPLETE_MULTIPART = (
+    errors.NoBoundaryInMultipartDefect,
+    errors.StartBoundaryNotFoundDefect,
+    errors.CloseBoundaryNotFoundDefect,
+)
+
+
+def _blocks_inline(view):
+    """Apply the enclosing part's disposition to its descendants."""
+    disposition = view.get_content_disposition()
+    return disposition not in (None, "inline") or (
+        disposition != "inline" and bool(mime_filename(view))
+    )
 
 
 class _PartRecord:
@@ -102,6 +123,7 @@ class _PartRecord:
         "attachment",
         "size",
         "failed",
+        "embeds_message",
     )
 
     def __init__(self, part, parent):
@@ -117,6 +139,7 @@ class _PartRecord:
         # (its parsing is then skipped) or in the second: it is reported
         # there.
         self.failed = False
+        self.embeds_message = False
 
 
 def _walk_with_parents(message):
@@ -1091,11 +1114,21 @@ class MailParser:
 
     def _record_container_limit(self, part_index, filename):
         """Diagnose an omitted copy without fabricating an empty attachment."""
+        self._record_mime_limit(
+            part_index,
+            filename,
+            "container-serialization-limit",
+            "container representation omitted; original MIME part and "
+            "child recovery retained",
+        )
+
+    def _record_mime_limit(self, part_index, filename, reason, detail):
+        """Record omitted MIME output and keep the original evidence."""
         self._has_defects = True
         self._record_part_category(part_index, "ResourceLimitDefect")
         self._resource_limit_defects.append(
             {
-                "reason": "container-serialization-limit",
+                "reason": reason,
                 "part": part_index,
                 "filename": filename,
                 "recovered": False,
@@ -1104,9 +1137,7 @@ class MailParser:
         self._defects.append(
             {
                 "mime-resources": [
-                    f"ResourceLimitDefect: part {part_index}; container "
-                    "representation omitted; original MIME "
-                    "part and child recovery retained"
+                    f"ResourceLimitDefect: part {part_index}; {detail}"
                 ]
             }
         )
@@ -1460,16 +1491,9 @@ class MailParser:
         metadata, _ = mime_header_view(part)
         recovered = index >= self._structural_parts
         is_container = part.is_multipart()
-        parent_part = (
-            None
-            if record.parent is None
-            else self._tree_records[record.parent].view
-        )
+        parent = record.parent
         embedded = (
-            parent_part is not None
-            and not recovered
-            and parent_part.get_content_maintype() == "message"
-            and parent_part.get_content_subtype() != "delivery-status"
+            parent is not None and self._tree_records[parent].embeds_message
         )
         size = record.size
         if size is None and not is_container:
@@ -1585,29 +1609,8 @@ class MailParser:
             parts.append((p, inside_attachment))
             self._tree_records.append(record)
             serialization_parts.append(p)
-            with UnitGuard(
-                "mime-part",
-                self._record_parser_error,
-                part=index,
-                raw=_declared_headers(p),
-            ) as unit:
-                self._append_defects(p, record.view.get_content_type(), index)
-                if p.is_multipart():
-                    disposition = record.view.get_content_disposition()
-                    # RFC 2183 section 2.9 applies disposition to the
-                    # entire container. Do not newly expose named inline
-                    # children of attached, unknown-disposition or
-                    # filename-only containers.
-                    blocks_inline = disposition not in (None, "inline") or (
-                        disposition != "inline"
-                        and bool(mime_filename(record.view))
-                    )
-                    if inside_attachment or blocks_inline:
-                        attachment_descendants.update(p.get_payload())
-            record.failed = unit.failed
-            if unit.failed and p.is_multipart():
-                # Its disposition is unknown: fail closed, as a container
-                # that blocks inline children does.
+            blocks_inline = self._prepare_part(record, index)
+            if p.is_multipart() and (inside_attachment or blocks_inline):
                 attachment_descendants.update(p.get_payload())
 
         self._structural_parts = len(parts)
@@ -1620,36 +1623,7 @@ class MailParser:
             for i, (p, _) in enumerate(parts)
         ]
 
-        # If defects are in epilogue defects get epilogue
-        if self.defects_categories & EPILOGUE_DEFECTS:
-            log.debug("Found defects in emails")
-            # Only the root's epilogue is searched.  The defect may sit
-            # on a nested part while the root has no boundary (it is
-            # not a multipart) or no epilogue (it was never closed).
-            recovered = self._recover_close_clashes(
-                parts, clashes, serialization_parts
-            )
-            root = RecoveringMessage.reading(self.message)
-            boundary = root.get_boundary()
-            root_epilogue = self.message.epilogue
-            epilogue = None
-            # The epilogue of an ancestor whose delimiter an inner
-            # ``ancestor--`` boundary matched is read by that recovery.
-            if (
-                boundary is not None
-                and root_epilogue is not None
-                and 0 not in recovered
-            ):
-                epilogue = find_between(
-                    root_epilogue, "--" + boundary, "--" + boundary + "--"
-                )
-
-            if epilogue is not None:
-                # Recovered epilogues lack reliable nesting context;
-                # retain their existing extraction behavior.
-                self._recover_part(
-                    parts, serialization_parts, epilogue, 0, 0, epilogue
-                )
+        self._recover_epilogues(parts, clashes, serialization_parts)
 
         budget = SerializationBudget(serialization_parts)
         # walk all mail parts
@@ -1699,6 +1673,168 @@ class MailParser:
         if isinstance(root, RecoveringMessage):
             return type(root)
         return RecoveringMessage
+
+    def _prepare_part(self, record, index):
+        """Collect defects and guard the part's disposition assessment."""
+        part = record.part
+        blocks_inline = False
+        with UnitGuard(
+            "mime-part",
+            self._record_parser_error,
+            part=index,
+            raw=_declared_headers(part),
+        ) as unit:
+            content_type = record.view.get_content_type()
+            record.embeds_message = (
+                content_type.startswith("message/")
+                and content_type != "message/delivery-status"
+            )
+            self._append_defects(part, content_type, index)
+            # RFC 2183 section 2.9 applies disposition to the descendants.
+            blocks_inline = part.is_multipart() and _blocks_inline(record.view)
+        record.failed = unit.failed
+        return blocks_inline or unit.failed
+
+    def _recover_epilogues(self, parts, clashes, serialization_parts):
+        """Give existing clash recovery precedence over a continuation."""
+        legacy = bool(self.defects_categories & EPILOGUE_DEFECTS)
+        if legacy:
+            recovered = self._recover_close_clashes(
+                parts, clashes, serialization_parts
+            )
+            if 0 in recovered:
+                return
+
+        root = self._tree_records[0]
+        epilogue = root.part.epilogue
+        if not isinstance(epilogue, str) or not epilogue:
+            return
+        view = root.view
+        boundary = view.get_boundary()
+        if boundary is None:
+            return
+        root_clash = 0 in clashes
+        if (
+            not root_clash
+            and view.is_multipart()
+            and view.get_content_maintype() == "multipart"
+            and self._recover_continuation(
+                parts, serialization_parts, epilogue, boundary
+            )
+        ):
+            return
+
+        if legacy and (root_clash or not boundary):
+            hidden = find_between(
+                epilogue, "--" + boundary, "--" + boundary + "--"
+            )
+            if hidden is not None:
+                self._recover_part(
+                    parts, serialization_parts, hidden, 0, 0, hidden
+                )
+
+    def _recover_continuation(
+        self, parts, serialization_parts, epilogue, boundary
+    ):
+        """Recover disjoint MIME entities and report one diagnostic at root."""
+        root = self._tree_records[0]
+        default_type = (
+            "message/rfc822"
+            if root.view.get_content_type() == "multipart/digest"
+            else "text/plain"
+        )
+        inside_attachment = root.failed or _blocks_inline(root.view)
+        characters = _EPILOGUE_CHARACTER_LIMIT
+        nodes = _EPILOGUE_PART_LIMIT
+        recognized = False
+        partial = False
+        recovered = 0
+        limited = False
+        for start, end in epilogue_spans(epilogue, boundary):
+            recognized |= start is not None
+            if start is None or end is None:
+                partial = True
+                continue
+            characters -= end - start
+            if characters < 0 or nodes == 0:
+                limited = True
+                break
+
+            text = epilogue[start:end]
+            with UnitGuard(
+                "epilogue-recovery",
+                self._record_parser_error,
+                part=0,
+                raw=text,
+            ) as unit:
+                reader = EpilogueFeedParser(
+                    self._message_class(),
+                    RECOVERING_POLICY,
+                    nodes,
+                    characters,
+                    default_type,
+                )
+                try:
+                    reader.feed(text)
+                    recovered_part = reader.close()
+                except (EpilogueLimitError, RecursionError):
+                    limited = True
+                    break
+                finally:
+                    nodes = reader.remaining
+                    characters = reader.remaining_characters
+                partial |= self._append_continuation(
+                    parts,
+                    serialization_parts,
+                    recovered_part,
+                    inside_attachment,
+                )
+                recovered += 1
+            partial |= unit.failed
+
+        if recognized:
+            self._has_defects = True
+            self._record_part_category(0, "MimeEpilogueDefect")
+            detail = f"{recovered} MIME entities recovered"
+            if limited:
+                detail += "; recovery stopped at the work limit"
+                self._record_mime_limit(
+                    0,
+                    None,
+                    "epilogue-recovery-limit",
+                    "epilogue recovery stopped; original epilogue retained",
+                )
+            elif partial:
+                detail += "; recovery incomplete"
+            self._defects.append(
+                {"mime-epilogue": [f"MimeEpilogueDefect: part 0; {detail}"]}
+            )
+        return recognized
+
+    def _append_continuation(
+        self, parts, serialization_parts, part, inside_attachment
+    ):
+        """Append a recovered subtree and report incomplete multiparts."""
+        first = len(parts)
+        enclosed = [inside_attachment]
+        records = []
+        recovered = []
+        for node, parent in _walk_with_parents(part):
+            inside = enclosed[0 if parent is None else parent + 1]
+            record = _PartRecord(node, 0 if parent is None else first + parent)
+            blocks_inline = self._prepare_part(record, first + len(records))
+            enclosed.append(inside or blocks_inline)
+            records.append(record)
+            recovered.append((node, inside))
+        parts.extend(recovered)
+        self._tree_records.extend(records)
+        serialization_parts.extend(node for node, _ in recovered)
+        self._listed_subparts.update(range(first, len(parts)))
+        return any(record.failed for record in records) or any(
+            isinstance(defect, _INCOMPLETE_MULTIPART)
+            for node, _ in recovered
+            for defect in node.defects
+        )
 
     def _recover_part(
         self,

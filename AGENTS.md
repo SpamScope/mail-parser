@@ -281,9 +281,9 @@ must not depend on the Python version either: `mime_header_view()` reports
 `invalid-parameter-continuation` from the structure of the list, `mime_boundary()` reports
 `invalid-boundary-parameter`, both as the `MimeHeaderDefect` of that part, never recorded on
 the message. An undecodable boundary is the percent-decoded value read as Latin-1, which is
-what the email package returns for a charset it does not know. The sub-parts of a part rebuilt
-from the epilogue are no entries of the tree: `parse()` reads each through the same two
-helpers and reports it on that part as `sub-part N: ...`, `N` being its position in the walk.
+what the email package returns for a charset it does not know. The legacy single-part
+epilogue fallback reports descendant diagnostics on the recovered part as `sub-part N: ...`.
+Structural continuation and nested close-clash recovery give descendants their own tree entries.
 
 All parameter lists go through `_read_params()`, behind a cache of 8 header values. The cache
 spares the split, which is quadratic in some Python releases, to accessors that read one value
@@ -557,12 +557,11 @@ body of `__getattr__`, after the name check, so `AttributeError` for a private n
 computed properties. The inner net is `utils.UnitGuard`, one context manager used for every unit:
 one address header occurrence, one Date occurrence, one Received header and the date of one hop
 (`receiveds_parsing()` and `receiveds_format()` take `on_error`), one header value to decode, one
-MIME part (the first walk of `parse()`, which marks `_PartRecord.failed` so the second walk skips
-it, and `_parse_part()`), and the epilogue recovery (`epilogue-recovery`, part 0: it builds the
-part first and appends it only when the whole unit succeeded). A `RecursionError` inside the
-recovery ends the parse as `MailParserRecursionError`, like any nesting too deep: `parse()` itself
-maps it (`_nesting_guarded`), so `MailParser(message)` and a direct `parse()` raise it too, not
-only `_parse_guarded()`. The walk of
+MIME part (`_prepare_part()` marks `_PartRecord.failed` so `_parse_part()` skips failed parts),
+and epilogue recovery (`epilogue-recovery`, attributed to the epilogue's owner). The bounded
+continuation reader reports its depth limit on the root and keeps earlier entities. In the legacy
+recovery path, `_nesting_guarded` maps an escaping `RecursionError` to `MailParserRecursionError`
+on every entry point, including `MailParser(message)` and direct `parse()`. The walk of
 `_EnclosingBoundaries` (`_enter_enclosing()`) runs outside the guarded unit, so a failed container
 cannot desynchronise it. Each entry of `_build_mime_tree()` is a unit too (`mime-part`, `raw` the declared
 Content-Type and Content-Disposition from `_declared_headers()`, each escaped and bounded on its
@@ -581,9 +580,10 @@ that its neighbours survive and no failure is silent. The guard adds no frame pe
 `MailParserUnexpectedError` (a failure outside every unit) when it reads the parse, `message_as_string`,
 `mime_tree`, `headers_json`, `received_json`, `get_server_ipaddress()` and the structure drawing.
 
-**Defect detection**: During `parse()`, every MIME part is walked and `_append_defects()` records
-RFC violations. `EPILOGUE_DEFECTS` triggers special epilogue extraction to recover hidden payloads
-in malformed boundaries.
+**Epilogue recovery**: Scan the main multipart's epilogue for structural continuation separately
+from `EPILOGUE_DEFECTS`, which gates legacy recovery for boundary clashes and empty boundaries.
+Retain the original epilogue, report partial recovery and apply `_prepare_part()` to each recovered
+node. See [epilogue recovery](docs/forensic-recovery.md#epilogue-recovery) for diagnostics and limits.
 
 **Names on disk**: `write_attachments()` gives every attachment of a batch a name of its own
 through `utils._deduplicate_filename()`, which compares names with `_name_on_disk_key()`: case

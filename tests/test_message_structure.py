@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 
 import mailparser
+from mailparser import core
 from mailparser.__main__ import get_args, main
 from mailparser.core import _walk_with_parents
 from mailparser.structure import MAX_DRAWN_DEPTH, _delay, _size, _visible
@@ -359,17 +360,22 @@ def test_nested_defect_no_epilogue(raw, epilogue, categories, tree, as_bytes):
 
 @_BOTH_ENTRY_POINTS
 @pytest.mark.parametrize(
-    "boundary, delimiter, root_defects",
+    "boundary, delimiter, root_defects, legacy_enabled",
     [
-        pytest.param("A", "--A", [], id="boundary"),
+        pytest.param("A", "--A", [], True, id="boundary"),
+        pytest.param("A", "--A", [], False, id="continuation-only"),
         # RFC 2046 section 5.1.1 requires one character at least.
-        pytest.param('""', "--", ["MimeHeaderDefect"], id="empty boundary"),
+        pytest.param(
+            '""', "--", ["MimeHeaderDefect"], True, id="empty boundary"
+        ),
     ],
 )
 def test_nested_defect_with_epilogue(
-    boundary, delimiter, root_defects, as_bytes
+    boundary, delimiter, root_defects, legacy_enabled, as_bytes, monkeypatch
 ):
     """A part hidden after the root's close delimiter is recovered."""
+    if not legacy_enabled:
+        monkeypatch.setattr(core, "EPILOGUE_DEFECTS", set())
     mail = _parse(
         f"From: a@b\nContent-Type: multipart/mixed; boundary={boundary}\n\n"
         f"{delimiter}\nContent-Type: multipart/alternative; boundary=B\n\n"
@@ -380,12 +386,20 @@ def test_nested_defect_with_epilogue(
 
     assert mail.body == "hidden\n--- mail_boundary ---\nx\n"
     assert mail.has_defects is True
+    epilogue_defects = ["MimeEpilogueDefect"] if boundary == "A" else []
     assert mail.defects_categories == {
         "StartBoundaryNotFoundDefect",
         *root_defects,
+        *epilogue_defects,
     }
     assert [_pick(node, "parent", *_TREE_KEYS) for node in mail.mime_tree] == [
-        (None, "multipart/mixed", ["container"], root_defects, False),
+        (
+            None,
+            "multipart/mixed",
+            ["container"],
+            root_defects + epilogue_defects,
+            False,
+        ),
         (0, *_NESTED_NODE),
         (0, "text/plain", ["body"], [], True),
     ]

@@ -701,12 +701,14 @@ def test_part_recovered_from_the_epilogue_is_built_safely(as_bytes):
         if as_bytes
         else mailparser.parse_from_string(raw)
     )
-    recovered = mail.mime_tree[-1]
+    recovered, child = mail.mime_tree[2:]
 
     assert recovered["recovered"] is True
     assert recovered["content_type"] == "multipart/mixed"
     assert recovered["boundary"] == "C"
     assert recovered["defects"] == ["MimeHeaderDefect"]
+    assert child["parent"] == recovered["index"]
+    assert child["recovered"] is True
     assert _mime_details(mail) == [
         "MimeHeaderDefect: part 2, invalid-boundary-parameter: "
         "raw=('undefined', '', 'C')"
@@ -720,8 +722,8 @@ _EPILOGUE = (
 
 
 @pytest.mark.parametrize("as_bytes", [False, True], ids=["string", "bytes"])
-def test_sub_parts_of_the_epilogue_part_are_reported_on_it(as_bytes):
-    """They are no entries of the tree: each is named by its position."""
+def test_recovered_continuation_defects_are_attributed_to_each_part(as_bytes):
+    """The recovered subtree has its own entries and MIME diagnostics."""
     name = "text/plain; name*=x; name*1=y"
     disposition = "attachment; filename*0=b.exe; filename*0=a"
     raw = (
@@ -739,23 +741,24 @@ def test_sub_parts_of_the_epilogue_part_are_reported_on_it(as_bytes):
         if as_bytes
         else mailparser.parse_from_string(raw)
     )
-    *structural, recovered = mail.mime_tree
-
-    assert recovered["recovered"] is True
-    assert recovered["content_type"] == "message/rfc822"
-    assert recovered["defects"] == ["MimeHeaderDefect"]
+    structural = mail.mime_tree[:2]
+    recovered = mail.mime_tree[2:]
+    assert recovered[0]["content_type"] == "message/rfc822"
+    assert all(node["recovered"] for node in recovered)
+    assert [node["parent"] for node in recovered] == [0, 2, 3, 3, 3]
+    assert recovered[1]["embedded_headers"]["subject"] == "inner"
     assert all(
         "MimeHeaderDefect" not in node["defects"] for node in structural
     )
     assert _mime_details(mail) == [
-        "MimeHeaderDefect: part 2, sub-part 1: invalid-boundary-parameter: "
+        "MimeHeaderDefect: part 3, invalid-boundary-parameter: "
         "raw=('undefined', '', 'abc')",
-        "MimeHeaderDefect: part 2, sub-part 2: content-type[0]: "
+        "MimeHeaderDefect: part 4, content-type[0]: "
         f"invalid-parameter-continuation; raw={name!r}",
-        "MimeHeaderDefect: part 2, sub-part 4: content-disposition[0]: "
+        "MimeHeaderDefect: part 6, content-disposition[0]: "
         f"invalid-parameter-continuation; raw={disposition!r}",
     ]
-    assert [a["filename"] for a in mail.attachments] == ["m.eml"]
+    assert mail.attachments[0]["filename"] == "m.eml"
     assert "hidden" in mail.attachments[0]["payload"]
 
 
@@ -765,7 +768,7 @@ def test_sub_parts_of_the_epilogue_part_are_reported_on_it(as_bytes):
         pytest.param(
             b"filename=\xc3\xa9\xff",
             [
-                "MimeHeaderDefect: part 2, sub-part 1: "
+                "MimeHeaderDefect: part 3, "
                 "content-disposition[0]: "
                 "invalid UTF-8; raw='inline; filename=\\\\xc3\\\\xa9\\\\xff'"
             ],
@@ -774,11 +777,11 @@ def test_sub_parts_of_the_epilogue_part_are_reported_on_it(as_bytes):
         pytest.param(
             b"filename*=x; filename*1=\xc3\xa9\xff",
             [
-                "MimeHeaderDefect: part 2, sub-part 1: "
+                "MimeHeaderDefect: part 3, "
                 "content-disposition[0]: "
                 "invalid UTF-8; "
                 "raw='inline; filename*=x; filename*1=\\\\xc3\\\\xa9\\\\xff'",
-                "MimeHeaderDefect: part 2, sub-part 1: "
+                "MimeHeaderDefect: part 3, "
                 "content-disposition[0]: "
                 "invalid-parameter-continuation; "
                 "raw='inline; filename*=x; filename*1=é\ufffd'",
@@ -801,7 +804,10 @@ def test_sub_part_header_the_email_package_cannot_print(filename, details):
     mail = mailparser.parse_from_string(raw.decode("utf-8", "surrogateescape"))
 
     assert mail.mime_tree[-1]["recovered"] is True
-    assert mail.mime_tree[-1]["defects"] == ["MimeHeaderDefect"]
+    assert mail.mime_tree[-1]["defects"] == [
+        "HeaderDecodeDefect",
+        "MimeHeaderDefect",
+    ]
     assert _mime_details(mail) == details
     mail.mail_json.encode("utf-8")
 
