@@ -150,6 +150,46 @@ def test_named_inline_decodes_once_as_body_and_keeps_bytes(charset, cte):
     assert parsed.has_defects is False
 
 
+@pytest.mark.parametrize("encoded", [False, True])
+def test_body_preserves_unicode_delimiters(encoded):
+    """NFC would change CSS, HTML and decomposed plain text (#208)."""
+    html = '<span style="display:none\u037e">hidden</span>\u0338 \u212a'
+    plain = "Cafe\u0301"
+    html_bytes = html.encode()
+    plain_bytes = plain.encode()
+    raw = _HEADERS + _multipart(
+        [
+            _entity(
+                b"text/html; charset=utf-8",
+                None,
+                quopri.encodestring(html_bytes) if encoded else html_bytes,
+                b"Content-Transfer-Encoding: quoted-printable\r\n"
+                if encoded
+                else b"",
+            ),
+            _entity(
+                b"text/plain; charset=utf-8",
+                None,
+                base64.b64encode(plain_bytes) if encoded else plain_bytes,
+                b"Content-Transfer-Encoding: base64\r\n"
+                if encoded
+                else b"Content-Transfer-Encoding: 8bit\r\n",
+            ),
+        ],
+        b"boundary",
+    )
+    parsed = mailparser.parse_from_bytes(raw)
+    assert parsed.text_html == [html]
+    assert parsed.text_plain == [plain]
+    assert parsed.has_defects is False
+    assert parsed.message is not None
+    parts = parsed.message.get_payload()
+    assert parts[0].get_payload(decode=True) == html_bytes
+    assert parts[1].get_payload(decode=True) == plain_bytes
+    if encoded:
+        assert mailparser.parse_from_string(raw.decode()).body == parsed.body
+
+
 def test_named_inline_unicode_string_input():
     """Already-decoded string input uses the same body path as before."""
     raw = _HEADERS + _entity(
@@ -281,6 +321,7 @@ def test_named_inline_respects_container_disposition(
 @pytest.mark.parametrize(
     ("actual_charset", "declared_charset", "text", "fallback"),
     [
+        ("utf-8", "ascii", "Cafe\u0301", True),
         ("utf-8", "gb2312", "\u4f60\u597d\u4e16\u754c", True),
         ("gb2312", "gb2312", "\u4f60\u597d\u4e16\u754c", False),
         ("iso-8859-1", "iso-8859-1", "Caf\u00e9", False),
@@ -312,7 +353,7 @@ def test_body_charset_recovery_keeps_original_bytes(
     if fallback:
         assert "CharsetDecodeDefect" in parsed.defects_categories
         evidence = json.dumps(parsed.defects)
-        assert "gb2312" in evidence and "utf-8" in evidence
+        assert declared_charset in evidence and "utf-8" in evidence
 
 
 def test_body_unrecoverable_charset_keeps_visible_and_raw_evidence():
