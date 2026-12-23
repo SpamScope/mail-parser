@@ -1570,8 +1570,8 @@ def mime_header_view(part: Message) -> tuple[Message, list[str]]:
         metadata, including each header occurrence and its raw octets.
         Invalid bytes appear as replacement characters in the display
         view; exact evidence remains in the descriptions and original.
-        A malformed parameter list is described too, with the header
-        value.
+        An empty subtype or malformed parameter list is described
+        with the header value.
     """
     view = RecoveringMessage()
     view.set_default_type(part.get_default_type())
@@ -1610,6 +1610,8 @@ def mime_header_view(part: Message) -> tuple[Message, list[str]]:
         view[name] = value
         if occurrence or header not in _PARAMETER_HEADERS:
             continue
+        if header == "content-type" and not view.get_content_subtype():
+            defects.append(f"content-type[0]: empty-subtype; raw={value!r}")
         if _read_params(value)[1]:
             defects.append(
                 f"{header}[0]: invalid-parameter-continuation; raw={value!r}"

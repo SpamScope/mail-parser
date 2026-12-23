@@ -1239,7 +1239,9 @@ class MailParser:
                     ]
                 }
             )
-        return ported_string(text)
+        # NFC can turn a Greek question mark into a CSS semicolon
+        # or combine an HTML delimiter with a following mark.
+        return text
 
     def _utf8_payload(self, payload, content_type, part_index, *, binary):
         """Return an attachment payload that encodes as UTF-8.
@@ -2092,7 +2094,7 @@ class MailParser:
                 if content_id and content_subtype not in ("html", "plain"):
                     is_attachment = True
                     filename = content_id
-                elif content_subtype in ("rtf"):
+                elif content_subtype == "rtf":
                     is_attachment = True
                     filename = f"{random_string()}.rtf"
                 elif content_disposition == "attachment":
