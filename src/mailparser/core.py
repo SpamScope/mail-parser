@@ -2094,7 +2094,7 @@ class MailParser:
                 if content_id and content_subtype not in ("html", "plain"):
                     is_attachment = True
                     filename = content_id
-                elif content_subtype in ("rtf"):
+                elif content_subtype == "rtf":
                     is_attachment = True
                     filename = f"{random_string()}.rtf"
                 elif content_disposition == "attachment":
