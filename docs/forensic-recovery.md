@@ -287,6 +287,26 @@ attachment names remain literal with `MimeHeaderDefect`.
 
 ## MIME parameters and boundaries
 
+### Transfer encoding
+
+The first `Content-Transfer-Encoding` field determines how the parser
+decodes the part. Folding whitespace and comments around the mechanism
+have no effect on decoding (RFC 2045 sections 1 and 6.1). Comments can
+nest and contain escaped parentheses. The parser never joins fragments
+across comments. The original declaration stays in `mail.message`.
+
+A complete first token followed by extra text, such as `base64;`, is
+used for recovery. A missing mechanism leaves the payload undecoded.
+Malformed syntax produces `invalid-transfer-encoding`. Each later field
+produces `duplicate-transfer-encoding` and keeps any syntax diagnostic.
+Both are reported as `MimeHeaderDefect` with the MIME part, zero-based
+field occurrence and raw value. A syntactically valid but unknown token
+still leaves the payload undecoded without a syntax defect.
+
+The declared charset applies after transfer decoding. The CLI hashes
+the same bytes that `write_attachments()` writes, including when a
+container declares a forbidden encoding and is recovered as text.
+
 ### RFC 2231 parameters
 
 A malformed RFC 2231 parameter does not stop the parse, whatever Python's
