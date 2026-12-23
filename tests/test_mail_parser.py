@@ -4133,3 +4133,39 @@ def test_from_file_msg_serialization_failure_leaves_no_temp_file(
     assert isinstance(exc.value.__cause__, ValueError)
     assert _outlook_temp_files() == before
     msg.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("subtype", [b"r", b"t", b"f", b"rt", b"tf"])
+def test_rtf_substrings_remain_body_text(subtype):
+    """Keep unknown text subtypes in the body without inventing a file."""
+    mail = mailparser.parse_from_bytes(
+        b"Content-Type: text/" + subtype + b"; charset=utf-8\r\n\r\nhello\r\n"
+    )
+    assert mail.attachments == []
+    assert mail.body == "hello\r\n"
+    assert not mail.has_defects
+
+
+def test_empty_subtype_preserves_body_and_adjacent_attachments():
+    """Report a missing subtype without changing adjacent filenames."""
+    mail = mailparser.parse_from_bytes(
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n"
+        b"--b\r\nContent-Type: text/\r\n\r\nhello\r\n"
+        b"--b\r\nContent-Type: text/RTF\r\n\r\nrich\r\n"
+        b"--b\r\nContent-Type: text/t\r\n"
+        b"Content-Disposition: attachment\r\n\r\nfile\r\n--b--\r\n"
+    )
+    assert mail.body == "hello"
+    rtf, explicit = mail.attachments
+    assert rtf["filename"].endswith(".rtf")
+    assert explicit["filename"].endswith(".txt")
+    assert mail.has_defects
+    assert mail.mime_tree[1]["defects"] == ["MimeHeaderDefect"]
+    assert mail.defects == [
+        {
+            "mime-headers": [
+                "MimeHeaderDefect: part 1, content-type[0]: "
+                "empty-subtype; raw='text/'"
+            ]
+        }
+    ]
