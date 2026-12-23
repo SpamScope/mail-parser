@@ -76,9 +76,9 @@ from mailparser.utils import (
     msgconvert,
     ported_string,
     random_string,
-    raw_payload,
     receiveds_parsing,
     sender_ip_candidates,
+    spurious_encoding_defect,
     stored_text,
     text_items,
     write_attachments,
@@ -98,6 +98,12 @@ _INCOMPLETE_MULTIPART = (
     errors.StartBoundaryNotFoundDefect,
     errors.CloseBoundaryNotFoundDefect,
 )
+
+
+def _declared_encoding(metadata):
+    """Keep the original declaration for the tree and containers."""
+    value = metadata.get("content-transfer-encoding", "")
+    return ported_string(value).strip().lower()
 
 
 def _blocks_inline(view):
@@ -1098,6 +1104,10 @@ class MailParser:
         part_defects = {}
 
         for e in part.defects:
+            # A caller's message may already carry the feed parser's
+            # false positive for a commented identity encoding.
+            if spurious_encoding_defect(part, e):
+                continue
             defects = f"{e.__class__.__name__}: {e.__doc__}"
             self._record_part_category(part_index, e.__class__.__name__)
             part_defects.setdefault(
@@ -1196,11 +1206,7 @@ class MailParser:
 
         ``payload`` is the part's content after transfer decoding.
         """
-        cte = (
-            ported_string(part.get("Content-Transfer-Encoding", ""))
-            .strip()
-            .lower()
-        )
+        cte = part.transfer_encoding().mechanism
         if not cte or cte in ("7bit", "8bit"):
             # get_payload(False) already applies a lossy charset decode.
             # The stored payload distinguishes Unicode string input from
@@ -1490,7 +1496,7 @@ class MailParser:
             dict: the entry of ``mime_tree``
         """
         part = record.part
-        metadata, _ = mime_header_view(part)
+        metadata, _ = mime_header_view(record.view)
         recovered = index >= self._structural_parts
         is_container = part.is_multipart()
         parent = record.parent
@@ -1510,12 +1516,7 @@ class MailParser:
             else tree[record.parent]["depth"] + 1,
             "content_type": ported_string(metadata.get_content_type()),
             "content_type_raw": metadata.get("content-type"),
-            "content_transfer_encoding": ported_string(
-                metadata.get("content-transfer-encoding", "")
-            )
-            .strip()
-            .lower()
-            or None,
+            "content_transfer_encoding": _declared_encoding(metadata) or None,
             "charset": mime_charset(metadata),
             "content_disposition": metadata.get_content_disposition(),
             "filename": decode_header_part(mime_filename(metadata)) or None,
@@ -2016,7 +2017,9 @@ class MailParser:
                 part's boundary matches, None when it matches none
         """
         self._decode_part_headers(p, i)
-        metadata, metadata_defects = mime_header_view(p)
+        record = self._tree_records[i]
+        view = record.view
+        metadata, metadata_defects = mime_header_view(view)
         filename_diagnostics = []
         filename = decode_header_part(
             mime_filename(metadata, defects=metadata_defects),
@@ -2025,8 +2028,6 @@ class MailParser:
         metadata_defects.extend(d.detail for d in filename_diagnostics)
         charset = mime_charset(metadata, "utf-8", defects=metadata_defects)
         charset_raw = mime_charset(metadata)
-        record = self._tree_records[i]
-        view = record.view
         boundary = None
         if view.get_content_maintype() == "multipart":
             boundary = mime_boundary(
@@ -2111,17 +2112,7 @@ class MailParser:
                 log.debug(
                     f"Mail content type {mail_content_type!r} part {i!r}"
                 )
-                # Strip before comparing, exactly as email's own
-                # get_payload() does: a trailing space made every
-                # encoding branch below miss and the raw bytes fall
-                # through the text path, which drops the non-UTF-8 ones.
-                transfer_encoding = (
-                    ported_string(
-                        metadata.get("content-transfer-encoding", "")
-                    )
-                    .strip()
-                    .lower()
-                )
+                transfer_encoding = view.transfer_encoding().mechanism
                 log.debug(
                     f"Transfer encoding {transfer_encoding!r} part {i!r}"
                 )
@@ -2133,6 +2124,7 @@ class MailParser:
                 )
 
                 if p.is_multipart():
+                    transfer_encoding = _declared_encoding(metadata)
                     try:
                         budget.check(p)
                         chunks = [
@@ -2149,12 +2141,9 @@ class MailParser:
                     binary = False
                     log.debug(f"Filename {filename!r} part {i!r} is multipart")
                 elif transfer_encoding == "base64":
-                    payload = raw_payload(view)
-                    if not isinstance(payload, str):
-                        # The declared charset could not be applied, so
-                        # the wire text is not recoverable: re-encode the
-                        # decoded bytes to keep the payload base64.
-                        payload = base64.b64encode(payload).decode("ascii")
+                    # A charset describes the decoded content, never
+                    # the Base64 alphabet (RFC 2045 section 6.4).
+                    payload = view._ascii_payload()
                     binary = True
                     log.debug(f"Filename {filename!r} part {i!r} is binary")
                 else:

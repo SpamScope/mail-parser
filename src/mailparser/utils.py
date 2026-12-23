@@ -177,9 +177,12 @@ _FLATTEN_CODE = Generator.flatten.__code__
 # The headers whose parameters the parser reads.
 _PARAMETER_HEADERS = ("content-type", "content-disposition")
 
-# Headers the email package reads to classify a part and decode its
-# payload.
-_READING_HEADERS = (*_PARAMETER_HEADERS, "content-transfer-encoding")
+# Headers shared by the metadata and payload readers.
+_CTE = "content-transfer-encoding"
+_READING_HEADERS = (*_PARAMETER_HEADERS, "content-id", _CTE)
+
+# RFC 2045 section 5.1: printable ASCII except tspecials and space.
+_MIME_TOKEN = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`{|}~-]+")
 
 # Header values whose decoded parameters are kept while a message is
 # parsed.  A part is asked for the same two values by several accessors
@@ -912,6 +915,85 @@ def _compat_lines(lines):
     return written
 
 
+def _skip_cfws(value, start):
+    """Skip folding whitespace and nested comments, retaining errors."""
+    depth = 0
+    escaped = False
+    error = None
+    for index in range(start, len(value)):
+        char = value[index]
+        if escaped:
+            escaped = False
+        elif char == "(":
+            depth += 1
+        elif depth:
+            if char == "\\":
+                escaped = True
+            elif char == ")":
+                depth -= 1
+            elif char == "\0":
+                # Only obs-qp permits NUL (RFC 5322 section 4.1).
+                error = "NUL in comment"
+        elif char not in _FWS:
+            return index, error
+    return len(value), "unclosed comment" if depth else error
+
+
+class _TransferEncoding(NamedTuple):
+    """The declaration and its interpretation for one MIME part."""
+
+    declared: str
+    mechanism: str
+    error: str | None
+
+
+_NO_ENCODING = _TransferEncoding("", "", None)
+
+
+def _transfer_encoding(value: str) -> _TransferEncoding:
+    """Read the first MIME mechanism and any syntax error in one pass.
+
+    RFC 2045 sections 1 and 6.1 allow comments around a single token.
+    Recover a complete leading token before stray text but never join
+    fragments across comments or search inside one for a mechanism.
+    """
+    start, error = _skip_cfws(value, 0)
+    token = _MIME_TOKEN.match(value, start)
+    if token is None:
+        return _TransferEncoding(value, "", error or "missing mechanism")
+    # A non-ASCII suffix is not a MIME token separator.
+    if token.end() < len(value) and not value[token.end()].isascii():
+        return _TransferEncoding(value, "", "invalid mechanism")
+    end, trailing = _skip_cfws(value, token.end())
+    if end != len(value):
+        trailing = "text after the mechanism"
+    return _TransferEncoding(value, token.group().lower(), error or trailing)
+
+
+def spurious_encoding_defect(part, defect):
+    """Check the identity encoding required by RFC 2045 section 6.4.
+
+    Args:
+        part: message being parsed or supplied by the caller.
+        defect: defect reported by the email package.
+
+    Returns:
+        True for a valid identity mechanism surrounded by comments
+        or folding whitespace, which the feed parser does not strip.
+    """
+    if not isinstance(
+        defect, email.errors.InvalidMultipartContentTransferEncodingDefect
+    ):
+        return False
+    view = RecoveringMessage.reading(part)
+    encoding = view.transfer_encoding()
+    return encoding.error is None and encoding.mechanism in (
+        "7bit",
+        "8bit",
+        "binary",
+    )
+
+
 class RecoveringPolicy(Compat32):
     """``compat32`` whose fetched headers never refuse a lone surrogate.
 
@@ -930,6 +1012,17 @@ class RecoveringPolicy(Compat32):
     the parser builds carries ``RECOVERING_POLICY``, so that the parts of
     one message share the policy object ``_refusing_parts()`` compares.
     """
+
+    def handle_defect(self, obj, defect):
+        """Record a feed parser defect unless it misread a valid CTE.
+
+        Args:
+            obj: message to which the defect applies.
+            defect: defect reported by the email package.
+        """
+        if spurious_encoding_defect(obj, defect):
+            return
+        super().handle_defect(obj, defect)
 
     def header_fetch_parse(self, name, value):
         header = super().header_fetch_parse(name, value)
@@ -1091,8 +1184,8 @@ class RecoveringMessage(Message):
 
         Returns:
             RecoveringMessage: the part itself, or for a plain message
-            of the caller a copy of the headers that carry parameters
-            or the transfer encoding, with its default type and a
+            of the caller a copy of the MIME metadata headers,
+            with its default type and a
             reference to its payload. The part is not changed.
         """
         if isinstance(part, cls):
@@ -1317,6 +1410,48 @@ class RecoveringMessage(Message):
         _checked_param(value)
         return email.utils.collapse_rfc2231_value(value).strip()
 
+    _encoding_cache: _TransferEncoding | None = None
+
+    def transfer_encoding(self) -> _TransferEncoding:
+        """Return the first mechanism and its syntax diagnostic.
+
+        The metadata, body and attachment readers share one scan per
+        part. Check the current value because callers can edit headers.
+        The cache belongs to this part only.
+        """
+        declared = self.get(_CTE)
+        if declared is None:
+            return _NO_ENCODING
+        value = stored_text(declared)
+        cached = self._encoding_cache
+        if cached is None or cached.declared != value:
+            cached = self._encoding_cache = _transfer_encoding(value)
+        return cached
+
+    def _decoding_view(self):
+        """Give the stdlib the mechanism alone, keeping the raw header."""
+        encoding = self.transfer_encoding()
+        if encoding.declared == encoding.mechanism:
+            return self
+        copy = self._reading_copy(self)
+        del copy[_CTE]
+        copy[_CTE] = encoding.mechanism
+        # Preserve decode defects and let lazy size reads discard them.
+        copy.defects = self.defects
+        return copy
+
+    def _ascii_payload(self):
+        """Read wire text without applying a sender-supplied charset."""
+        text = self._payload  # type: ignore[attr-defined]
+        if text.isascii():
+            return text
+        try:
+            return text.encode("ascii", "surrogateescape").decode(
+                "ascii", "replace"
+            )
+        except UnicodeEncodeError:
+            return text
+
     def get_payload(  # type: ignore[override]
         self, i=None, decode=False
     ) -> Any:
@@ -1341,16 +1476,10 @@ class RecoveringMessage(Message):
             The payload, as ``Message.get_payload()`` returns it.
         """
         if not decode and i is None and self._ill_formed_charset():
-            # The read of ``Message`` for a charset that names no codec.
-            text = self._payload  # type: ignore[attr-defined]
-            try:
-                return text.encode("ascii", "surrogateescape").decode(
-                    "ascii", "replace"
-                )
-            except UnicodeEncodeError:
-                return text
+            return self._ascii_payload()
         try:
-            return super().get_payload(i, decode)
+            view = self._decoding_view() if decode and i is None else self
+            return Message.get_payload(view, i, decode)
         except UnicodeEncodeError:  # pragma: no cover - Python 3.9, 3.10
             payload = self._payload  # type: ignore[attr-defined]
             if i is not None or not isinstance(payload, str):
@@ -1570,8 +1699,8 @@ def mime_header_view(part: Message) -> tuple[Message, list[str]]:
         metadata, including each header occurrence and its raw octets.
         Invalid bytes appear as replacement characters in the display
         view; exact evidence remains in the descriptions and original.
-        An empty subtype or malformed parameter list is described
-        with the header value.
+        Empty subtypes, malformed parameters and invalid or repeated
+        transfer encodings are described with the header value.
     """
     view = RecoveringMessage()
     view.set_default_type(part.get_default_type())
@@ -1579,12 +1708,7 @@ def mime_header_view(part: Message) -> tuple[Message, list[str]]:
     occurrences: Counter[str] = Counter()
     for name, raw in part.raw_items():
         header = name.lower()
-        if header not in {
-            "content-type",
-            "content-disposition",
-            "content-id",
-            "content-transfer-encoding",
-        }:
+        if header not in _READING_HEADERS:
             continue
         occurrence = occurrences[header]
         occurrences[header] += 1
@@ -1608,6 +1732,20 @@ def mime_header_view(part: Message) -> tuple[Message, list[str]]:
                 f"{header}[{occurrence}]: invalid UTF-8; raw={evidence!r}"
             )
         view[name] = value
+        if header == _CTE:
+            reasons = []
+            if occurrence:
+                reasons.append("duplicate-transfer-encoding")
+                encoding = _transfer_encoding(value)
+            else:
+                encoding = RecoveringMessage.reading(part).transfer_encoding()
+            if encoding.error:
+                reasons.append(f"invalid-transfer-encoding: {encoding.error}")
+            if reasons:
+                defects.append(
+                    f"{header}[{occurrence}]: {', '.join(reasons)}; "
+                    f"raw={evidence if evidence is not None else value!r}"
+                )
         if occurrence or header not in _PARAMETER_HEADERS:
             continue
         if header == "content-type" and not view.get_content_subtype():
@@ -3104,6 +3242,13 @@ def decode_base64_payload(payload):
     return base64.b64decode(data + b"=" * (-len(data) % 4))
 
 
+def _attachment_bytes(binary, payload):
+    """Return exactly the bytes to hash and write to disk."""
+    if binary:
+        return decode_base64_payload(payload)
+    return payload.encode("utf-8", "surrogateescape")
+
+
 def print_attachments(
     attachments, flag_hash, emit=safe_print
 ):  # pragma: no cover
@@ -3116,11 +3261,7 @@ def print_attachments(
     """
     if flag_hash:
         for i in attachments:
-            if i.get("content_transfer_encoding") == "base64":
-                payload = decode_base64_payload(i["payload"])
-            else:
-                payload = i["payload"]
-
+            payload = _attachment_bytes(i["binary"], i["payload"])
             i["md5"], i["sha1"], i["sha256"], i["sha512"] = fingerprints(
                 payload
             )
@@ -3525,10 +3666,7 @@ def write_sample(binary, payload, path, filename):  # pragma: no cover
     # be decoded or encoded leaves no truncated stub behind. Surrogates
     # produced by decoding the part are mapped back to the bytes they came
     # from rather than dropped.
-    if binary:
-        content = decode_base64_payload(payload)
-    else:
-        content = payload.encode("utf-8", "surrogateescape")
+    content = _attachment_bytes(binary, payload)
 
     filename = _disk_filename(filename)
     os.makedirs(path, exist_ok=True)
