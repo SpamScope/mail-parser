@@ -97,6 +97,28 @@ class TestUtils(unittest.TestCase):
             if os.path.exists(tmp_name):  # pragma: no cover
                 os.unlink(tmp_name)
 
+    def test_msgconvert_nonzero_exit(self):
+        """A failed conversion must never return the temporary EML."""
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch("tempfile.tempdir", directory),
+                patch("subprocess.Popen") as start,
+            ):
+                process = start.return_value
+                process.returncode = 2
+                process.communicate.return_value = (b"private", None)
+                with self.assertRaises(MailParserOSError) as exc:
+                    msgconvert("input file.msg")
+            self.assertEqual(str(exc.exception), "msgconvert exited with 2")
+            self.assertEqual(os.listdir(directory), [])
+            command = start.call_args.args[0]
+            self.assertEqual(command[:2], ["msgconvert", "--outfile"])
+            self.assertEqual(command[3:], ["input file.msg"])
+            self.assertIs(start.call_args.kwargs["stderr"], subprocess.DEVNULL)
+            process.communicate.assert_called_once_with(
+                timeout=utils._MSGCONVERT_TIMEOUT
+            )
+
     def test_msgconvert_success(self):
         """Test msgconvert successful execution"""
         with tempfile.NamedTemporaryFile(suffix=".msg", delete=False) as tmp:
@@ -104,7 +126,7 @@ class TestUtils(unittest.TestCase):
 
         try:
             # Mock successful subprocess execution
-            mock_process = Mock()
+            mock_process = Mock(returncode=0)
             mock_process.communicate.return_value = (
                 b"Conversion successful",
                 b"",

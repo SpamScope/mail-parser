@@ -33,7 +33,7 @@ from mailparser.const import (
     COMPUTED_PARTS,
     EPILOGUE_DEFECTS,
 )
-from mailparser.dates import date_diagnostics, parse_mail_date
+from mailparser.dates import DateResult, date_diagnostics, parse_mail_date
 from mailparser.epilogue import (
     EpilogueFeedParser,
     EpilogueLimitError,
@@ -579,6 +579,19 @@ def parse_from_bytes(bt):
     return MailParser.from_bytes(bt)
 
 
+def get_timezone_offset_minutes(mail):
+    """Read the exact local UTC offset from the first Date field.
+
+    Args:
+        mail (MailParser): parsed message.
+
+    Returns:
+        int or None: signed minutes east of UTC, or None if the date
+        is unavailable or its local offset is unknown (e.g. -0000).
+    """
+    return mail._date_result.offset_minutes
+
+
 class MailParser:
     """
     MailParser package provides a standard parser that understands
@@ -598,6 +611,7 @@ class MailParser:
         # attribute — it resolves unknown names as headers instead of
         # raising AttributeError, which would recurse.
         self._header_index = {}
+        self._stored_headers = {}
         if message is not None:
             log.debug(
                 "All headers of emails: {}".format(", ".join(message.keys()))
@@ -793,6 +807,7 @@ class MailParser:
         """
         log.debug("Reset all variables")
 
+        self._date_result = DateResult()
         self._attachments = []
         self._text_plain = []
         self._text_html = []
@@ -814,21 +829,12 @@ class MailParser:
         self._structural_parts = 0
         self._listed_subparts = set()
         self._part_defects = {}
-        self._header_index = self._build_header_index()
+        self._header_index, self._stored_headers = self._build_header_index()
         self._address_header_defects = []
         self._address_headers = {}
-        # The header index holds what ``Message.items()`` returns, and a
-        # value with surrogates comes back as an ``unknown-8bit`` Header
-        # that refuses to encode a lone surrogate parsed from a str. Read
-        # address headers from the raw values, as the Date and Received
-        # loops below do; ``get_addresses()`` decodes the octets itself.
-        raw_values = {}
-        for name, raw in text_items(self.message) if self.message else []:
-            header = name.lower()
-            if header in ADDRESSES_HEADERS:
-                raw_values.setdefault(header, []).append(raw)
         for header in sorted(ADDRESSES_HEADERS):
-            for occurrence, value in enumerate(raw_values.get(header, [])):
+            values = self._stored_headers.get(header, [])
+            for occurrence, value in enumerate(values):
                 diagnostics = []
                 addresses = []
                 with UnitGuard(
@@ -861,8 +867,6 @@ class MailParser:
                     ]
                 }
             )
-        self._date = None
-        self._timezone = 0
         self._date_header_defects = []
         occurrences = {}
         for name, raw in text_items(self.message) if self.message else []:
@@ -881,8 +885,7 @@ class MailParser:
                 result = parse_mail_date(raw)
                 diagnostics = date_diagnostics(result, raw, header, occurrence)
                 if header == "date" and occurrence == 0:
-                    self._date = result.value
-                    self._timezone = result.timezone
+                    self._date_result = result
                 self._date_header_defects.extend(diagnostics)
         self._received_header_defects = []
         self._received = receiveds_parsing(
@@ -975,7 +978,7 @@ class MailParser:
 
     def _build_header_index(self):
         """
-        Build a lowercased name -> list of raw values map of every header.
+        Index policy values and stored fields by lowercased name.
 
         ``Message.get_all()`` is a linear scan of the header list, so the
         one call per distinct header name made by ``_make_mail()`` and
@@ -991,16 +994,23 @@ class MailParser:
         reads such a value through ``RECOVERING_POLICY``, so that no
         reader of the index raises.
 
+        A policy may unfold, decode or replace octets. Keep stored
+        text for raw JSON and address parsing separate from the
+        policy values used for Received trust checks.
+
         Returns:
-            dict mapping a lowercased header name to its list of raw values
+            tuple: mappings to policy values and to stored text
         """
         index = {}
+        stored = {}
         if self.message:
             policy = self.message.policy
             for name, raw in self.message.raw_items():
+                key = name.lower()
                 value = fetch_header(policy, name, raw)
-                index.setdefault(name.lower(), []).append(value)
-        return index
+                index.setdefault(key, []).append(value)
+                stored.setdefault(key, []).append(stored_text(raw))
+        return index, stored
 
     def _header_value(self, name):
         """
@@ -2114,6 +2124,22 @@ class MailParser:
         record = self._tree_records[i]
         view = record.view
         metadata, metadata_defects = mime_header_view(view)
+        if (
+            p is not view
+            and not p.is_multipart()
+            and view.get_content_maintype() in ("multipart", "message")
+            and "content-type" in metadata
+            and not any(
+                isinstance(d, _INCOMPLETE_MULTIPART) for d in p.defects
+            )
+        ):
+            # A caller's parser may have read a container as a leaf.
+            # Keep its payload opaque. Existing boundary defects
+            # already describe an incomplete multipart.
+            metadata_defects.append(
+                "content-type[0]: incomplete-container; "
+                f"raw={metadata['content-type']!r}"
+            )
         filename_diagnostics = []
         filename = decode_header_part(
             mime_filename(metadata, defects=metadata_defects),
@@ -2477,12 +2503,10 @@ class MailParser:
             return json.dumps(getattr(self, name[:-5]), ensure_ascii=False)
 
         if name.endswith("_raw"):
-            raw = self._header_index.get(name[:-4].replace("_", "-")) or []
-            # Values are ``email.header.Header`` when the header carries
-            # 8-bit bytes (the from_bytes path); dumping one raises
-            # TypeError and kills the parse, so coerce to str first.
+            raw = self._stored_headers.get(name[:-4].replace("_", "-"), [])
+            # Keep folds, encoded words and the original normalization.
             return json.dumps(
-                [ported_string(i) for i in raw], ensure_ascii=False
+                [literal_text(i) for i in raw], ensure_ascii=False
             )
 
         return self._header_value(name.replace("_", "-"))
@@ -2625,14 +2649,14 @@ class MailParser:
         """
         Return the mail date in datetime.datetime format and UTC.
         """
-        return self._date
+        return self._date_result.value
 
     @property
     def timezone(self):
         """
         Return timezone. Offset from UTC.
         """
-        return self._timezone
+        return self._date_result.timezone
 
     @property
     def date_json(self):
