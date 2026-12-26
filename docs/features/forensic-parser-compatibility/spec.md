@@ -1,6 +1,6 @@
 # Forensic parser compatibility
 
-Status: proposed. Baseline: mail-parser 4.18.0, `develop` at
+Status: implemented locally, hosted checks pending. Baseline: mail-parser 4.18.0, `develop` at
 `3f6598233623a309211544a9582fbdfb357de89d`.
 
 Local planning material. Keep the MIME advisory, its fixtures, results and
@@ -93,7 +93,7 @@ feed changed display text back into address selection or hop attribution.
 
 ### Date offset precision
 
-Proposed additive API: `mailparser.get_timezone_offset_minutes(mail)`
+The new helper `mailparser.get_timezone_offset_minutes(mail)`
 returns a signed integer or `None` from the first Date interpretation.
 A module helper avoids taking over another dynamic header name. Reuse
 the selected date's exact minutes before formatting, without parsing a
@@ -121,6 +121,19 @@ production backend preference, error behavior, cleanup and timeouts.
 Compare selected headers, UTC date and attachment names/count on the
 existing fixture. Converter-specific reconstruction can differ.
 A skipped integration test provides no evidence of parity.
+
+The two real converters exposed two further failures during [05](issues/05-outlook-parity.md).
+These are the only exceptions to the original Outlook compatibility target.
+
+- A nonzero Perl exit previously returned an empty temporary EML. Discard
+  failed output and raise the existing `MailParserOSError` with the exit code.
+- Correct spaces inserted at folds between RFC 2047 encoded words only
+  when both independent sources agree on the decoded Subject and the
+  discrepancy consists exactly of those spaces. Preserve conflicts.
+
+On the tested versions the five named source attachments must match.
+Perl's sixth attachment is a reconstructed, unnamed inline RTF alternative.
+Require that shape on the reference fixture. Retain all six in the parser.
 
 ## Acceptance and compatibility
 
