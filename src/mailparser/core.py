@@ -83,6 +83,7 @@ from mailparser.utils import (
     text_items,
     write_attachments,
 )
+from mailparser.uuencode import UuencodeRecovery
 
 log = logging.getLogger(__name__)
 
@@ -98,6 +99,35 @@ _INCOMPLETE_MULTIPART = (
     errors.StartBoundaryNotFoundDefect,
     errors.CloseBoundaryNotFoundDefect,
 )
+
+
+def _attachment_entry(
+    filename,
+    payload,
+    *,
+    binary=True,
+    content_type="application/octet-stream",
+    content_id="",
+    disposition="",
+    charset=None,
+    transfer_encoding="base64",
+):
+    """Use the same filename checks for MIME and recovered files."""
+    try:
+        safe_filename = _safe_attachment_filename(filename)
+    except ValueError:
+        safe_filename = None
+    return {
+        "filename": filename,
+        "safe_filename": safe_filename,
+        "payload": payload,
+        "binary": binary,
+        "mail_content_type": content_type,
+        "content-id": content_id,
+        "content-disposition": disposition,
+        "charset": charset,
+        "content_transfer_encoding": transfer_encoding,
+    }
 
 
 def _declared_encoding(metadata):
@@ -464,6 +494,7 @@ _RESERVED_MAIL_KEYS = frozenset(
         "received_header_defects",
         "date_header_defects",
         "header_decoding_defects",
+        "payload_encoding_defects",
         "resource_limit_defects",
         "parser_error_defects",
     }
@@ -773,6 +804,9 @@ class MailParser:
         self._mail_partial = {}
         self._decoded_headers = {}
         self._header_decoding_defects = []
+        self._payload_encoding_defects = []
+        self._uuencode = UuencodeRecovery()
+        self._recovered_attachments = {}
         self._resource_limit_defects = []
         self._parser_error_defects = []
         self._mime_tree = None
@@ -1194,6 +1228,8 @@ class MailParser:
             mail["date_header_defects"] = self.date_header_defects
         if self.header_decoding_defects:
             mail["header_decoding_defects"] = self.header_decoding_defects
+        if self.payload_encoding_defects:
+            mail["payload_encoding_defects"] = self.payload_encoding_defects
         if self.resource_limit_defects:
             mail["resource_limit_defects"] = self.resource_limit_defects
 
@@ -1322,8 +1358,8 @@ class MailParser:
         Args:
             content_type (str): content type of the part
             part_index (int): position of the part in the MIME tree
-            subject (str): the code points and what is wrong with them
-            shown (str): how the published value shows them
+            subject (str): the encoding problem
+            shown (str): how the parser represents the payload
         """
         self._has_defects = True
         self._record_part_category(part_index, "PayloadEncodingDefect")
@@ -1394,6 +1430,62 @@ class MailParser:
                 f"{shown}, as the email package decodes them",
             )
 
+    def _recover_uuencode(self, view, index, primary):
+        """Publish independently decoded blocks once per source leaf."""
+        if not isinstance(view._payload, str):
+            return
+        result = self._uuencode.scan(view._payload)
+        if result is None:
+            return
+
+        first = len(self._attachments)
+        for filename, octets in result.files:
+            item = _attachment_entry(
+                literal_text(filename),
+                base64.b64encode(octets).decode("ascii"),
+            )
+            item.update(
+                recovered=True,
+                recovery_method="uuencode-additional-block",
+                source_part=index,
+            )
+            self._attachments.append(item)
+        if result.files:
+            self._recovered_attachments[index] = list(
+                range(first, len(self._attachments))
+            )
+            if primary is not None:
+                self._attachments[primary]["recovered"] = False
+
+        self._record_payload_defect(
+            view.get_content_type(),
+            index,
+            result.detail,
+            "transfer decoder output",
+        )
+        self._payload_encoding_defects.append(
+            {
+                "part": index,
+                "reason": (
+                    "uuencode-multiple-blocks"
+                    if result.blocks_found > 1
+                    else "uuencode-framing"
+                ),
+                "blocks_found": result.blocks_found,
+                "blocks_recovered": len(result.files),
+                "residual_text": literal_text("".join(result.excerpts)),
+                "truncated": result.truncated,
+                "recovered": bool(result.files),
+            }
+        )
+        if result.limited:
+            self._record_mime_limit(
+                index,
+                None,
+                "uuencode-recovery-limit",
+                "additional uuencode file or byte limit reached",
+            )
+
     @staticmethod
     def _embedded_headers(part):
         """Return the literal From, Subject and Date of an embedded message.
@@ -1459,6 +1551,8 @@ class MailParser:
             if unit.failed:
                 entry = self._minimal_entry(index, record, tree)
             tree.append(entry)
+        for index, positions in self._recovered_attachments.items():
+            tree[index]["recovered_attachments"] = positions
         return tree
 
     def _record_tree_failure(self, record):
@@ -2173,24 +2267,18 @@ class MailParser:
                     binary = True
                     transfer_encoding = "base64"
 
-                try:
-                    safe_filename = _safe_attachment_filename(filename)
-                except ValueError:
-                    safe_filename = None
-
                 record.attachment = len(self._attachments)
                 self._attachments.append(
-                    {
-                        "filename": filename,
-                        "safe_filename": safe_filename,
-                        "payload": payload,
-                        "binary": binary,
-                        "mail_content_type": mail_content_type,
-                        "content-id": content_id,
-                        "content-disposition": content_disposition,
-                        "charset": charset_raw,
-                        "content_transfer_encoding": transfer_encoding,
-                    }
+                    _attachment_entry(
+                        filename,
+                        payload,
+                        binary=binary,
+                        content_type=mail_content_type,
+                        content_id=content_id,
+                        disposition=content_disposition,
+                        charset=charset_raw,
+                        transfer_encoding=transfer_encoding,
+                    )
                 )
 
             # Named inline text has both a body and an attachment view.
@@ -2214,6 +2302,14 @@ class MailParser:
                     else:
                         log.warning(f"Email content {subtype!r} not handled")
                         self._text_not_managed.append(payload)
+
+            if not p.is_multipart() and view.transfer_encoding().mechanism in (
+                "x-uuencode",
+                "uuencode",
+                "uue",
+                "x-uue",
+            ):
+                self._recover_uuencode(view, i, record.attachment)
 
     @_unexpected_errors_guarded
     def get_server_ipaddress(self, trust):
@@ -2617,6 +2713,11 @@ class MailParser:
     def header_decoding_defects(self):
         """Return decoding evidence with part and occurrence context."""
         return self._header_decoding_defects
+
+    @property
+    def payload_encoding_defects(self):
+        """Return uuencode recovery counts and residual text by part."""
+        return self._payload_encoding_defects
 
     @property
     def resource_limit_defects(self):
