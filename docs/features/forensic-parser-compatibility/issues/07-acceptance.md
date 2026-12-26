@@ -1,7 +1,7 @@
 # 07 Review the combined changes and forensic evidence
 
 - Type: review
-- Status: local review complete, hosted CI pending
+- Status: done
 - Depends on: [01](01-baseline.md), [02](02-media-types.md),
   [03](03-header-views.md), [04](04-date-offset.md),
   [05](05-outlook-parity.md), [06](06-runtime-coverage.md)
@@ -29,7 +29,7 @@ This ticket records readiness. It grants no publication or release authority.
   views, original octets, tree links, CLI, written bytes and repeated
   reads. Include a variant with one recoverable neighbouring defect
   and verify it remains attributed to the right occurrence or part.
-- [ ] Confirm all applicable CI jobs and real converter parity on the
+- [x] Confirm all applicable CI jobs and real converter parity on the
   exact candidate. Keep missing or inconclusive evidence open.
 - [x] Review RFC sections, applicable errata, resource limits and the
   dedicated security review for each change. Keep private details
@@ -51,8 +51,8 @@ for any failed criterion. A discovered bug needs its own permanent test.
 
 The implementation follows the documents-only parent
 `57b351234d15ea3660245f32a822f2b1891d41dc` on
-`feature/forensic-parser-compatibility`. All results below refer to
-local changes. The test target includes new files outside the index.
+`feature/forensic-parser-compatibility`. Local results below refer to
+the working tree before publication. The test target includes new files outside the index.
 The SHA-256 of the sorted source, test, workflow and dependency manifest
 is `7808fe40d0665aedb2230148ac9ffefbd0040735ce563ecd496b1f3905035557`.
 
@@ -206,6 +206,22 @@ The HTML occurred once. The additional plain and alternative cases,
 stored UTF-8 bytes, exact minutes and diagnostic controls passed.
 The final focused run passed 155 tests.
 
-Hosted GitHub Actions including Windows were not run. No remote branch,
-advisory publication or release is part of this verification. Keep the
-CI acceptance item open until the exact published candidate is checked.
+## Hosted verification
+
+[PR 214](https://github.com/SpamScope/mail-parser/pull/214) targets
+`develop` at head `419bde53a7798d62ca9beaa127f15f1960627cd4`.
+The public branch starts at `3f65982` and excludes the planning history.
+The manifest above matches the published commit. The [push](https://github.com/SpamScope/mail-parser/actions/runs/52014899615)
+and [pull request](https://github.com/SpamScope/mail-parser/actions/runs/52014923214)
+each passed all eight applicable jobs. Docker publishing was skipped
+by the workflow condition on both runs.
+
+- The core job used CPython 3.9.25. It passed 3,727 tests with the 14
+  expected optional Outlook skips.
+- Linux CPython 3.10.22, 3.11.18, 3.12.16, 3.13.18, 3.14.11 and
+  3.15.3 each passed 3,741 tests and 11 subtests without skips. The
+  3.13 job required real Outlook parity. The Linux jobs verified the
+  interpreter in `.venv/bin/python` and imported the source checkout.
+- The Windows 3.13 attachment writer job passed all 69 tests.
+
+These results cover the PR head only. Merging and releasing remain separate.

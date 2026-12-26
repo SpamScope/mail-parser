@@ -1,6 +1,6 @@
 # Forensic parser compatibility
 
-Status: implemented locally, hosted checks pending. Baseline: mail-parser 4.18.0, `develop` at
+Status: implemented, local and hosted checks passed. Baseline: mail-parser 4.18.0, `develop` at
 `3f6598233623a309211544a9582fbdfb357de89d`.
 
 Local planning material. Keep the MIME advisory, its fixtures, results and

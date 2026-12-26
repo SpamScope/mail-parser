@@ -1,7 +1,7 @@
 # 06 Verify the declared Python range and Outlook dependencies
 
 - Type: task
-- Status: implemented, hosted CI pending
+- Status: done
 - Blocked by: None
 - Model: `gpt-6.2-sol`
 - Thinking: `high`
@@ -78,5 +78,5 @@ syntax check alone cannot establish runtime compatibility.
 - RFC 5322 §§2–5, errata and RFC 6854 §2 were checked for relevance.
   Only CI provisioning and test reporting changed. No message syntax,
   obsolete input handling, recovery or diagnostics changed in this task.
-- Hosted Linux and Windows results for the candidate SHA remain open.
-  See [07](07-acceptance.md) for combined local runs.
+- Hosted Linux and Windows jobs passed on the published candidate.
+  See [07](07-acceptance.md#hosted-verification) for the runs and test counts.
