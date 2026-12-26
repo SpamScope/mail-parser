@@ -49,8 +49,9 @@ from collections import Counter, namedtuple
 from email.errors import HeaderParseError, MessageError
 from email.generator import Generator
 from email.header import decode_header
+from email.headerregistry import HeaderRegistry
 from email.message import Message
-from email.policy import Compat32
+from email.policy import Compat32, EmailPolicy
 from typing import Any, NamedTuple
 from unicodedata import category, normalize
 
@@ -175,6 +176,7 @@ _HEADER_ERRORS = (
 _FLATTEN_CODE = Generator.flatten.__code__
 
 # The headers whose parameters the parser reads.
+_SECTION = email.utils.rfc2231_continuation  # type: ignore[attr-defined]
 _PARAMETER_HEADERS = ("content-type", "content-disposition")
 
 # Headers shared by the metadata and payload readers.
@@ -733,10 +735,9 @@ def _renumbered(pairs):
         tuple: the pairs to decode and the decoded literal pairs, or
         None when no parameter of the list is malformed
     """
-    section = email.utils.rfc2231_continuation  # type: ignore[attr-defined]
     decodable, literal, sections = [], [], {}
     for name, text in pairs:
-        match = section.match(name) if "*" in name else None
+        match = _SECTION.match(name) if "*" in name else None
         if not match:
             decodable.append((name, text))
             continue
@@ -937,6 +938,103 @@ def _skip_cfws(value, start):
         elif char not in _FWS:
             return index, error
     return len(value), "unclosed comment" if depth else error
+
+
+class _MediaType(NamedTuple):
+    """Keep the original field separate from its MIME interpretation."""
+
+    declared: str
+    effective: str
+    parameter_source: str
+    error: str | None
+
+
+def _type_comments(value):
+    """Remove only structural comments, preserving token boundaries.
+
+    Comments can contain quotes and semicolons. Quoted parameters
+    can contain literal parentheses. Omit a parameter split inside
+    a token rather than creating a boundary from separate fragments.
+    """
+    if "(" not in value:
+        return value, None
+    chunks = []
+    fields = []
+    broken = set()
+    error = None
+    start = index = 0
+    quoted = discard = False
+    while index <= len(value):
+        at_end = index == len(value)
+        char = value[index : index + 1]
+        if at_end or (not quoted and char == ";"):
+            chunks.append(value[start:index])
+            field = "".join(chunks)
+            # RFC 2231 sections are one value. Dropping only a bad
+            # section would manufacture a different delimiter.
+            key = field.partition("=")[0].strip().lower() if fields else ""
+            section = _SECTION.match(key) if "*" in key else None
+            family = section["name"] if section else None
+            if discard and family:
+                broken.add(family)
+            fields.append((field, family, discard))
+            chunks.clear()
+            discard = False
+            start = index + 1
+        elif quoted and char == "\\":
+            index = min(index + 2, len(value))
+            continue
+        elif char == '"':
+            quoted = not quoted
+        elif not quoted and char == "(":
+            end, problem = _skip_cfws(value, index)
+            error = error or problem
+            before = value[start:index].rstrip(_FWS)
+            after = value[end : end + 1]
+            if before.endswith("="):
+                split = after in ("", ";")
+            else:
+                split = bool(before) and after not in ("", ";", "=")
+            if fields and split:
+                error = error or "split parameter"
+                discard = True
+            chunks.extend((before, " "))
+            start = index = end
+            continue
+        index += 1
+    source = ";".join(
+        text
+        for text, family, bad in fields
+        if not bad and family not in broken
+    )
+    return source, error
+
+
+def _media_type(value: str) -> _MediaType:
+    """Read two complete tokens, with RFC 2045 section 5.2 fallback."""
+    source, error = _type_comments(value)
+    name, slash, subtype = source.partition(";")[0].partition("/")
+    name = name.strip(_FWS)
+    subtype = subtype.strip(_FWS)
+    effective = "text/plain"
+    if not name:
+        error = error or "missing type"
+    elif not _MIME_TOKEN.fullmatch(name):
+        error = error or "invalid type"
+    elif not slash:
+        error = error or "missing subtype"
+    elif not subtype:
+        # Preserve the existing empty-subtype diagnostic and recovery.
+        effective = name.lower() + "/"
+    elif not _MIME_TOKEN.fullmatch(subtype):
+        error = error or "invalid subtype"
+        # A damaged subtype need not hide an explicit multipart
+        # boundary. Keep it unknown, as in RFC 2046 section 5.1.7.
+        if name.lower() == "multipart" and "/" not in subtype:
+            effective = "multipart/" + subtype.lower()
+    else:
+        effective = f"{name}/{subtype}".lower()
+    return _MediaType(value, effective, source, error)
 
 
 class _TransferEncoding(NamedTuple):
@@ -1259,6 +1357,26 @@ class RecoveringMessage(Message):
         copy.epilogue = part.epilogue
         return copy
 
+    _type_cache: _MediaType | None = None
+
+    def _current_type(self, value):
+        """Share a scan until the caller changes the declaration."""
+        cached = self._type_cache
+        if cached is None or cached.declared != value:
+            cached = self._type_cache = _media_type(value)
+        return cached
+
+    def get_content_type(self):
+        """Return the effective type, retaining the stored declaration.
+
+        The feed parser asks this before reading children. An absent
+        field keeps the default it set for a digest child.
+        """
+        value = self.get("content-type")
+        if value is None:
+            return self.get_default_type()
+        return self._current_type(stored_text(value)).effective
+
     def _get_params_preserve(self, failobj, header):
         # Not public, but the one method every parameter accessor of
         # Message reads through, on every supported Python.
@@ -1266,7 +1384,10 @@ class RecoveringMessage(Message):
         value = self.get(header, missing)
         if value is missing:
             return failobj
-        return list(_read_params(str(value))[0])
+        source = stored_text(value)
+        if header.lower() == "content-type":
+            source = self._current_type(source).parameter_source
+        return list(_read_params(source)[0])
 
     def get_boundary(self, failobj=None):
         """Return the boundary, also when its charset cannot decode it.
@@ -1699,11 +1820,14 @@ def mime_header_view(part: Message) -> tuple[Message, list[str]]:
         metadata, including each header occurrence and its raw octets.
         Invalid bytes appear as replacement characters in the display
         view; exact evidence remains in the descriptions and original.
-        Empty subtypes, malformed parameters and invalid or repeated
-        transfer encodings are described with the header value.
+        Invalid or repeated types and transfer encodings and malformed
+        parameter continuations are described with the header value.
     """
     view = RecoveringMessage()
     view.set_default_type(part.get_default_type())
+    if isinstance(part, RecoveringMessage):
+        # Reuse the feed parser's scan only for identical text.
+        view._type_cache = part._type_cache
     defects = []
     occurrences: Counter[str] = Counter()
     for name, raw in part.raw_items():
@@ -1732,8 +1856,20 @@ def mime_header_view(part: Message) -> tuple[Message, list[str]]:
                 f"{header}[{occurrence}]: invalid UTF-8; raw={evidence!r}"
             )
         view[name] = value
-        if header == _CTE:
-            reasons = []
+        source = value
+        reasons = []
+        if header == "content-type":
+            if occurrence:
+                reasons.append("duplicate-content-type")
+                media = _media_type(value)
+            else:
+                media = view._current_type(value)
+            source = media.parameter_source
+            if media.effective.endswith("/"):
+                reasons.append("empty-subtype")
+            if media.error:
+                reasons.append(f"invalid-media-type: {media.error}")
+        elif header == _CTE:
             if occurrence:
                 reasons.append("duplicate-transfer-encoding")
                 encoding = _transfer_encoding(value)
@@ -1741,16 +1877,14 @@ def mime_header_view(part: Message) -> tuple[Message, list[str]]:
                 encoding = RecoveringMessage.reading(part).transfer_encoding()
             if encoding.error:
                 reasons.append(f"invalid-transfer-encoding: {encoding.error}")
-            if reasons:
-                defects.append(
-                    f"{header}[{occurrence}]: {', '.join(reasons)}; "
-                    f"raw={evidence if evidence is not None else value!r}"
-                )
+        if reasons:
+            defects.append(
+                f"{header}[{occurrence}]: {', '.join(reasons)}; "
+                f"raw={evidence if evidence is not None else value!r}"
+            )
         if occurrence or header not in _PARAMETER_HEADERS:
             continue
-        if header == "content-type" and not view.get_content_subtype():
-            defects.append(f"content-type[0]: empty-subtype; raw={value!r}")
-        if _read_params(value)[1]:
+        if _read_params(source)[1]:
             defects.append(
                 f"{header}[0]: invalid-parameter-continuation; raw={value!r}"
             )
@@ -1995,6 +2129,29 @@ def _new_outlook_tempfile():
     return path
 
 
+def _restore_outlook_subject(msg, eml):
+    """Undo only spaces added at RFC 2047 §6.2 encoded-word folds."""
+    current = eml.get("Subject")
+    if not current or not msg.headerText:
+        return
+    subjects = msg.header.get_all("Subject", [])
+    if len(subjects) != 1 or len(eml.get_all("Subject")) != 1:
+        return
+    raw = subjects[0]
+    parts = re.split(r"(?<=\?=)\r?\n[ \t]+(?==\?)", raw)
+    if len(parts) == 1:
+        return
+    defects = []
+    subject = decode_header_part(raw, defects=defects)
+    if defects or has_control_characters(subject) or "=?" in subject:
+        return
+    if subject == current or subject != msg.subject:
+        return
+    words = [decode_header_part(part) for part in parts]
+    if "".join(words) == subject and " ".join(words) == current:
+        eml.replace_header("Subject", subject)
+
+
 def extract_msg_convert(fp):
     """
     Convert an Outlook ``.msg`` file to ``.eml`` using the pure-Python
@@ -2041,6 +2198,7 @@ def extract_msg_convert(fp):
                     f"message (type {type(msg).__name__})"
                 )
             eml = as_email_message()
+            _restore_outlook_subject(msg, eml)
             info = f"{eml.get('From', '')} | {eml.get('Subject', '')}".strip()
             # Serialize before the temp file exists: a failure here must
             # not leave an empty ``.eml`` behind.
@@ -2083,7 +2241,7 @@ def msgconvert(email):
         standard output data (str)
 
     Raises:
-        MailParserOSError: if the ``msgconvert`` tool is not installed
+        MailParserOSError: if msgconvert is missing, times out or fails.
     """
     log.debug("Started converting Outlook email")
     temp = _new_outlook_tempfile()
@@ -2122,6 +2280,9 @@ def msgconvert(email):
             )
             log.error(message)
             raise MailParserOSError(message)
+        if out.returncode != 0:
+            _safe_remove(temp)
+            raise MailParserOSError(f"msgconvert exited with {out.returncode}")
         return temp, stdoutdata.decode("utf-8", errors="replace").strip()
 
 
@@ -2901,6 +3062,26 @@ def decode_headers(headers):
     return decoded
 
 
+_STANDARD_HEADERS = HeaderRegistry()
+
+
+def _standard_header_fetch(policy, name, value):
+    """Recognize inherited stdlib fetching without overriding custom code."""
+    fetch = getattr(type(policy), "header_fetch_parse", None)
+    if fetch is EmailPolicy.header_fetch_parse:
+        # A stock registry can map an individual field to a custom
+        # class. Compare its two bases, since each lookup creates a
+        # fresh class even when both mappings are identical.
+        return (
+            type(policy.header_factory) is HeaderRegistry
+            and type(value).__bases__ == _STANDARD_HEADERS[name].__bases__
+        )
+    return fetch in (
+        Compat32.header_fetch_parse,
+        RecoveringPolicy.header_fetch_parse,
+    )
+
+
 def get_header(message, name):
     """
     Gets an email.message.Message and a header name and returns
@@ -2916,11 +3097,24 @@ def get_header(message, name):
     """
 
     name = name.lower()
-    headers = [
-        fetch_header(message.policy, key, raw)
-        for key, raw in message.raw_items()
-        if key.lower() == name
-    ]
+    headers = []
+    policy = message.policy
+    for key, raw in message.raw_items():
+        if key.lower() != name:
+            continue
+        value = fetch_header(policy, key, raw)
+        # Standard policies can replace escaped octets with U+FFFD.
+        # Give the decoder the original octets in that case, without
+        # changing custom policy results or the Received trust index.
+        if (
+            isinstance(raw, str)
+            and isinstance(value, str)
+            and _REPLACEMENT in value
+            and _ESCAPES_RE.search(raw)
+            and _standard_header_fetch(policy, name, value)
+        ):
+            value = raw
+        headers.append(value)
     log.debug(f"Getting header {name!r}: {headers!r}")
     return decode_headers(headers)
 

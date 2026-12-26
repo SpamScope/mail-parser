@@ -13,10 +13,10 @@ Two principles apply everywhere:
   an RFC violation, and `has_defects=False` only means the implemented
   checks found no anomalies, not that the email passed a complete RFC
   validation.
-- Recovery never erases evidence. The original values stay in `mail.message`,
-  in the `*_raw` properties and in the `raw` field of every structured
-  diagnostic; `recovered=True` means a value was recovered, not that the
-  original input was valid.
+- Compare recovered values with `mail.message`, the `*_raw` header views
+  and the evidence recorded on the diagnostic. Some diagnostic excerpts
+  have size limits. Keep the original file for byte comparisons.
+  `recovered=True` describes recovery and makes no claim of validity.
 
 ## Addresses
 
@@ -189,6 +189,13 @@ keeps `:60`. The historical UTC representation of `-0000` and of unknown
 alphabetic zones does not establish the sender's local timezone. Dates
 outside Python's datetime range record `date-out-of-range`.
 
+`mailparser.get_timezone_offset_minutes(mail)` returns signed minutes
+from the first Date. A recoverable weekday mismatch keeps its offset.
+An absent or unusable first Date, `-0000` or an unknown local zone gives
+`None`. A known zero offset gives `0`. The legacy `mail.timezone` string
+rounds to one decimal hour. Keep that field for compatibility and use
+the helper when reconstructing the local time.
+
 ## Text, charsets and payloads
 
 ### Inline text
@@ -298,6 +305,15 @@ is not reported: its escapes encode back to the wire octets.
 
 ### Header decoding
 
+The dynamic `*_raw` JSON arrays retain stored field order, folding,
+encoded words and Unicode spelling. A byte that cannot be read as UTF-8
+is shown as a literal `\xNN` escape. Use the original input to distinguish
+such an escape from the same characters written as text. The dedicated
+`received_raw` property keeps its policy-based trace representation.
+For standard email policies `get_header()` uses the stored value when
+policy conversion replaces escaped octets. Custom policies still control
+their fetched values.
+
 Header decoding is strict. An unknown charset, an invalid byte sequence or a
 non-Unicode scalar leaves the complete original header value literal instead
 of dropping bytes or mixing a decoded prefix with the original. A
@@ -320,6 +336,24 @@ view, so JSON and CLI output stay encodable as UTF-8. Malformed encoded
 attachment names remain literal with `MimeHeaderDefect`.
 
 ## MIME parameters and boundaries
+
+### Media types
+
+The effective media type ignores comments between tokens (RFC 2045
+sections 1 and 5.1). This applies when the parser builds the MIME tree
+and when it classifies a leaf. The original declaration remains in
+`mail.message` and the tree's `content_type_raw` view. Parentheses inside
+quoted parameter values are literal. A comment alone causes no defect.
+
+The first Content-Type controls interpretation. A repeated declaration
+or an invalid media type produces a `MimeHeaderDefect` with the part,
+field occurrence and declaration. The parser never joins separate token
+fragments to make a type or boundary. If a comment splits a token in
+a continued parameter, the other sections cannot form a safe value
+by themselves. The declaration remains available for inspection.
+If a caller supplies a message
+whose parser already left a container unsplit, the original payload
+remains available and the incomplete structure is reported.
 
 ### Transfer encoding
 

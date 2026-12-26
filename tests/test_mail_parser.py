@@ -20,9 +20,11 @@ import base64
 import datetime
 import email
 import email.errors
+import email.message
 import email.policy
 import glob
 import hashlib
+import importlib.util
 import json
 import logging
 import os
@@ -39,6 +41,7 @@ import pytest
 from work_budget import WorkBudget
 
 import mailparser
+import mailparser.core
 from mailparser.const import REGXIP6
 from mailparser.exceptions import (
     MailParserOSError,
@@ -55,7 +58,6 @@ from mailparser.utils import (
     _truncate_filename,
     as_string_safe,
     convert_mail_date,
-    extract_msg_convert,
     fingerprints,
     get_addresses,
     get_from_clause,
@@ -67,13 +69,11 @@ from mailparser.utils import (
     parse_received,
     ported_open,
     ported_string,
-    random_string,
     receiveds_parsing,
 )
 
 # base paths
 base_path = os.path.realpath(os.path.dirname(__file__))
-root = os.path.join(base_path, "..")
 
 # raw mails to test
 mail_test_1 = os.path.join(base_path, "mails", "mail_test_1")
@@ -129,13 +129,10 @@ class TestMailParser(unittest.TestCase):
             "<_1_0B4E24640B4E1564005C1243C12580DD>",
             "Move To Eight ZWEP6227F.pdf",
         ]
-        random_path = os.path.join(root, "tests", random_string())
         mail = mailparser.parse_from_file(mail_test_10)
-        os.makedirs(random_path)
-        mail.write_attachments(random_path)
-        for i in attachments:
-            self.assertTrue(os.path.exists(os.path.join(random_path, i)))
-        shutil.rmtree(random_path)
+        with tempfile.TemporaryDirectory() as directory:
+            mail.write_attachments(directory)
+            self.assertCountEqual(os.listdir(directory), attachments)
 
     def test_write_attachments_sanitizes_and_deduplicates_filenames(self):
         raw_mail = """MIME-Version: 1.0
@@ -2135,34 +2132,149 @@ def test_from_file_msg_no_backend_raises(mocker):
     assert "msgconvert" in str(exc.value)
 
 
+@pytest.mark.parametrize("copies", [2, 1])
+def test_outlook_parity_checks_both_conversions(mocker, tmp_path, copies):
+    """Detect a dropped duplicate even when extract-msg is preferred."""
+    mocker.patch("importlib.util.find_spec", return_value=object())
+
+    def convert(count):
+        message = email.message.EmailMessage()
+        message["From"] = "a@example.org"
+        message["To"] = "b@example.org"
+        message["Subject"] = "Report"
+        message["Date"] = "Mon, 18 Sep 2017 12:00:18 +0200"
+        for _ in range(count):
+            message.add_attachment("data", filename="report.txt")
+        path = tmp_path / f"converted-{count}.eml"
+        path.write_bytes(message.as_bytes(policy=email.policy.SMTP))
+        return str(path), None
+
+    extract = mocker.patch(
+        "mailparser.core.extract_msg_convert",
+        side_effect=lambda fp: convert(2),
+    )
+    perl = mocker.patch(
+        "mailparser.core.msgconvert", side_effect=lambda fp: convert(copies)
+    )
+    if copies == 2:
+        _check_outlook_parity()
+    else:
+        with pytest.raises(AssertionError, match="attachment names"):
+            _check_outlook_parity()
+    extract.assert_called_once_with(mail_outlook_1)
+    perl.assert_called_once_with(mail_outlook_1)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("failure", ["conversion", "parse"])
+def test_outlook_parity_cleanup(mocker, tmp_path, failure):
+    """Clean up each EML even if the second conversion or parse fails."""
+    first = tmp_path / "first.eml"
+    data = b"Subject: Report\r\n\r\n"
+    first.write_bytes(data)
+    mocker.patch(
+        "mailparser.core.extract_msg_convert", return_value=(str(first), None)
+    )
+
+    def convert(fp):
+        assert not first.exists()
+        if failure == "conversion":
+            raise MailParserOSError("conversion")
+        second = tmp_path / "second.eml"
+        second.write_bytes(data)
+        mocker.patch(
+            "mailparser.core._message_from_octets",
+            side_effect=MailParserOSError("parse"),
+        )
+        return str(second), None
+
+    mocker.patch("mailparser.core.msgconvert", side_effect=convert)
+    with pytest.raises(MailParserOSError, match=failure):
+        _check_outlook_parity()
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.integration
-def test_outlook_backend_parity():
-    """mail_outlook_1 parses to the same result under both backends.
+def test_outlook_backend_parity(mocker):
+    """Compare real converters on mail_outlook_1."""
+    if importlib.util.find_spec("extract_msg") is None:
+        pytest.skip("extract-msg is not installed")
+    if shutil.which("msgconvert") is None:
+        pytest.skip("msgconvert is not on PATH")
 
-    Requires both the optional ``extract-msg`` dependency and the
-    ``msgconvert`` Perl tool; skips otherwise. The two converters do not
-    emit byte-identical ``.eml`` files, so only the meaningful parsed
-    result is compared (key headers, attachment names/count). The raw
-    body is intentionally not compared: msgconvert and extract-msg differ
-    in line endings, MIME structure and RTF/HTML reconstruction.
-    """
+    extract = mocker.spy(mailparser.core, "extract_msg_convert")
+    perl = mocker.spy(mailparser.core, "msgconvert")
+    names, perl_count = _check_outlook_parity()
+    assert names == [
+        "image004.jpg",
+        "image006.jpg",
+        "image008.jpg",
+        "newsletter.png",
+        "spacer.gif",
+    ]
+    # Five source images plus the converter's inline RTF body.
+    assert perl_count == 6
+    extract.assert_called_once_with(mail_outlook_1)
+    perl.assert_called_once_with(mail_outlook_1)
 
-    # Force each backend explicitly via its util. from_file(..., True)
-    # removes the temporary converted .eml after parsing.
-    f_extract, _ = extract_msg_convert(mail_outlook_1)
-    parsed_extract = mailparser.MailParser.from_file(f_extract, True)
 
-    # Parsing from the original .msg Outlook file
-    parsed_msgconv = mailparser.MailParser.from_file_msg(mail_outlook_1)
+def _check_outlook_parity():
+    # Ignore differences in line endings, MIME and RTF/HTML reconstruction.
+    def parse(convert):
+        path, _ = convert(mail_outlook_1)
+        return mailparser.MailParser.from_file(path, is_outlook=True)
+
+    parsed_extract = parse(mailparser.core.extract_msg_convert)
+    parsed_msgconv = parse(mailparser.core.msgconvert)
 
     for key in ("from", "to", "subject"):
-        assert parsed_extract.mail.get(key) == parsed_msgconv.mail.get(key)
+        assert parsed_extract.mail[key] == parsed_msgconv.mail[key]
 
+    assert parsed_extract.date is not None
     assert parsed_extract.date == parsed_msgconv.date
 
     extract_names = sorted(a["filename"] for a in parsed_extract.attachments)
-    msgconv_names = sorted(a["filename"] for a in parsed_msgconv.attachments)
-    assert extract_names == msgconv_names
+    perl_names = _outlook_attachment_names(parsed_msgconv)
+    assert extract_names == perl_names, "attachment names differ"
+    return extract_names, len(parsed_msgconv.attachments)
+
+
+def _outlook_attachment_names(mail):
+    # msgconvert may reconstruct an additional RTF body alternative.
+    # Its generated filename is random. Never exclude a named file.
+    tree = mail.mime_tree
+    body = [
+        part["attachment"]
+        for part in tree
+        if part["parent"] is not None
+        and tree[part["parent"]]["content_type"] == "multipart/alternative"
+        and part["content_type"] == "application/rtf"
+        and part["content_disposition"] == "inline"
+        and part["filename"] is None
+        and part["roles"] == ["attachment"]
+    ]
+    assert len(body) <= 1
+    names = [a["filename"] for a in mail.attachments]
+    if body:
+        names.pop(body[0])
+    return sorted(names)
+
+
+@pytest.mark.parametrize("filename", [None, "report.rtf"])
+def test_outlook_rtf_alternative(filename):
+    """Keep a named inline RTF even inside multipart/alternative."""
+    message = email.message.EmailMessage()
+    message.set_content("Body")
+    message.add_alternative(
+        b"{rtf}",
+        maintype="application",
+        subtype="rtf",
+        disposition="inline",
+        filename=filename,
+    )
+    mail = mailparser.parse_from_bytes(message.as_bytes())
+    assert len(mail.attachments) == 1
+    assert _outlook_attachment_names(mail) == ([filename] if filename else [])
 
 
 def test_deeply_nested_multipart_raises_controlled_error():
@@ -3640,8 +3752,8 @@ def test_raw_suffix_survives_eight_bit_headers():
     mail = mailparser.parse_from_bytes(b"Subject: caf\xe9\r\n\r\nbody\r\n")
     subject_raw = mail.subject_raw
     assert isinstance(subject_raw, str)
-    # the undecodable byte survives as U+FFFD rather than killing the parse
-    assert json.loads(subject_raw) == ["caf�"]
+    # Keep the undecodable octet distinguishable from any other octet.
+    assert json.loads(subject_raw) == [r"caf\xe9"]
 
     # the same value reached through a crafted wire name must not crash
     crafted = mailparser.parse_from_bytes(
@@ -4001,6 +4113,52 @@ def _outlook_temp_files():
 def test_from_file_msg_valid_still_parses(extract_msg_lib):
     mail = mailparser.parse_from_file_msg(mail_outlook_1)
     assert mail.subject
+
+
+def test_outlook_folded_subject(extract_msg_lib):
+    """RFC 2047 §6.2 ignores folding between adjacent encoded words."""
+    with extract_msg_lib.openMsg(mail_outlook_1) as msg:
+        subject = get_header(msg.header, "subject")
+        assert subject == msg.subject
+
+    mail = mailparser.parse_from_file_msg(mail_outlook_1)
+    assert mail.subject == subject
+
+
+@pytest.mark.parametrize(
+    ("payload", "mapi", "converted", "expected"),
+    [
+        ("day", "Monday", "Mon day", "Monday"),
+        ("day", "different", "Mon day", "Mon day"),
+        ("day", "Monday", "Mon  day", "Mon  day"),
+        ("_day", "Mon day", "Mon day", "Mon day"),
+        ("=0D=0AX-Test:_x", "Mon\r\nX-Test: x", "safe", "safe"),
+    ],
+)
+def test_outlook_subject_requires_agreement(
+    mocker, payload, mapi, converted, expected
+):
+    """Preserve intentional spaces and reject conflicting or unsafe text."""
+    msg = mocker.Mock()
+    msg.headerText = (
+        f"Subject: =?utf-8?q?Mon?=\r\n =?utf-8?q?{payload}?=\r\n\r\n"
+    )
+    msg.header = email.message_from_string(msg.headerText)
+    msg.subject = mapi
+    eml = email.message.EmailMessage()
+    eml["Subject"] = converted
+    eml["X-Neighbour"] = "untouched"
+    msg.asEmailMessage.return_value = eml
+    module = mocker.Mock()
+    module.openMsg.return_value = msg
+    mocker.patch.dict(sys.modules, {"extract_msg": module})
+
+    path, _ = mailparser.core.extract_msg_convert(mail_outlook_1)
+    mail = mailparser.MailParser.from_file(path, is_outlook=True)
+    assert mail.subject == expected
+    assert mail.message is not None
+    assert mail.message["X-Neighbour"] == "untouched"
+    assert "X-Test" not in mail.message
 
 
 def test_from_file_msg_garbage_raises_outlook_error(extract_msg_lib, tmp_path):
