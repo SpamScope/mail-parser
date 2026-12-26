@@ -8,8 +8,48 @@ on:
     branches: [ master, develop ]
 
 jobs:
+  core:
+    runs-on: ubuntu-latest
+    env:
+      EXPECTED_PYTHON: '3.9'
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install only the locked test dependencies
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          uv sync --locked --python "$EXPECTED_PYTHON" \
+            --no-default-groups --group test --no-install-project
+
+      - &check-runtime
+        name: Verify the test interpreter and source checkout
+        env:
+          PYTHONPATH: src
+        run: |
+          git rev-parse HEAD
+          .venv/bin/python - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          import mailparser
+
+          print(sys.executable, sys.version, mailparser.__file__)
+          expected = os.environ["EXPECTED_PYTHON"]
+          assert f"{sys.version_info.major}.{sys.version_info.minor}" == expected
+          source = Path("src/mailparser/__init__.py")
+          assert Path(mailparser.__file__).samefile(source)
+          PY
+
+      - name: Run the core suite
+        env:
+          PYTHONPATH: src
+        run: .venv/bin/python -m pytest --no-cov
+
   build:
     runs-on: ubuntu-latest
+    env:
+      EXPECTED_PYTHON: ${{ matrix.python-version }}
     strategy:
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
@@ -29,21 +69,40 @@ jobs:
         run: |
           curl -LsSf https://astral.sh/uv/install.sh | sh
           sudo apt-get -qq update
-          sudo apt-get install -y libemail-outlook-message-perl
-          uv sync --all-extras
-          export PERL_MM_USE_DEFAULT=1
-          sudo cpan -f -i Email::Outlook::Message
+          sudo apt-get install -y libemail-outlook-message-perl libemail-address-perl
+          uv sync --locked --python "$(command -v python)" --extra outlook
+
+      - *check-runtime
 
       - name: Run tests
         env:
           PYTHONPATH: src
         run: |
-          make test
-          uv run mail-parser -v
-          uv run mail-parser -h
-          uv run mail-parser -f tests/mails/mail_malformed_3 -j
-          uv run mail-parser -f tests/mails/mail_outlook_1 -o -j
-          cat tests/mails/mail_malformed_3 | uv run mail-parser -k -j
+          source .venv/bin/activate
+          python -m pytest
+          mail-parser -v
+          mail-parser -h
+          mail-parser -f tests/mails/mail_malformed_3 -j
+          mail-parser -f tests/mails/mail_outlook_1 -o -j
+          mail-parser -k -j < tests/mails/mail_malformed_3
+
+      - name: Require real Outlook parity
+        if: matrix.python-version == '3.13'
+        run: |
+          .venv/bin/python - <<'PY'
+          from xml.etree import ElementTree
+
+          report = ElementTree.parse("junit.xml")
+          cases = report.findall(
+              ".//testcase[@classname='tests.test_mail_parser']"
+              "[@name='test_outlook_backend_parity']"
+          )
+          if len(cases) != 1 or any(
+              cases[0].find(tag) is not None
+              for tag in ("skipped", "failure", "error")
+          ):
+              raise SystemExit("Expected one passing Outlook parity test")
+          PY
 
       - name: Run pre-commit
         run: |

@@ -9,6 +9,7 @@ from work_budget import bounded_text_work
 
 import mailparser
 from mailparser import dates
+from mailparser.exceptions import MailParserUnexpectedError
 from mailparser.utils import convert_mail_date
 
 VALID = "Thu, 01 Oct 2026 12:00:00 +0000"
@@ -39,6 +40,7 @@ def _mail(value, extra=""):
         ("Thu, 01 Oct 2026 12:00:00 +0060", "invalid-zone"),
         ("Thu, 01 Oct 2026 12:00:00 -0060", "invalid-zone"),
         ("Thu, 01 Oct 2026 12:00:00 +99999", "invalid-zone"),
+        ("31 Dec 9999 23:59:59 -0330", "date-out-of-range"),
         ("", "invalid-date-syntax"),
         ("unparseable", "invalid-date-syntax"),
         ("Thu, 01 Oct 2026 12:00:00 +0000 (bad", "invalid-date-syntax"),
@@ -71,6 +73,7 @@ def test_invalid_date_is_not_normalized(value, reason):
         )
     assert mail.message is not None
     assert mail.message.get_all("Date") == [value]
+    assert mailparser.get_timezone_offset_minutes(mail) is None
 
 
 def test_weekday_mismatch_retains_numeric_date_and_reports_defect():
@@ -90,6 +93,115 @@ def test_weekday_mismatch_retains_numeric_date_and_reports_defect():
         }
     ]
     assert mail.has_defects is True
+    assert mailparser.get_timezone_offset_minutes(mail) == 0
+
+
+@pytest.mark.parametrize(
+    ("zone", "utc", "legacy", "minutes"),
+    [
+        ("+0545", "06:15", "+5.8", 345),
+        ("+0530", "06:30", "+5.5", 330),
+        ("-0330", "15:30", "-3.5", -210),
+        ("+0000", "12:00", "+0.0", 0),
+        ("UT", "12:00", "+0.0", 0),
+        ("GMT", "12:00", "+0.0", 0),
+        ("EST", "17:00", "-5.0", -300),
+        ("-0000", "12:00", "+0.0", None),
+        ("A", "12:00", "+0.0", None),
+        ("Z", "12:00", "+0.0", None),
+        ("XYZ", "12:00", "+0.0", None),
+    ],
+)
+def test_exact_offset_minutes(zone, utc, legacy, minutes):
+    """Keep unknown local offsets distinct from known UTC."""
+    value = f"Thu, 1 Oct 2026 12:00:00 {zone}"
+    with bounded_text_work(dates, ("_date_tokens",), len(value), factor=2):
+        mail = _mail(value)
+        assert mail.date is not None
+        assert mail.date.isoformat() == f"2026-10-01T{utc}:00+00:00"
+        assert mail.timezone == legacy
+        if zone == "+0545":
+            assert float(mail.timezone) * 60 == 348
+        actual = mailparser.get_timezone_offset_minutes(mail)
+        assert actual == minutes
+        assert actual is None or type(actual) is int
+    assert convert_mail_date(value) == (mail.date, legacy)
+    raw = mail.date_raw
+    assert isinstance(raw, str)
+    assert json.loads(raw) == [value]
+    assert mail.date_header_defects == []
+    assert mail.has_defects is False
+    assert mail.subject == "intact"
+
+
+def test_exact_offset_is_separate_from_headers_and_json():
+    """The module helper leaves both dynamic names available."""
+    mail = _mail(
+        "Thu, 1 Oct 2026 12:00:00 +0545",
+        "Timezone-Offset-Minutes: wire\r\n"
+        "Get-Timezone-Offset-Minutes: other\r\n",
+    )
+    assert mail.timezone_offset_minutes == "wire"
+    assert mail.get_timezone_offset_minutes == "other"
+    for output in (mail.mail_json, mail.mail_partial_json):
+        data = json.loads(output)
+        assert data["timezone"] == "+5.8"
+        assert "timezone_offset_minutes" not in data
+    assert mailparser.get_timezone_offset_minutes(mail) == 345
+
+
+def test_exact_offset_only_from_first_date():
+    """Other timestamps never fill in a missing or unusable first Date."""
+    bad = "1 Oct 2026 12:00 +0060"
+    mail = _mail(
+        bad,
+        f"Date: {VALID}\r\nResent-Date: {VALID}\r\n"
+        f"Received: from a.example by b.example; {VALID}\r\n",
+    )
+    assert mail.date is None
+    assert mail.timezone == 0
+    assert mail.date_header_defects == [
+        {
+            "reason": "invalid-zone",
+            "raw": bad,
+            "recovered": False,
+            "value": None,
+            "header": "date",
+            "occurrence": 0,
+        }
+    ]
+    assert mail.received[0]["date_utc"] == EXPECTED
+    assert mailparser.get_timezone_offset_minutes(mail) is None
+    assert mail.message is not None
+    del mail.message["Date"]
+    mail.parse()
+    assert mail.date_header_defects == []
+    assert mailparser.get_timezone_offset_minutes(mail) is None
+
+
+def test_exact_offset_reparse(monkeypatch):
+    """A failed reset or empty message cannot retain prior minutes."""
+    mail = mailparser.parse_from_string(
+        f"Date: 1 Oct 26 12:00EST\r\nDate: {VALID}\r\n\r\n"
+    )
+    assert mailparser.get_timezone_offset_minutes(mail) == -300
+
+    def fail():
+        raise ValueError("header index failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mail, "_build_header_index", fail)
+        with pytest.raises(MailParserUnexpectedError):
+            mail.parse()
+    assert mailparser.get_timezone_offset_minutes(mail) is None
+    mail.parse()
+    assert mailparser.get_timezone_offset_minutes(mail) == -300
+    assert mail.message is not None
+    del mail.message["Date"]
+    mail.parse()
+    assert mail.date is None
+    assert mail.timezone == 0
+    assert mailparser.get_timezone_offset_minutes(mail) is None
 
 
 @pytest.mark.parametrize(
@@ -142,6 +254,8 @@ def test_valid_and_obsolete_date_forms(value, expected, zone):
     converted, timezone = convert_mail_date(value)
     assert converted.isoformat() == expected
     assert timezone == zone
+    if ":60 " in value:
+        assert mailparser.get_timezone_offset_minutes(mail) == 0
 
 
 def test_date_occurrences_are_checked_without_changing_first_value():
@@ -210,6 +324,7 @@ def test_absent_date_preserves_api_defaults():
     assert mail.date is None
     assert mail.timezone == 0
     assert mail.date_header_defects == []
+    assert mailparser.get_timezone_offset_minutes(mail) is None
 
 
 @pytest.mark.parametrize("size", [20, 10000])
@@ -220,6 +335,7 @@ def test_extreme_date_components_are_bounded(size):
         mail = _mail(huge)
     assert mail.date is None
     assert mail.date_header_defects[0]["reason"] == "date-out-of-range"
+    assert mailparser.get_timezone_offset_minutes(mail) is None
     nested = "(" * size + "note" + ")" * size
     with bounded_text_work(dates, ("_date_tokens",), len(nested + VALID)):
         parsed = _mail(nested + VALID)

@@ -40,7 +40,8 @@ class DateResult:
 
     ``value`` is None when no safe timestamp can be selected. ``timezone``
     retains the legacy numeric-string format, or 0 for no selected value.
-    The original zone token, including unknown-local-zone forms, remains
+    ``offset_minutes`` is signed and exact, or None for an unknown
+    local offset or absent timestamp. The original zone token remains
     in the caller's raw field. ``reasons`` never labels obsolete syntax or
     representable leap seconds invalid merely because Python lacks them.
     """
@@ -48,6 +49,7 @@ class DateResult:
     value: datetime.datetime | None = None
     timezone: str | int = 0
     reasons: tuple[str, ...] = ()
+    offset_minutes: int | None = None
 
 
 def _date_tokens(raw):
@@ -140,13 +142,17 @@ def parse_mail_date(raw):
             return DateResult(reasons=("invalid-date-syntax",))
         offset = int(zone[1:3]) * 60 + int(zone[3:])
         offset *= -1 if zone[0] == "-" else 1
+        if zone == "-0000":
+            offset = None
     else:
         if zone == "J":
             return DateResult(reasons=("invalid-zone",))
         # RFC 5322 section 4.3: unknown alphabetic zones, including military
         # letters, carry unknown-local-zone semantics, as does -0000.
-        offset = _ZONES.get(zone, 0)
+        offset = _ZONES.get(zone)
 
+    # Unknown local offsets still specify Universal Time.
+    utc_offset = offset or 0
     try:
         value = datetime.datetime(
             year,
@@ -156,7 +162,7 @@ def parse_mail_date(raw):
             minute,
             min(second, 59),
             tzinfo=datetime.timezone.utc,
-        ) - datetime.timedelta(minutes=offset)
+        ) - datetime.timedelta(minutes=utc_offset)
         if second == 60:
             value += datetime.timedelta(seconds=1)
     except (OverflowError, ValueError):
@@ -165,7 +171,7 @@ def parse_mail_date(raw):
     reasons = ("invalid-utf8",) if invalid_utf8 else ()
     if weekday and _WEEKDAYS.index(weekday.lower()) != calendar_date.weekday():
         reasons += ("weekday-mismatch",)
-    return DateResult(value, f"{offset / 60:+.1f}", reasons)
+    return DateResult(value, f"{utc_offset / 60:+.1f}", reasons, offset)
 
 
 def date_diagnostics(result, raw, header, occurrence):

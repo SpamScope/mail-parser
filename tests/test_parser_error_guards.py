@@ -558,9 +558,12 @@ class TestOuterNet:
 
     def test_dynamic_raw_access(self, monkeypatch):
         mail = mailparser.parse_from_string(RAW)
-        monkeypatch.setattr(core, "ported_string", failing(str, "", KeyError))
-        with pytest.raises(MailParserUnexpectedError):
+        monkeypatch.setattr(
+            core, "literal_text", failing(core.literal_text, "hello", KeyError)
+        )
+        with pytest.raises(MailParserUnexpectedError) as caught:
             mail.subject_raw
+        assert isinstance(caught.value.__cause__, KeyError)
 
     def test_missing_attribute_semantics(self):
         mail = mailparser.parse_from_string(RAW)
@@ -602,6 +605,9 @@ class TestOuterNet:
         monkeypatch.setattr(
             "sys.argv", ["mail-parser", "--file", str(path), "--json"]
         )
+        # Keep the CLI's temporary stderr handler inside this test.
+        monkeypatch.setattr(cli.log, "handlers", cli.log.handlers.copy())
+        monkeypatch.setattr(cli.log, "level", cli.log.level)
         with caplog.at_level(logging.ERROR):
             with pytest.raises(SystemExit) as caught:
                 cli.main()

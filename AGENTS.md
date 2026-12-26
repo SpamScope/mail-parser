@@ -134,7 +134,7 @@ Three access modes are supported for any attribute `X`:
 
 - `parser.X` → Python object (str or list)
 - `parser.X_json` → JSON string
-- `parser.X_raw` → raw JSON via `message.get_all()`
+- `parser.X_raw` → JSON array of stored field values for dynamic attributes
 
 Address headers listed in `const.ADDRESSES_HEADERS` (`from`, `to`, `cc`, `bcc`, `reply-to`,
 `delivered-to`) return `list[tuple[str, str]]` (display_name, email) instead of plain strings.
@@ -153,8 +153,10 @@ touches a Python attribute. Both halves matter:
   previous result (five input bytes per doubling of the output), and `Subject_json:` reports the
   value of `Subject` while silently dropping its own.
 
-**Header index**: `_build_header_index()` maps lowercased name → list of raw values once per
-parse. `Message.get_all()` is a linear scan, so the one call per distinct name previously made by
+**Header indexes**: `_build_header_index()` maps lowercased names to policy-fetched values for
+Received and trust checks. `_stored_headers` retains stored text for address parsing and dynamic
+`*_raw` JSON. Keep both indexed once per parse. `Message.get_all()` is a linear scan, so the one
+call per distinct name previously made by
 `_make_mail()` cost O(distinct × total) on attacker-chosen names. Look up via the index inside any
 loop over header names.
 

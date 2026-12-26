@@ -62,11 +62,11 @@ where accuracy and security matter most.
 - **Security-first design.** Built for email security analysis and digital forensics: it detects
   malformed structures, hidden content and RFC non-compliance that can hide a payload from a
   filter or a gateway.
-- **Everything is extracted.** Headers, plain-text and HTML bodies, attachments with their
-  metadata, the delivery path hop by hop, dates with timezones, custom headers.
-- **Three views of every value.** Python object, raw header text and JSON, for any workflow.
-- **Defects are data.** Every RFC violation, malformed boundary or recovered value is reported
-  with its evidence, never dropped and never silently normalized.
+- **Structured results.** Inspect headers, plain-text and HTML bodies, attachments and their
+  metadata, the delivery path hop by hop, dates and timezones.
+- **Header views.** Compare parsed values, stored header text and JSON.
+- **Defects are data.** Diagnostics describe detected anomalies and recoveries.
+  `has_defects=False` means the implemented checks found no anomaly.
 - **The structure is visible.** One flat list describes the MIME tree, and a text drawing shows
   headers, delivery path and tree at a glance.
 - **Outlook support.** `.msg` files are parsed alongside standard `.eml` messages.
@@ -92,13 +92,20 @@ Outlook `.msg` files are converted to `.eml` before parsing. Two backends exist:
 
 1. **`extract-msg`** (recommended, pure Python): `pip install mail-parser[outlook]`.
 1. **`msgconvert`** (deprecated, external Perl tool): the `libemail-outlook-message-perl` system
-   package (`apt-get install libemail-outlook-message-perl` on Debian-based systems).
+   package and its address dependency
+   (`apt-get install libemail-outlook-message-perl libemail-address-perl` on Debian-based systems).
 
 When `extract-msg` is installed it is used first; only when it is *not* available does mail-parser
 fall back to `msgconvert`, logging a deprecation warning. With neither backend,
 `parse_from_file_msg()` raises `MailParserOSError`. A malformed `.msg` (not OLE, truncated,
 corrupt) read with `extract-msg` raises `MailParserOutlookError`, with the library's exception as
-`__cause__`.
+`__cause__`. A nonzero exit from the Perl converter raises `MailParserOSError` and the
+temporary output is discarded.
+
+The converters may reconstruct different body alternatives. For example, Perl can supply a
+separate inline RTF body which remains available as an attachment. When the original encoded
+Subject and the Outlook subject agree, the Python converter corrects an extra space inserted
+between adjacent folded encoded words.
 
 > **⚠️ Deprecated:** the `msgconvert` backend will be removed in a future release. Migrate with
 > `pip install mail-parser[outlook]`.
@@ -187,7 +194,7 @@ Every parsed element is available in **three forms**:
 
 - `mail.to`: the Python object (list, dict, string or datetime);
 - `mail.to_json`: the same value as JSON;
-- `mail.to_raw`: the original header text, exactly as it appears in the message.
+- `mail.to_raw`: a JSON array with the stored field values, in occurrence order.
 
 **Standard headers** are properties: `bcc`, `cc`, `date`, `delivered_to`, `from_` (`from` is a
 Python keyword), `message_id`, `received`, `reply_to`, `subject`, `to`. Address headers return a
@@ -227,6 +234,16 @@ decoding encoded words; LF-only folds are accepted too. `mail.subject_raw` and `
 keep the original folding. If an encoded word cannot be decoded, the complete literal Subject is
 kept and `header_decoding_defects` says why.
 
+For a valid UTF-8 Subject read from bytes, `mailparser.get_header(mail.message, "Subject")`
+decodes the text. Use `json.loads(mail.subject_raw)` to inspect the stored values with their
+folds and encoded words intact. A caller-supplied message may already have lost information.
+Keep the input bytes for byte-level comparison.
+
+Use `mailparser.get_timezone_offset_minutes(mail)` for the exact offset of the first Date.
+For example, `+0545` returns 345 minutes. The legacy `mail.timezone` remains `"+5.8"` and
+`mail.date` remains in UTC. The helper returns zero for a known offset of zero and `None` if
+the offset is unknown (including `-0000`) or the first Date cannot be selected.
+
 ### Attachments
 
 Each entry of `mail.attachments` is a dict:
@@ -241,6 +258,10 @@ Each entry of `mail.attachments` is a dict:
 | `content_transfer_encoding` | `base64` for a file: a part sent with another encoding is re-encoded, so the payload always matches the encoding it declares. The declared encoding for a container.                                                                               |
 | `content-disposition`       | `attachment`, `inline`, or the declared value.                                                                                                                                                                                                     |
 | `content-id`, `charset`     | The declared `Content-ID` and charset.                                                                                                                                                                                                             |
+
+Comments between MIME tokens preserve the meaning of `Content-Type`. The MIME tree shows
+the effective type alongside the original declaration. See
+[media types](docs/forensic-recovery.md#media-types) for incomplete containers and diagnostics.
 
 For both attachments and body text, comments around the `Content-Transfer-Encoding` mechanism
 are ignored during decoding. The original header stays in `mail.message`. A malformed declaration
@@ -412,8 +433,9 @@ mail-parser makes visible.
 
 Three rules hold for every defect:
 
-- **Nothing is dropped.** The recovered value is what the properties return; the original stays in
-  `mail.message`, in the `*_raw` properties and in the `raw` field of the diagnostic.
+- **Check the evidence.** Compare the recovered value with the stored message, the
+  `*_raw` header views and any `raw` text on the diagnostic. Some diagnostics bound
+  the amount of text they retain.
 - **Recovery is not compliance.** `recovered=True` means a value was recovered, not that the input
   was valid; the defect stays.
 - **Neighbours survive.** A malformed address, hop, date or part never changes how the valid ones

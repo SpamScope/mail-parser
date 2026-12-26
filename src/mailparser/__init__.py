@@ -18,6 +18,7 @@ limitations under the License.
 
 from mailparser.core import (
     MailParser,
+    get_timezone_offset_minutes,
     parse_from_bytes,
     parse_from_file,
     parse_from_file_msg,
@@ -35,5 +36,6 @@ __all__ = [
     "parse_from_file_obj",
     "parse_from_string",
     "get_header",
+    "get_timezone_offset_minutes",
     "render_structure",
 ]
