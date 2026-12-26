@@ -69,6 +69,7 @@ def test_tree_invariants_hold_on_corpus(path):
     assert tree
     assert "mime_tree" not in mail.mail
     assert json.loads(mail.mime_tree_json) == tree
+    linked = []
     for position, node in enumerate(tree):
         assert node["index"] == position
         if node["parent"] is None:
@@ -82,7 +83,11 @@ def test_tree_invariants_hold_on_corpus(path):
         if node["attachment"] is not None:
             assert "attachment" in node["roles"]
             assert 0 <= node["attachment"] < len(mail.attachments)
-    linked = [n["attachment"] for n in tree if n["attachment"] is not None]
+            linked.append(node["attachment"])
+        for extra in node.get("recovered_attachments", []):
+            assert mail.attachments[extra]["source_part"] == position
+            assert mail.attachments[extra]["recovered"]
+            linked.append(extra)
     assert linked == list(range(len(mail.attachments)))
     mailparser.render_structure(mail)
     # The iterative walk visits the parts exactly as Message.walk() does.

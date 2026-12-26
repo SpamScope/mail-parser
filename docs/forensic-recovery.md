@@ -230,6 +230,40 @@ remain in the MIME part):
   shown as `\uXXXX` escape text. The original octets remain in `mail.message`
   and `mail.message_as_string`.
 
+### UUEncode recovery
+
+The first block supplies the ordinary body or attachment. After its closing
+line, a separate `begin` with an octal mode and a filename starts a candidate.
+Recovery checks the length and alphabet of each data line, up to 45 decoded
+bytes per line, and verifies padding by re-encoding. A zero-length line
+(space or backtick) followed by `end` completes the candidate. Missing or
+ambiguous boundaries on the first block leave the evidence in the source.
+The original MIME part always remains available through `mail.message`.
+
+Each complete additional file appears in `mail.attachments` as a binary
+`application/octet-stream` entry. Its `source_part` points to the original
+MIME part. That part lists the additional attachment positions under
+`recovered_attachments`, even when the primary block supplies body text.
+The primary `attachment` index and decoded `size` describe the MIME leaf.
+A named inline leaf is scanned once. Treat block filenames as untrusted
+and use `write_attachments()` for basename checks and collision handling.
+The mode in the block has no effect on filesystem permissions.
+
+Each affected part has one `payload_encoding_defects` entry. The reason is
+`uuencode-multiple-blocks` for multiple recognized starts or
+`uuencode-framing` for other framing defects. `blocks_found` counts starts
+including the first, even if a block is incomplete. `blocks_recovered`
+counts only additional files. `recovered` is true if at least one such file
+was recovered. Check both counts for partial recovery.
+
+`residual_text` contains an excerpt of the remaining text in source order,
+including unrecognized or rejected blocks. The excerpt is limited to 4,096
+source characters per part before escaping. `truncated` indicates a cut.
+The parser recovers at most 256 additional files and 8 MiB of additional
+decoded bytes across the message. A block over budget stays in the source
+and the part reports `ResourceLimitDefect` with `uuencode-recovery-limit`.
+Later parts can use any remaining budget.
+
 ### Headers are written as stored
 
 `mail.message_as_string` and the flattened text of an attached container
@@ -446,7 +480,9 @@ mapping a content type (for example `multipart/mixed`) or a diagnostic group
 `mime-headers`, `mime-epilogue`, `mime-resources`, `parser-errors`) to lists of textual
 descriptions.
 
-`CharsetDecodeDefect`, `MimeHeaderDefect`, `PayloadEncodingDefect` and the
+UUEncode framing defects also populate `mail.payload_encoding_defects`.
+Other `PayloadEncodingDefect` entries, `CharsetDecodeDefect`,
+`MimeHeaderDefect` and the
 collected standard-library defects have textual entries in `mail.defects`
 without dedicated structured properties. The standard-library categories are
 described in
