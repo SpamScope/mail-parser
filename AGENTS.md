@@ -229,14 +229,21 @@ surrogate that stands for no octet, which only a str input can hold. The origina
 attachment or body) whose str payload cannot encode to ASCII with `surrogateescape` (a non-ASCII
 character, or a surrogate with no octet) is rewritten by the email package to `raw-unicode-escape`
 text, and the hash differs from the one of the same message parsed from bytes;
-`_check_wire_payload()` tests the stored text with that one `encode`, counts rewrites
+`_check_wire_surrogates()` tests the stored text with that one `encode`, counts rewrites
 only on failure and records `PayloadEncodingDefect`
 with the number of code points above U+007F, which `raw-unicode-escape` rewrites together once the
 encode fails (U+0080..U+00FF become one Latin-1 octet, the rest, octet escapes included, become
 `\uXXXX` text), keeping the stdlib value. Never call it for a base64 attachment: `_utf8_payload()`
-reports that one. For uuencode the same check also inspects the decoder input for missing
-markers and non-blank data outside the first block. Report the framing once per part,
-keep the source and never turn a block name into a file path. Header values read from a
+reports that one.
+
+**UUEncode**: `uuencode.UuencodeRecovery` scans each leaf once after the primary body and
+attachment views. Only complete independent additional blocks become files. Keep
+`payload_encoding_defects` reserved and the framing defect visible even after recovery.
+Use the same attachment writer for every file. Never apply the block mode or use a
+block name directly as a path. Keep the per-message file and byte limits, bounded residual
+text and source-part links. See [UUEncode recovery](docs/forensic-recovery.md#uuencode-recovery).
+
+Header values read from a
 message of the caller go through `utils.fetch_header()`, shared by `_build_header_index()` and
 `get_header()`; it falls back to `RECOVERING_POLICY` on any exception of the caller's policy, the
 header registry included (`From: "` raises `IndexError` from the stdlib).
