@@ -100,6 +100,40 @@ _INCOMPLETE_MULTIPART = (
 )
 
 
+def _uuencode_defect(wire):
+    """Check the framing of the first block read by email.message.
+
+    Walk CR/LF-delimited lines without storing a list of them. A
+    filename inside the block is never a MIME attachment name.
+    """
+    lines = (match[0] for match in re.finditer(rb"[^\r\n]+", wire))
+    prefix = False
+    for line in lines:
+        # Python 3.9 and 3.10 also require the filename separator.
+        mode_end = line.find(b" ", 6) if line.startswith(b"begin ") else -1
+        if mode_end > 6:
+            try:
+                int(line[6:mode_end], 8)
+            except ValueError:
+                pass
+            else:
+                break
+        if line.strip(b" \t"):
+            prefix = True
+    else:
+        return "missing uuencode begin"
+
+    issues = ["non-blank data before uuencode begin"] if prefix else []
+    for line in lines:
+        if line.strip(b" \t\f") == b"end":
+            if any(rest.strip(b" \t") for rest in lines):
+                issues.append("non-blank data after uuencode end")
+            break
+    else:
+        issues.append("missing uuencode end")
+    return ", ".join(issues)
+
+
 def _declared_encoding(metadata):
     """Keep the original declaration for the tree and containers."""
     value = metadata.get("content-transfer-encoding", "")
@@ -1322,8 +1356,8 @@ class MailParser:
         Args:
             content_type (str): content type of the part
             part_index (int): position of the part in the MIME tree
-            subject (str): the code points and what is wrong with them
-            shown (str): how the published value shows them
+            subject (str): the encoding problem
+            shown (str): how the parser represents the payload
         """
         self._has_defects = True
         self._record_part_category(part_index, "PayloadEncodingDefect")
@@ -1337,8 +1371,8 @@ class MailParser:
             }
         )
 
-    def _check_wire_surrogates(self, view, content_type, part_index):
-        """Report a text payload the email package rewrites to decode it.
+    def _check_wire_payload(self, view, content_type, part_index):
+        """Check for rewritten text and partial uuencode decoding.
 
         ``get_payload(decode=True)`` encodes a str payload to ASCII with
         ``surrogateescape`` and, when that fails, the whole text with
@@ -1356,8 +1390,8 @@ class MailParser:
         stored text is tested, as ``get_payload(decode=True)`` tests it:
         the declared charset, which ``decode=False`` applies, can make
         surrogates from plain ASCII (``utf-7``).  One ``encode`` is the
-        whole test of a payload that is ASCII and escapes; only a
-        failure scans the text, once.
+        whole text check for ASCII and escapes. For uuencode, also
+        check the framing once, even for named inline text.
 
         Args:
             view (email.message.Message): a part that is not a container
@@ -1368,7 +1402,7 @@ class MailParser:
         if not isinstance(text, str):
             return
         try:
-            text.encode("ascii", "surrogateescape")
+            wire = text.encode("ascii", "surrogateescape")
         except UnicodeEncodeError:
             # Counted without one str per code point: an attacker-sized
             # text of escapes would cost that much memory.
@@ -1393,6 +1427,21 @@ class MailParser:
                 f"{total} non-ASCII code point(s) are not octets of the wire",
                 f"{shown}, as the email package decodes them",
             )
+            wire = None
+
+        if view.transfer_encoding().mechanism in (
+            "x-uuencode",
+            "uuencode",
+            "uue",
+            "x-uue",
+        ):
+            if wire is None:
+                wire = text.encode("raw-unicode-escape")
+            reason = _uuencode_defect(wire)
+            if reason:
+                self._record_payload_defect(
+                    content_type, part_index, reason, "transfer decoder output"
+                )
 
     @staticmethod
     def _embedded_headers(part):
@@ -2155,7 +2204,7 @@ class MailParser:
                     # binary payload), so the extracted file was neither
                     # the attachment nor the bytes on the wire, and its
                     # hash never matched what the recipient received.
-                    self._check_wire_surrogates(view, mail_content_type, i)
+                    self._check_wire_payload(view, mail_content_type, i)
                     octets = view.get_payload(decode=True)
                     record.size = len(octets)
                     payload = base64.b64encode(octets).decode("ascii")
@@ -2197,9 +2246,7 @@ class MailParser:
             if not is_attachment or is_inline_body:
                 log.debug(f"Decoding body text for email part {i!r}")
                 if not is_attachment:
-                    self._check_wire_surrogates(
-                        view, view.get_content_type(), i
-                    )
+                    self._check_wire_payload(view, view.get_content_type(), i)
                 octets = view.get_payload(decode=True)
                 record.size = len(octets or b"")
                 payload = self._decode_body_payload(view, octets, charset, i)
