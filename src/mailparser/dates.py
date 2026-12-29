@@ -136,7 +136,7 @@ def parse_mail_date(raw):
         return DateResult(reasons=("invalid-time",))
     zone = match["zone"].upper()
     if zone[0] in "+-":
-        if len(zone) != 5 or int(zone[-2:]) > 59:
+        if len(zone) != 5 or int(zone[1:3]) > 23 or int(zone[-2:]) > 59:
             return DateResult(reasons=("invalid-zone",))
         if not match["zone_space"]:
             return DateResult(reasons=("invalid-date-syntax",))
