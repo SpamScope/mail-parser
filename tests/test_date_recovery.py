@@ -40,6 +40,8 @@ def _mail(value, extra=""):
         ("Thu, 01 Oct 2026 12:00:00 +0060", "invalid-zone"),
         ("Thu, 01 Oct 2026 12:00:00 -0060", "invalid-zone"),
         ("Thu, 01 Oct 2026 12:00:00 +99999", "invalid-zone"),
+        ("Thu, 01 Oct 2026 12:00:00 +2400", "invalid-zone"),
+        ("Thu, 01 Oct 2026 12:00:00 -9900", "invalid-zone"),
         ("31 Dec 9999 23:59:59 -0330", "date-out-of-range"),
         ("", "invalid-date-syntax"),
         ("unparseable", "invalid-date-syntax"),
