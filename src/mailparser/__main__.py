@@ -28,7 +28,6 @@ from mailparser.utils import (
     print_attachments,
     print_mail_fingerprints,
     safe_print,
-    write_attachments,
 )
 from mailparser.version import __version__
 
@@ -368,7 +367,7 @@ def process_output(args, parser):
 
     if args.store_attachments:
         log.debug("Store attachments on disk")
-        write_attachments(parser.attachments, args.attachments_path)
+        parser.write_attachments(args.attachments_path)
 
 
 def print_structure(parser):

@@ -87,10 +87,8 @@ def test_generated_name_collision(tmp_path):
     raw = _mixed("Content-Type: application/pdf")
     mail = mailparser.parse_from_string(raw.replace("next.txt", "part-2.bin"))
     mail.write_attachments(tmp_path)
-    assert sorted(p.read_bytes() for p in tmp_path.iterdir()) == [
-        b"abc",
-        b"next",
-    ]
+    assert (tmp_path / "part-2.bin").read_bytes() == b"next"
+    assert (tmp_path / "part-2_1.bin").read_bytes() == b"abc"
 
 
 @pytest.mark.parametrize(
@@ -421,3 +419,88 @@ def test_disposition_scan_follows_header_edits(monkeypatch):
     assert mail.attachments[0]["filename"] == "copy.txt"
     assert mail.body == ""
     assert calls == [original, changed]
+
+
+@pytest.mark.parametrize("route", PARSE_ROUTES)
+@pytest.mark.parametrize(
+    "kind", ["message/rfc822", "multipart/mixed", "multipart/html"]
+)
+def test_attached_container_uses_content_id(kind, route, tmp_path):
+    """Keep the 4.x fallback without declaring a MIME filename."""
+    if kind == "message/rfc822":
+        media = kind
+        payload = _HEADERS + "\r\ninner"
+    else:
+        media = kind + "; boundary=q"
+        payload = "--q\r\nContent-Type: text/plain\r\n\r\ninner\r\n--q--"
+    cid = "<file@sender.example>"
+    raw = _mixed(
+        f"Content-Type: {media}\r\nContent-ID: {cid}\r\n"
+        "Content-Disposition: attachment",
+        payload,
+    )
+    mail = parse_route(raw, route, tmp_path / "input.eml")
+    item, other = mail.attachments
+    assert item["filename"] == item["content-id"] == cid
+    assert mail.mime_tree[2]["filename"] is None
+    assert not mail.has_defects
+    assert other["filename"] == "next.txt"
+    mail.write_attachments(tmp_path)
+    assert (tmp_path / utils._disk_filename(cid)).read_bytes() == (
+        item["payload"].encode()
+    )
+
+
+def test_container_content_id_alone_does_not_create_file():
+    """Only choose a fallback once the container qualifies as a file."""
+    raw = _mixed(
+        "Content-Type: message/rfc822\r\nContent-ID: <note@sender.example>",
+        _HEADERS + "\r\ninner",
+    )
+    mail = mailparser.parse_from_string(raw)
+    assert [a["filename"] for a in mail.attachments] == ["next.txt"]
+    assert mail.mime_tree[2]["roles"] == ["container"]
+    assert not mail.has_defects
+
+
+def test_unusable_container_content_id_preserves_file(tmp_path):
+    """Report a missing basename and retain the original Content-ID."""
+    raw = _mixed(
+        "Content-Type: message/rfc822\r\nContent-ID: /\r\n"
+        "Content-Disposition: attachment",
+        _HEADERS + "\r\ninner",
+    )
+    mail = mailparser.parse_from_string(raw)
+    item, other = mail.attachments
+    assert item["content-id"] == "/"
+    assert item["filename"].endswith(".txt")
+    assert mail.has_defects
+    assert "unusable-content-id-filename" in str(mail.defects)
+    assert mail.mime_tree[2]["defects"] == ["MimeHeaderDefect"]
+    assert mail.mime_tree[4]["defects"] == []
+    mail.write_attachments(tmp_path)
+    assert (tmp_path / item["filename"]).read_bytes().endswith(b"inner")
+    assert (tmp_path / other["filename"]).read_bytes() == b"next"
+
+
+def test_declared_name_wins_over_same_content_id(tmp_path):
+    """Keep fallback metadata and reserve the declared filename."""
+    cid = "<note@sender.example>"
+    raw = _mixed(
+        "Content-Type: message/rfc822\r\nContent-Disposition: attachment"
+        f"\r\nContent-ID: {cid}",
+        _HEADERS + "\r\ninner",
+    ).replace("filename=next.txt", f'filename="folder/{cid}"')
+    mail = mailparser.parse_from_string(raw)
+    for _ in range(2):
+        assert [a["filename"] for a in mail.attachments] == [
+            cid,
+            f"folder/{cid}",
+        ]
+        assert mail.mime_tree[2]["filename"] is None
+        assert mail.mime_tree[4]["filename"] == f"folder/{cid}"
+        assert not mail.has_defects
+        mail.write_attachments(tmp_path)
+        assert (tmp_path / utils._disk_filename(cid)).read_bytes() == b"next"
+        assert len(list(tmp_path.iterdir())) == 2
+        mail.parse()

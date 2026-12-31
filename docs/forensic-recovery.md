@@ -198,6 +198,33 @@ the helper when reconstructing the local time.
 
 ## Text, charsets and payloads
 
+### Attachment migration from 4.19.0
+
+The same message can produce different files, body text and JSON after
+upgrading. These changes also affect the CLI.
+
+| Input                                                            | Previous result                                 | New result                                                                 |
+| ---------------------------------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------- |
+| Unnamed binary leaf without Content-ID or disposition            | Decoded into `text_not_managed` and `body`      | Extracted as `part-N.bin`. A spurious charset defect may disappear.        |
+| Other text body subtype such as `text/calendar`                  | Body text                                       | Same body text plus the transfer-decoded bytes in `part-N.txt`             |
+| Unnamed explicit binary attachment without Content-ID            | Random `.txt` name                              | `part-N.bin`                                                               |
+| Named inline multipart or named embedded message                 | Children only                                   | Container file as well as the children                                     |
+| Attached multipart                                               | Concatenated children                           | Complete MIME entity, changing the file bytes and hash                     |
+| Unnamed plain text with unknown disposition or transfer encoding | Body text                                       | File only, retaining the encoded bytes for an unknown encoding             |
+| Duplicate disposition fields                                     | First field used without a duplicate diagnostic | First field controls presentation, with a file view and `MimeHeaderDefect` |
+
+`N` is the zero-based MIME tree index. Follow each node's `attachment`
+index for the current parse. An additional file can shift later attachment
+positions. Include the parser version when comparing results across runs.
+Retain the source email for byte comparisons. A `message/rfc822` file still
+contains just the enclosed message.
+
+Save each message in its own directory. If a generated `part-2.bin` and a
+declared `part-2.bin` collide, the declared file keeps its name and the
+generated file becomes `part-2_1.bin` when that name is free. The parsed
+list still shows both requested names in MIME order. Disk names may also
+change under the platform's filename rules.
+
 ### Inline text
 
 A named `text/plain` or `text/html` part with an explicit

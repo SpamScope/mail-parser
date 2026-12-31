@@ -170,11 +170,6 @@ class TestMain:
                 "mailparser.__main__.print_mail_fingerprints",
                 MagicMock(),
             ),
-            (
-                ["--file", "mail.eml", "--store-attachments"],
-                "mailparser.__main__.write_attachments",
-                MagicMock(),
-            ),
         ],
     )
     def test_process_output(
@@ -190,6 +185,21 @@ class TestMain:
         with patch(patch_process_output) as mock:
             process_output(args, mocked)
             mock.assert_called_once()
+
+    def test_store_attachments(self, parser, tmp_path):
+        """The CLI applies the same name priority as the parser."""
+        args = parser.parse_args(
+            ["-f", "mail.eml", "-sa", "-ap", str(tmp_path)]
+        )
+        mail = mailparser.parse_from_string(
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n"
+            "--b\r\nContent-Type: application/pdf\r\n\r\nfirst\r\n"
+            "--b\r\nContent-Disposition: attachment; filename=part-1.bin"
+            "\r\n\r\nsecond\r\n--b--\r\n"
+        )
+        process_output(args, mail)
+        assert (tmp_path / "part-1.bin").read_bytes() == b"second"
+        assert (tmp_path / "part-1_1.bin").read_bytes() == b"first"
 
     def test_main_success(self, parser, tmp_path):
         """Test main function with successful execution"""

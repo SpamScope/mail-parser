@@ -870,6 +870,7 @@ class MailParser:
 
         self._date_result = DateResult()
         self._attachments = []
+        self._fallback_attachments = []
         self._text_plain = []
         self._text_html = []
         self._text_not_managed = []
@@ -1798,6 +1799,7 @@ class MailParser:
         for i, (p, inside_attachment) in enumerate(parts):
             outputs = (
                 self._attachments,
+                self._fallback_attachments,
                 self._text_plain,
                 self._text_html,
                 self._text_not_managed,
@@ -2235,6 +2237,37 @@ class MailParser:
                 metadata_defects.extend(
                     f"sub-part {number}: {detail}" for detail in details
                 )
+        container = p.is_multipart()
+        encoding = view.transfer_encoding()
+        # RFC 2045 section 6.4: an unknown mechanism is opaque.
+        opaque = (
+            not encoding.error and encoding.mechanism not in _KNOWN_ENCODINGS
+        )
+        content_id = ported_string(metadata.get("content-id"))
+        # A Content-ID may name an attached container, but does not
+        # by itself turn the container into an attachment.
+        if container or metadata.get_content_subtype() not in (
+            "html",
+            "plain",
+        ):
+            fallback_id = content_id
+        else:
+            fallback_id = ""
+        is_file, is_body = _part_roles(
+            metadata,
+            named=bool(filename or (not container and fallback_id)),
+            container=container,
+            inside_attachment=inside_attachment,
+            opaque=opaque,
+        )
+        if is_file and not filename and fallback_id:
+            try:
+                _safe_attachment_filename(fallback_id)
+            except ValueError:
+                metadata_defects.append(
+                    f"unusable-content-id-filename: raw={fallback_id!r}"
+                )
+                fallback_id = ""
         if metadata_defects:
             self._has_defects = True
             self._record_part_category(i, "MimeHeaderDefect")
@@ -2246,31 +2279,14 @@ class MailParser:
                     ]
                 }
             )
-        container = p.is_multipart()
-        encoding = view.transfer_encoding()
-        # RFC 2045 section 6.4: an unknown mechanism is opaque.
-        opaque = (
-            not encoding.error and encoding.mechanism not in _KNOWN_ENCODINGS
-        )
-        content_id = ported_string(metadata.get("content-id"))
-        if not container and metadata.get_content_subtype() not in (
-            "html",
-            "plain",
-        ):
-            filename = filename or content_id
-        is_file, is_body = _part_roles(
-            metadata,
-            named=bool(filename),
-            container=container,
-            inside_attachment=inside_attachment,
-            opaque=opaque,
-        )
         if is_file or is_body:
             octets = None
             if is_file:
-                filename = filename or _fallback_filename(
-                    i, metadata, opaque, container
-                )
+                needs_name = not filename
+                if needs_name:
+                    filename = fallback_id or _fallback_filename(
+                        i, metadata, opaque, container
+                    )
                 record.roles += ("attachment",)
                 log.debug(f"Email part {i!r} is an attachment")
                 log.debug(f"Filename {filename!r} part {i!r}")
@@ -2345,6 +2361,8 @@ class MailParser:
                         transfer_encoding=transfer_encoding,
                     )
                 )
+                if needs_name:
+                    self._fallback_attachments.append(self._attachments[-1])
 
             if is_body:
                 log.debug(f"Decoding body text for email part {i!r}")
@@ -2492,13 +2510,29 @@ class MailParser:
         """
         return self._public_ip(self._sender_ip_candidates(received_header))
 
-    def write_attachments(self, base_path):
-        """This method writes the attachments of mail on disk
+    def _attachments_for_disk(self):
+        """Offer declared names first without reordering public views."""
+        if not self._fallback_attachments:
+            yield from self.attachments
+            return
+        # Compare by identity. The two files may have equal metadata
+        # and payloads, and callers can reorder the public list.
+        fallbacks = {id(item) for item in self._fallback_attachments}
+        for fallback in (False, True):
+            for item in self.attachments:
+                if (id(item) in fallbacks) == fallback:
+                    yield item
 
-        Arguments:
-            base_path {str} -- Base path where write the attachments
+    def write_attachments(self, base_path):
+        """Save files in one batch, giving declared names priority.
+
+        Args:
+            base_path: destination directory.
+
+        Raises:
+            MailParserPathError: if a file escapes the destination.
         """
-        write_attachments(attachments=self.attachments, base_path=base_path)
+        write_attachments(self._attachments_for_disk(), base_path)
 
     def __getattr__(self, name):
         """
