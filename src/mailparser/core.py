@@ -94,6 +94,16 @@ _SURROGATES = re.compile("[\ud800-\udfff]")
 _BARE_BREAK = re.compile(r"\r\n(?![ \t])|\r(?![\n \t])|\n(?![ \t])")
 _EPILOGUE_CHARACTER_LIMIT = 8 * 1024**2
 _EPILOGUE_PART_LIMIT = 4096
+_UU_ENCODINGS = ("x-uuencode", "uuencode", "uue", "x-uue")
+_KNOWN_ENCODINGS = (
+    "",
+    "7bit",
+    "8bit",
+    "binary",
+    "quoted-printable",
+    "base64",
+    *_UU_ENCODINGS,
+)
 _INCOMPLETE_MULTIPART = (
     errors.NoBoundaryInMultipartDefect,
     errors.StartBoundaryNotFoundDefect,
@@ -134,6 +144,28 @@ def _declared_encoding(metadata):
     """Keep the original declaration for the tree and containers."""
     value = metadata.get("content-transfer-encoding", "")
     return ported_string(value).strip().lower()
+
+
+def _attachment_name(index, metadata, filename, content_id, opaque, container):
+    """Select a file view without changing the declared MIME metadata."""
+    if filename:
+        return filename
+    if not container:
+        subtype = metadata.get_content_subtype()
+        if content_id and subtype not in ("html", "plain"):
+            return content_id
+        if subtype == "rtf":
+            return f"{random_string()}.rtf"
+        # An incomplete multipart retains its diagnostic and body view.
+        maintype = metadata.get_content_maintype()
+        if opaque or maintype not in ("text", "multipart"):
+            return f"part-{index}.bin"
+    # RFC 2183 section 2.8 treats unknown dispositions as attachments.
+    # Preserve a file view for conflicting declarations as well.
+    disposition = metadata.get_content_disposition()
+    if disposition not in (None, "inline") or metadata.ambiguous_disposition:
+        return f"{random_string()}.txt"
+    return None
 
 
 def _blocks_inline(view):
@@ -2185,45 +2217,26 @@ class MailParser:
                     ]
                 }
             )
-        if (
-            not p.is_multipart()
-            or ported_string(metadata.get_content_disposition()).lower()
-            == "attachment"
-        ):
-            log.debug(f"Charset {charset!r} part {i!r}")
-            content_disposition = ported_string(
-                metadata.get_content_disposition()
-            ).lower()
-            log.debug(
-                f"content-disposition {content_disposition!r} part {i!r}"
-            )
-            content_id = ported_string(metadata.get("content-id"))
-            log.debug(f"content-id {content_id!r} part {i!r}")
-            content_subtype = ported_string(metadata.get_content_subtype())
-            log.debug(f"content subtype {content_subtype!r} part {i!r}")
+        container = p.is_multipart()
+        encoding = view.transfer_encoding()
+        # RFC 2045 section 6.4: an unknown mechanism is opaque.
+        opaque = (
+            not encoding.error and encoding.mechanism not in _KNOWN_ENCODINGS
+        )
+        content_id = ported_string(metadata.get("content-id"))
+        filename = _attachment_name(
+            i, metadata, filename, content_id, opaque, container
+        )
+        if not container or filename:
             is_inline_body = (
                 not inside_attachment
-                and not p.is_multipart()
-                and content_disposition == "inline"
+                and not container
+                and not opaque
+                and metadata.get_content_disposition() == "inline"
                 and view.get_content_type() in ("text/plain", "text/html")
             )
 
-            is_attachment = False
             if filename:
-                is_attachment = True
-            else:
-                if content_id and content_subtype not in ("html", "plain"):
-                    is_attachment = True
-                    filename = content_id
-                elif content_subtype == "rtf":
-                    is_attachment = True
-                    filename = f"{random_string()}.rtf"
-                elif content_disposition == "attachment":
-                    is_attachment = True
-                    filename = f"{random_string()}.txt"
-
-            # this is an attachment
-            if is_attachment:
                 record.roles += ("attachment",)
                 log.debug(f"Email part {i!r} is an attachment")
                 log.debug(f"Filename {filename!r} part {i!r}")
@@ -2232,7 +2245,7 @@ class MailParser:
                 log.debug(
                     f"Mail content type {mail_content_type!r} part {i!r}"
                 )
-                transfer_encoding = view.transfer_encoding().mechanism
+                transfer_encoding = encoding.mechanism
                 log.debug(
                     f"Transfer encoding {transfer_encoding!r} part {i!r}"
                 )
@@ -2243,7 +2256,7 @@ class MailParser:
                     f"content-disposition {content_disposition!r} part {i!r}"
                 )
 
-                if p.is_multipart():
+                if container:
                     transfer_encoding = _declared_encoding(metadata)
                     try:
                         budget.check(p)
@@ -2308,9 +2321,9 @@ class MailParser:
                 )
 
             # Named inline text has both a body and an attachment view.
-            if not is_attachment or is_inline_body:
+            if not filename or is_inline_body:
                 log.debug(f"Decoding body text for email part {i!r}")
-                if not is_attachment:
+                if not filename:
                     self._check_wire_surrogates(
                         view, view.get_content_type(), i
                     )
@@ -2329,12 +2342,7 @@ class MailParser:
                         log.warning(f"Email content {subtype!r} not handled")
                         self._text_not_managed.append(payload)
 
-            if not p.is_multipart() and view.transfer_encoding().mechanism in (
-                "x-uuencode",
-                "uuencode",
-                "uue",
-                "x-uue",
-            ):
+            if not container and encoding.mechanism in _UU_ENCODINGS:
                 self._recover_uuencode(view, i, record.attachment)
 
     @_unexpected_errors_guarded

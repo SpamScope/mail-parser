@@ -552,12 +552,24 @@ Y29udGVudA==
         self.assertIsInstance(mail.text_html_json, str)
         self.assertEqual(len(mail.text_html), 1)
 
-    def test_text_not_managed(self):
+    def test_unnamed_inline_image(self):
+        """Keep the original image payload separate from text."""
         mail = mailparser.parse_from_file(mail_test_14)
+        self.assertEqual(mail.text_not_managed, [])
+        self.assertNotIn("PNG here", mail.body)
+        (item,) = mail.attachments
+        self.assertEqual(item["mail_content_type"], "image/png")
+        self.assertEqual(item["content-disposition"], "inline")
+        self.assertEqual(base64.b64decode(item["payload"]), b"PNG here")
+
+    def test_text_not_managed(self):
+        mail = mailparser.parse_from_string(
+            "Content-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR"
+        )
         self.assertIsInstance(mail.text_not_managed, list)
         self.assertIsInstance(mail.text_not_managed_json, str)
         self.assertEqual(len(mail.text_not_managed), 1)
-        self.assertEqual("PNG here", mail.text_not_managed[0])
+        self.assertEqual("BEGIN:VCALENDAR", mail.text_not_managed[0])
 
     def test_get_mail_keys(self):
         mail = mailparser.parse_from_file(mail_test_11)

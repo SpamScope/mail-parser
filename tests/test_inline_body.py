@@ -80,14 +80,14 @@ def test_named_inline_text_and_attachment(media_type, name_source):
     [
         (None, True, False),
         (b"inline", True, False),
-        (b"x-custom", True, False),
+        (b"x-custom", False, True),
         (b"attachment", False, True),
         (b'attachment; filename="note.txt"', False, True),
         (b'x-custom; filename="note.txt"', False, True),
     ],
 )
 def test_existing_disposition_controls(disposition, has_body, has_attachment):
-    """The enhancement leaves existing unnamed and non-inline behavior."""
+    """Unknown dispositions follow RFC 2183 section 2.8."""
     parsed = mailparser.parse_from_bytes(
         _HEADERS + _entity(b"text/plain", disposition, b"hello")
     )

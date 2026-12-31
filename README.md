@@ -246,11 +246,26 @@ the offset is unknown (including `-0000`) or the first Date cannot be selected.
 
 ### Attachments
 
+`mail.attachments` lists files available for forensic extraction. It includes
+named parts (even inline resources and named containers), explicit attachments,
+and parts with an unrecognized disposition. An unnamed non-text leaf such as
+`application/octet-stream` is a file even without a disposition or Content-ID.
+Its bytes stay out of `body` and `text_not_managed`, regardless of charset.
+An unknown transfer encoding also makes a leaf opaque. The parser keeps the
+encoded bytes in the file and the original declaration in the MIME tree.
+
+When no filename, usable Content-ID or RTF name is available for an opaque
+leaf, `part-N.bin` uses its zero-based MIME tree index. The tree keeps the
+declared filename (`None` if absent) and links to the file by `attachment`.
+Use a separate output directory per message because names can repeat across
+messages. An incomplete multipart retains its diagnostic and fallback body.
+A named inline plain-text or HTML part can have both body and attachment roles.
+
 Each entry of `mail.attachments` is a dict:
 
 | Key                         | Content                                                                                                                                                                                                                                            |
 | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `filename`                  | The decoded name as the sender wrote it. **Untrusted**: never use it to build a filesystem path.                                                                                                                                                   |
+| `filename`                  | The decoded name or a fallback name. **Untrusted**: never use it to build a filesystem path.                                                                                                                                                       |
 | `safe_filename`             | The name reduced to a basename that fits the filesystem limit, or `None` when no usable basename exists.                                                                                                                                           |
 | `payload`                   | For a file: base64 of the bytes the recipient received, whatever encoding it was sent with. For an attached container (`message/rfc822`, `multipart/*`): the flattened message text, or its base64 when that text holds octets that are not UTF-8. |
 | `binary`                    | `True` for a file (kept as bytes, text files included); `False` for an attached container published as text.                                                                                                                                       |
@@ -259,7 +274,9 @@ Each entry of `mail.attachments` is a dict:
 | `content-disposition`       | `attachment`, `inline`, or the declared value.                                                                                                                                                                                                     |
 | `content-id`, `charset`     | The declared `Content-ID` and charset.                                                                                                                                                                                                             |
 
-Comments between MIME tokens preserve the meaning of `Content-Type`. The MIME tree shows
+Comments between MIME tokens preserve the meaning of `Content-Type` and
+`Content-Disposition`. Repeated dispositions produce a `MimeHeaderDefect`.
+The first determines presentation and a file view preserves the payload. The MIME tree shows
 the effective type alongside the original declaration. See
 [media types](docs/forensic-recovery.md#media-types) for incomplete containers and diagnostics.
 
