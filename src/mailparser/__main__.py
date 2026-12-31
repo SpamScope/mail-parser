@@ -28,7 +28,6 @@ from mailparser.utils import (
     print_attachments,
     print_mail_fingerprints,
     safe_print,
-    write_attachments,
 )
 from mailparser.version import __version__
 
@@ -227,14 +226,19 @@ def main():
     Main function.
     """
     args = get_args().parse_args()
-    log = custom_log(level=args.log_level, name="mailparser")
-
+    previous_level = log.level
+    handler = logging.StreamHandler(sys.stderr)
     try:
+        custom_log(level=args.log_level, name=log.name, handler=handler)
         parser = get_parser(args)
         process_output(args, parser)
     except Exception as e:
         log.exception(f"An error occurred: {e}")
         sys.exit(1)
+    finally:
+        log.removeHandler(handler)
+        handler.close()
+        log.setLevel(previous_level)
 
 
 def get_parser(args):
@@ -363,7 +367,7 @@ def process_output(args, parser):
 
     if args.store_attachments:
         log.debug("Store attachments on disk")
-        write_attachments(parser.attachments, args.attachments_path)
+        parser.write_attachments(args.attachments_path)
 
 
 def print_structure(parser):

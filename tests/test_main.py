@@ -170,11 +170,6 @@ class TestMain:
                 "mailparser.__main__.print_mail_fingerprints",
                 MagicMock(),
             ),
-            (
-                ["--file", "mail.eml", "--store-attachments"],
-                "mailparser.__main__.write_attachments",
-                MagicMock(),
-            ),
         ],
     )
     def test_process_output(
@@ -191,9 +186,27 @@ class TestMain:
             process_output(args, mocked)
             mock.assert_called_once()
 
+    def test_store_attachments(self, parser, tmp_path):
+        """The CLI applies the same name priority as the parser."""
+        args = parser.parse_args(
+            ["-f", "mail.eml", "-sa", "-ap", str(tmp_path)]
+        )
+        mail = mailparser.parse_from_string(
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n"
+            "--b\r\nContent-Type: application/pdf\r\n\r\nfirst\r\n"
+            "--b\r\nContent-Disposition: attachment; filename=part-1.bin"
+            "\r\n\r\nsecond\r\n--b--\r\n"
+        )
+        process_output(args, mail)
+        assert (tmp_path / "part-1.bin").read_bytes() == b"second"
+        assert (tmp_path / "part-1_1.bin").read_bytes() == b"first"
+
     def test_main_success(self, parser, tmp_path):
         """Test main function with successful execution"""
         import mailparser.__main__ as main_module
+
+        logger = main_module.log
+        before = logger.level, list(logger.handlers)
 
         # Create a test mail file
         test_mail = tmp_path / "test.eml"
@@ -207,15 +220,20 @@ class TestMain:
                 main_module.main()
                 # Verify that safe_print was called (output was produced)
                 assert mock_print.called
+        assert (logger.level, logger.handlers) == before
 
     def test_main_with_exception(self):
         """Test main function when an exception occurs"""
         import mailparser.__main__ as main_module
 
+        logger = main_module.log
+        before = logger.level, list(logger.handlers)
+
         with patch("sys.argv", ["mail-parser", "--file", "nonexistent.eml"]):
             with pytest.raises(SystemExit) as exc_info:
                 main_module.main()
             assert exc_info.value.code == 1
+        assert (logger.level, logger.handlers) == before
 
     def test_get_parser_with_file(self, parser, tmp_path):
         """Test get_parser with file input"""

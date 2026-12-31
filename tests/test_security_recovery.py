@@ -316,7 +316,7 @@ def test_container_budget_recovers_leaf_and_neighbors(
 
 
 def test_shallow_container_and_child_are_both_complete():
-    """An ordinary attachment retains the existing serialized format."""
+    """Each attached multipart includes its own headers and delimiters."""
     parsed = mailparser.parse_from_string(_nested(2))
     assert not parsed.has_defects
     assert parsed.resource_limit_defects == []
@@ -328,8 +328,7 @@ def test_shallow_container_and_child_are_both_complete():
     assert parsed.message is not None
     for part, attachment in zip(parsed.message.walk(), parsed.attachments):
         if part.is_multipart():
-            expected = "".join(as_string_safe(c) for c in part.get_payload())
-            assert attachment["payload"] == expected
+            assert attachment["payload"] == as_string_safe(part)
 
 
 @pytest.mark.parametrize("binary", [False, True])

@@ -320,7 +320,7 @@ def get_addresses(
     return parsed or [("", "")]
 
 
-def custom_log(level="WARNING", name=None):  # pragma: no cover
+def custom_log(level="WARNING", name=None, *, handler=None):
     """
     This function returns a custom logger that writes to standard error,
     so that standard output holds only what the caller asked to print.
@@ -328,6 +328,7 @@ def custom_log(level="WARNING", name=None):  # pragma: no cover
     :type level: str
     :param name: logger name
     :type name: str
+    :param handler: optional caller-owned handler, defaults to stderr
     :return: logger
     """
     if name:
@@ -335,7 +336,8 @@ def custom_log(level="WARNING", name=None):  # pragma: no cover
     else:
         log = logging.getLogger()
     log.setLevel(level)
-    ch = logging.StreamHandler(sys.stderr)
+    if handler is None:
+        handler = logging.StreamHandler(sys.stderr)
     formatter = logging.Formatter(
         "%(asctime)s | "
         "%(name)s | "
@@ -345,8 +347,8 @@ def custom_log(level="WARNING", name=None):  # pragma: no cover
         "%(levelname)s | "
         "%(message)s"
     )
-    ch.setFormatter(formatter)
-    log.addHandler(ch)
+    handler.setFormatter(formatter)
+    log.addHandler(handler)
     return log
 
 
@@ -949,7 +951,7 @@ class _MediaType(NamedTuple):
     error: str | None
 
 
-def _type_comments(value):
+def _parameter_comments(value):
     """Remove only structural comments, preserving token boundaries.
 
     Comments can contain quotes and semicolons. Quoted parameters
@@ -1012,7 +1014,7 @@ def _type_comments(value):
 
 def _media_type(value: str) -> _MediaType:
     """Read two complete tokens, with RFC 2045 section 5.2 fallback."""
-    source, error = _type_comments(value)
+    source, error = _parameter_comments(value)
     name, slash, subtype = source.partition(";")[0].partition("/")
     name = name.strip(_FWS)
     subtype = subtype.strip(_FWS)
@@ -1035,6 +1037,24 @@ def _media_type(value: str) -> _MediaType:
     else:
         effective = f"{name}/{subtype}".lower()
     return _MediaType(value, effective, source, error)
+
+
+class _Disposition(NamedTuple):
+    """Keep the original disposition, token and parameter source together."""
+
+    declared: str
+    token: str
+    parameter_source: str
+    error: str | None
+
+
+def _disposition(value: str) -> _Disposition:
+    """Parse one disposition without joining tokens across comments."""
+    source, error = _parameter_comments(value)
+    token = source.partition(";")[0].strip(_FWS)
+    if not _MIME_TOKEN.fullmatch(token):
+        error = error or "invalid token"
+    return _Disposition(value, token.lower(), source, error)
 
 
 class _TransferEncoding(NamedTuple):
@@ -1268,6 +1288,9 @@ class RecoveringMessage(Message):
     the message.
     """
 
+    # Set only on the short-lived metadata view, never on the source.
+    ambiguous_disposition = False
+
     @classmethod
     def reading(cls, part):
         """Return a message of this class that reads like a part.
@@ -1377,6 +1400,22 @@ class RecoveringMessage(Message):
             return self.get_default_type()
         return self._current_type(stored_text(value)).effective
 
+    _disposition_cache: _Disposition | None = None
+
+    def _current_disposition(self, value):
+        """Share the first field's scan until its text changes."""
+        cached = self._disposition_cache
+        if cached is None or cached.declared != value:
+            cached = self._disposition_cache = _disposition(value)
+        return cached
+
+    def get_content_disposition(self):
+        """Return the first disposition token without MIME comments."""
+        value = self.get("content-disposition")
+        if value is None:
+            return None
+        return self._current_disposition(stored_text(value)).token
+
     def _get_params_preserve(self, failobj, header):
         # Not public, but the one method every parameter accessor of
         # Message reads through, on every supported Python.
@@ -1387,6 +1426,8 @@ class RecoveringMessage(Message):
         source = stored_text(value)
         if header.lower() == "content-type":
             source = self._current_type(source).parameter_source
+        elif header.lower() == "content-disposition":
+            source = self._current_disposition(source).parameter_source
         return list(_read_params(source)[0])
 
     def get_boundary(self, failobj=None):
@@ -1564,6 +1605,8 @@ class RecoveringMessage(Message):
     def _ascii_payload(self):
         """Read wire text without applying a sender-supplied charset."""
         text = self._payload  # type: ignore[attr-defined]
+        if text is None:
+            return ""
         if text.isascii():
             return text
         try:
@@ -1596,6 +1639,10 @@ class RecoveringMessage(Message):
         Returns:
             The payload, as ``Message.get_payload()`` returns it.
         """
+        # A caller-built leaf can lack a payload. Only that case
+        # denotes an empty file before transfer decoding.
+        if decode and i is None and self._payload is None:  # type: ignore[attr-defined]
+            return b""
         if not decode and i is None and self._ill_formed_charset():
             return self._ascii_payload()
         try:
@@ -1809,7 +1856,7 @@ def _without_trailing_space(octets, charset):
     return octets.rstrip()
 
 
-def mime_header_view(part: Message) -> tuple[Message, list[str]]:
+def mime_header_view(part: Message) -> tuple[RecoveringMessage, list[str]]:
     """Return a UTF-8 MIME metadata view without changing the raw part.
 
     Args:
@@ -1820,8 +1867,8 @@ def mime_header_view(part: Message) -> tuple[Message, list[str]]:
         metadata, including each header occurrence and its raw octets.
         Invalid bytes appear as replacement characters in the display
         view; exact evidence remains in the descriptions and original.
-        Invalid or repeated types and transfer encodings and malformed
-        parameter continuations are described with the header value.
+        Invalid or repeated types, dispositions, transfer encodings
+        and malformed continuations include the header value.
     """
     view = RecoveringMessage()
     view.set_default_type(part.get_default_type())
@@ -1869,6 +1916,21 @@ def mime_header_view(part: Message) -> tuple[Message, list[str]]:
                 reasons.append("empty-subtype")
             if media.error:
                 reasons.append(f"invalid-media-type: {media.error}")
+        elif header == "content-disposition":
+            if occurrence:
+                view.ambiguous_disposition = True
+                reasons.append("duplicate-content-disposition")
+                disposition = _disposition(value)
+            else:
+                reader = part if isinstance(part, RecoveringMessage) else view
+                disposition = reader._current_disposition(value)
+                view._disposition_cache = disposition
+            source = disposition.parameter_source
+            if disposition.error:
+                view.ambiguous_disposition = True
+                reasons.append(
+                    f"invalid-content-disposition: {disposition.error}"
+                )
         elif header == _CTE:
             if occurrence:
                 reasons.append("duplicate-transfer-encoding")

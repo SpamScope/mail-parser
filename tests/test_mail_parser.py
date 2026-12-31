@@ -552,12 +552,24 @@ Y29udGVudA==
         self.assertIsInstance(mail.text_html_json, str)
         self.assertEqual(len(mail.text_html), 1)
 
-    def test_text_not_managed(self):
+    def test_unnamed_inline_image(self):
+        """Keep the original image payload separate from text."""
         mail = mailparser.parse_from_file(mail_test_14)
+        self.assertEqual(mail.text_not_managed, [])
+        self.assertNotIn("PNG here", mail.body)
+        (item,) = mail.attachments
+        self.assertEqual(item["mail_content_type"], "image/png")
+        self.assertEqual(item["content-disposition"], "inline")
+        self.assertEqual(base64.b64decode(item["payload"]), b"PNG here")
+
+    def test_text_not_managed(self):
+        mail = mailparser.parse_from_string(
+            "Content-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR"
+        )
         self.assertIsInstance(mail.text_not_managed, list)
         self.assertIsInstance(mail.text_not_managed_json, str)
         self.assertEqual(len(mail.text_not_managed), 1)
-        self.assertEqual("PNG here", mail.text_not_managed[0])
+        self.assertEqual("BEGIN:VCALENDAR", mail.text_not_managed[0])
 
     def test_get_mail_keys(self):
         mail = mailparser.parse_from_file(mail_test_11)
@@ -2881,7 +2893,9 @@ def test_parse_keeps_an_attachment_with_a_lone_surrogate_header():
     assert attachment["mail_content_type"] == "multipart/mixed"
     # The surrogate is shown as an escape: the payload encodes as UTF-8.
     assert attachment["payload"] == (
-        "Content-Type: text/plain\nX-H: \\ud800\nX-B: kept\n\ninner"
+        'Content-Type: multipart/mixed; boundary="I"\n'
+        'Content-Disposition: attachment; filename="a.bin"\n\n--I\n'
+        "Content-Type: text/plain\nX-H: \\ud800\nX-B: kept\n\ninner\n--I--\n"
     )
     assert "PayloadEncodingDefect" in mail.defects_categories
     assert mail.text_plain == ["body", "inner"]
@@ -2984,7 +2998,12 @@ def test_header_the_generator_refuses_is_written_as_it_was_parsed(attached):
 
     assert written in mail.message_as_string
     payloads = [attachment["payload"] for attachment in mail.attachments]
-    assert payloads == ([written] if attached else [])
+    entity = (
+        'Content-Type: multipart/mixed; boundary="B"\n'
+        'Content-Disposition: attachment; filename="c.eml"\n\n'
+        f"--B\n{written}\n--B--\n"
+    )
+    assert payloads == ([entity] if attached else [])
 
 
 @pytest.mark.skipif(
@@ -3221,8 +3240,10 @@ def test_parse_keeps_an_empty_boundary_below_an_attached_container():
     ]
     payloads = [attachment["payload"] for attachment in mail.attachments]
     assert payloads == [
+        'Content-Type: multipart/mixed; boundary="T"\n'
+        "Content-Disposition: attachment\n\n--T\n"
         "Content-Type: multipart/mixed; boundary*=utf-8''\n\n"
-        "--\nContent-Type: text/plain\n\ninside\n----\n"
+        "--\nContent-Type: text/plain\n\ninside\n----\n\n--T--\n"
     ]
     again = mailparser.parse_from_string(raw)
     assert [
@@ -4295,11 +4316,13 @@ def test_from_file_msg_serialization_failure_leaves_no_temp_file(
 
 @pytest.mark.parametrize("subtype", [b"r", b"t", b"f", b"rt", b"tf"])
 def test_rtf_substrings_remain_body_text(subtype):
-    """Keep unknown text subtypes in the body without inventing a file."""
+    """A partial RTF match gets the generic text file and body views."""
     mail = mailparser.parse_from_bytes(
         b"Content-Type: text/" + subtype + b"; charset=utf-8\r\n\r\nhello\r\n"
     )
-    assert mail.attachments == []
+    (item,) = mail.attachments
+    assert item["filename"] == "part-0.txt"
+    assert base64.b64decode(item["payload"]) == b"hello\r\n"
     assert mail.body == "hello\r\n"
     assert not mail.has_defects
 
@@ -4314,7 +4337,9 @@ def test_empty_subtype_preserves_body_and_adjacent_attachments():
         b"Content-Disposition: attachment\r\n\r\nfile\r\n--b--\r\n"
     )
     assert mail.body == "hello"
-    rtf, explicit = mail.attachments
+    recovered, rtf, explicit = mail.attachments
+    assert recovered["filename"] == "part-1.txt"
+    assert base64.b64decode(recovered["payload"]) == b"hello"
     assert rtf["filename"].endswith(".rtf")
     assert explicit["filename"].endswith(".txt")
     assert mail.has_defects

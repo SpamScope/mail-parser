@@ -240,7 +240,7 @@ def test_attached_container_hash_matches_written_file(value, tmp_path):
     mail = mailparser.parse_from_string(raw)
     mail.write_attachments(tmp_path)
     data = (tmp_path / "sample.mim").read_bytes()
-    assert data == b"Content-Type: text/plain\n\nOK"
+    assert data == raw.replace("\r\n", "\n").encode("ascii")
     (attachment,) = mail.attachments
     assert not attachment["binary"]
     assert attachment["content_transfer_encoding"] == value

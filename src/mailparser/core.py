@@ -94,6 +94,16 @@ _SURROGATES = re.compile("[\ud800-\udfff]")
 _BARE_BREAK = re.compile(r"\r\n(?![ \t])|\r(?![\n \t])|\n(?![ \t])")
 _EPILOGUE_CHARACTER_LIMIT = 8 * 1024**2
 _EPILOGUE_PART_LIMIT = 4096
+_UU_ENCODINGS = ("x-uuencode", "uuencode", "uue", "x-uue")
+_KNOWN_ENCODINGS = (
+    "",
+    "7bit",
+    "8bit",
+    "binary",
+    "quoted-printable",
+    "base64",
+    *_UU_ENCODINGS,
+)
 _INCOMPLETE_MULTIPART = (
     errors.NoBoundaryInMultipartDefect,
     errors.StartBoundaryNotFoundDefect,
@@ -134,6 +144,57 @@ def _declared_encoding(metadata):
     """Keep the original declaration for the tree and containers."""
     value = metadata.get("content-transfer-encoding", "")
     return ported_string(value).strip().lower()
+
+
+def _part_roles(metadata, *, named, container, inside_attachment, opaque):
+    """Return file and body membership before generating a filename."""
+    disposition = metadata.get_content_disposition()
+    explicit = disposition not in (None, "inline")
+    ambiguous = metadata.ambiguous_disposition
+    if container:
+        return named or explicit or ambiguous, False
+    # RFC 2183 section 2.8 treats unknown dispositions as attachments.
+    if explicit or opaque:
+        return True, False
+    primary = metadata.get_content_type() in ("text/plain", "text/html")
+    if named or metadata.get_content_subtype() == "rtf":
+        inline = disposition == "inline" and not inside_attachment
+        return True, inline and primary
+    maintype = metadata.get_content_maintype()
+    if maintype == "multipart":
+        # An incomplete multipart retains its diagnostic and body view.
+        return ambiguous, True
+    if maintype != "text":
+        return True, False
+    # A conflicting field adds a file view without changing the first
+    # field's presentation, including other text subtypes.
+    return ambiguous or not primary, True
+
+
+def _fallback_filename(index, metadata, opaque, container):
+    """Choose a safe fallback independently of the part's body role."""
+    if container:
+        return f"{random_string()}.txt"
+    if metadata.get_content_subtype() == "rtf":
+        return f"{random_string()}.rtf"
+    if opaque or metadata.get_content_maintype() not in ("text", "multipart"):
+        return f"part-{index}.bin"
+    if metadata.get_content_disposition() not in (None, "inline"):
+        return f"{random_string()}.txt"
+    return f"part-{index}.txt"
+
+
+def _container_payload(part, view, budget):
+    """Keep a whole multipart entity or the enclosed message content."""
+    budget.check(part)
+    if view.get_content_maintype() == "multipart":
+        return as_string_safe(part, budget=budget)
+    chunks = [
+        as_string_safe(child, budget=budget)
+        for child in part.get_payload(decode=False)
+    ]
+    budget.spend(characters=sum(len(chunk) for chunk in chunks))
+    return "".join(chunks)
 
 
 def _blocks_inline(view):
@@ -809,6 +870,7 @@ class MailParser:
 
         self._date_result = DateResult()
         self._attachments = []
+        self._fallback_attachments = []
         self._text_plain = []
         self._text_html = []
         self._text_not_managed = []
@@ -1737,6 +1799,7 @@ class MailParser:
         for i, (p, inside_attachment) in enumerate(parts):
             outputs = (
                 self._attachments,
+                self._fallback_attachments,
                 self._text_plain,
                 self._text_html,
                 self._text_not_managed,
@@ -2174,6 +2237,37 @@ class MailParser:
                 metadata_defects.extend(
                     f"sub-part {number}: {detail}" for detail in details
                 )
+        container = p.is_multipart()
+        encoding = view.transfer_encoding()
+        # RFC 2045 section 6.4: an unknown mechanism is opaque.
+        opaque = (
+            not encoding.error and encoding.mechanism not in _KNOWN_ENCODINGS
+        )
+        content_id = ported_string(metadata.get("content-id"))
+        # A Content-ID may name an attached container, but does not
+        # by itself turn the container into an attachment.
+        if container or metadata.get_content_subtype() not in (
+            "html",
+            "plain",
+        ):
+            fallback_id = content_id
+        else:
+            fallback_id = ""
+        is_file, is_body = _part_roles(
+            metadata,
+            named=bool(filename or (not container and fallback_id)),
+            container=container,
+            inside_attachment=inside_attachment,
+            opaque=opaque,
+        )
+        if is_file and not filename and fallback_id:
+            try:
+                _safe_attachment_filename(fallback_id)
+            except ValueError:
+                metadata_defects.append(
+                    f"unusable-content-id-filename: raw={fallback_id!r}"
+                )
+                fallback_id = ""
         if metadata_defects:
             self._has_defects = True
             self._record_part_category(i, "MimeHeaderDefect")
@@ -2185,45 +2279,14 @@ class MailParser:
                     ]
                 }
             )
-        if (
-            not p.is_multipart()
-            or ported_string(metadata.get_content_disposition()).lower()
-            == "attachment"
-        ):
-            log.debug(f"Charset {charset!r} part {i!r}")
-            content_disposition = ported_string(
-                metadata.get_content_disposition()
-            ).lower()
-            log.debug(
-                f"content-disposition {content_disposition!r} part {i!r}"
-            )
-            content_id = ported_string(metadata.get("content-id"))
-            log.debug(f"content-id {content_id!r} part {i!r}")
-            content_subtype = ported_string(metadata.get_content_subtype())
-            log.debug(f"content subtype {content_subtype!r} part {i!r}")
-            is_inline_body = (
-                not inside_attachment
-                and not p.is_multipart()
-                and content_disposition == "inline"
-                and view.get_content_type() in ("text/plain", "text/html")
-            )
-
-            is_attachment = False
-            if filename:
-                is_attachment = True
-            else:
-                if content_id and content_subtype not in ("html", "plain"):
-                    is_attachment = True
-                    filename = content_id
-                elif content_subtype == "rtf":
-                    is_attachment = True
-                    filename = f"{random_string()}.rtf"
-                elif content_disposition == "attachment":
-                    is_attachment = True
-                    filename = f"{random_string()}.txt"
-
-            # this is an attachment
-            if is_attachment:
+        if is_file or is_body:
+            octets = None
+            if is_file:
+                needs_name = not filename
+                if needs_name:
+                    filename = fallback_id or _fallback_filename(
+                        i, metadata, opaque, container
+                    )
                 record.roles += ("attachment",)
                 log.debug(f"Email part {i!r} is an attachment")
                 log.debug(f"Filename {filename!r} part {i!r}")
@@ -2232,7 +2295,7 @@ class MailParser:
                 log.debug(
                     f"Mail content type {mail_content_type!r} part {i!r}"
                 )
-                transfer_encoding = view.transfer_encoding().mechanism
+                transfer_encoding = encoding.mechanism
                 log.debug(
                     f"Transfer encoding {transfer_encoding!r} part {i!r}"
                 )
@@ -2243,18 +2306,10 @@ class MailParser:
                     f"content-disposition {content_disposition!r} part {i!r}"
                 )
 
-                if p.is_multipart():
+                if container:
                     transfer_encoding = _declared_encoding(metadata)
                     try:
-                        budget.check(p)
-                        chunks = [
-                            as_string_safe(m, budget=budget)
-                            for m in p.get_payload(decode=False)
-                        ]
-                        budget.spend(
-                            characters=sum(len(chunk) for chunk in chunks),
-                        )
-                        payload = "".join(chunks)
+                        payload = _container_payload(p, view, budget)
                     except (SerializationLimitError, RecursionError):
                         self._record_container_limit(i, filename)
                         return
@@ -2306,15 +2361,16 @@ class MailParser:
                         transfer_encoding=transfer_encoding,
                     )
                 )
+                if needs_name:
+                    self._fallback_attachments.append(self._attachments[-1])
 
-            # Named inline text has both a body and an attachment view.
-            if not is_attachment or is_inline_body:
+            if is_body:
                 log.debug(f"Decoding body text for email part {i!r}")
-                if not is_attachment:
-                    self._check_wire_surrogates(
-                        view, view.get_content_type(), i
-                    )
-                octets = view.get_payload(decode=True)
+                media_type = view.get_content_type()
+                if not is_file:
+                    self._check_wire_surrogates(view, media_type, i)
+                if octets is None:
+                    octets = view.get_payload(decode=True)
                 record.size = len(octets or b"")
                 payload = self._decode_body_payload(view, octets, charset, i)
 
@@ -2326,15 +2382,11 @@ class MailParser:
                     elif subtype == "plain":
                         self._text_plain.append(payload)
                     else:
-                        log.warning(f"Email content {subtype!r} not handled")
+                        if media_type.startswith("multipart/"):
+                            log.warning("Incomplete multipart at part %d", i)
                         self._text_not_managed.append(payload)
 
-            if not p.is_multipart() and view.transfer_encoding().mechanism in (
-                "x-uuencode",
-                "uuencode",
-                "uue",
-                "x-uue",
-            ):
+            if not container and encoding.mechanism in _UU_ENCODINGS:
                 self._recover_uuencode(view, i, record.attachment)
 
     @_unexpected_errors_guarded
@@ -2458,13 +2510,29 @@ class MailParser:
         """
         return self._public_ip(self._sender_ip_candidates(received_header))
 
-    def write_attachments(self, base_path):
-        """This method writes the attachments of mail on disk
+    def _attachments_for_disk(self):
+        """Offer declared names first without reordering public views."""
+        if not self._fallback_attachments:
+            yield from self.attachments
+            return
+        # Compare by identity. The two files may have equal metadata
+        # and payloads, and callers can reorder the public list.
+        fallbacks = {id(item) for item in self._fallback_attachments}
+        for fallback in (False, True):
+            for item in self.attachments:
+                if (id(item) in fallbacks) == fallback:
+                    yield item
 
-        Arguments:
-            base_path {str} -- Base path where write the attachments
+    def write_attachments(self, base_path):
+        """Save files in one batch, giving declared names priority.
+
+        Args:
+            base_path: destination directory.
+
+        Raises:
+            MailParserPathError: if a file escapes the destination.
         """
-        write_attachments(attachments=self.attachments, base_path=base_path)
+        write_attachments(self._attachments_for_disk(), base_path)
 
     def __getattr__(self, name):
         """

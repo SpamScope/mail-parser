@@ -198,6 +198,33 @@ the helper when reconstructing the local time.
 
 ## Text, charsets and payloads
 
+### Attachment migration from 4.19.0
+
+The same message can produce different files, body text and JSON after
+upgrading. These changes also affect the CLI.
+
+| Input                                                            | Previous result                                 | New result                                                                 |
+| ---------------------------------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------- |
+| Unnamed binary leaf without Content-ID or disposition            | Decoded into `text_not_managed` and `body`      | Extracted as `part-N.bin`. A spurious charset defect may disappear.        |
+| Other text body subtype such as `text/calendar`                  | Body text                                       | Same body text plus the transfer-decoded bytes in `part-N.txt`             |
+| Unnamed explicit binary attachment without Content-ID            | Random `.txt` name                              | `part-N.bin`                                                               |
+| Named inline multipart or named embedded message                 | Children only                                   | Container file as well as the children                                     |
+| Attached multipart                                               | Concatenated children                           | Complete MIME entity, changing the file bytes and hash                     |
+| Unnamed plain text with unknown disposition or transfer encoding | Body text                                       | File only, retaining the encoded bytes for an unknown encoding             |
+| Duplicate disposition fields                                     | First field used without a duplicate diagnostic | First field controls presentation, with a file view and `MimeHeaderDefect` |
+
+`N` is the zero-based MIME tree index. Follow each node's `attachment`
+index for the current parse. An additional file can shift later attachment
+positions. Include the parser version when comparing results across runs.
+Retain the source email for byte comparisons. A `message/rfc822` file still
+contains just the enclosed message.
+
+Save each message in its own directory. If a generated `part-2.bin` and a
+declared `part-2.bin` collide, the declared file keeps its name and the
+generated file becomes `part-2_1.bin` when that name is free. The parsed
+list still shows both requested names in MIME order. Disk names may also
+change under the platform's filename rules.
+
 ### Inline text
 
 A named `text/plain` or `text/html` part with an explicit
@@ -207,6 +234,25 @@ and payload bytes. This additional body view is excluded for binary content,
 explicit attachments and named inline parts inside an attached MIME
 container. HTML is returned as text: it is neither rendered nor are its
 referenced resources fetched.
+
+### Other text body parts
+
+A `text/*` leaf that would appear only in `text_not_managed` also gets an
+attachment. For example, an unnamed `text/calendar` at MIME tree index 2
+has a file named `part-2.txt`. The tree keeps `filename=None` and links to the
+file through `attachment`. A nonempty body has both roles. The generated
+extension is fixed regardless of the subtype supplied by the sender.
+
+This is a forensic extraction policy. The file preserves the transfer-decoded
+bytes even if the body needs charset recovery. An empty file is still
+extractable. A caller-built `Message` with an unset leaf payload yields
+an empty file when eligible for extraction. The original payload stays unset.
+A repeated disposition adds a diagnostic and a file view while the first
+field still determines presentation. An unnamed inline CSV therefore keeps
+both its text and its file even if a later disposition says `attachment`.
+
+A missing subtype (`text/`) keeps its `MimeHeaderDefect`.
+A valid unknown transfer encoding still yields only an opaque file.
 
 ### Body charsets
 
@@ -231,8 +277,8 @@ remain in the MIME part):
   decoding `payload` gives the same bytes `write_attachments()` writes.
 - An attached container whose flattened text holds octets that are not UTF-8
   is published as a binary attachment, the base64 of those octets (`binary`
-  true, `content_transfer_encoding` `base64`), so the file
-  `write_attachments()` writes is byte for byte what the recipient received.
+  true, `content_transfer_encoding` `base64`). The saved file preserves
+  the octets of that serialization.
 - Only a surrogate that stands for no octet, which a `str` can carry, is
   shown as `\uXXXX` escape text. The original octets remain in `mail.message`
   and `mail.message_as_string`.
@@ -462,6 +508,12 @@ already recovered, preserves the epilogue, and records `ResourceLimitDefect`
 with reason `epilogue-recovery-limit` on the root.
 
 ## Resource limits for container representations
+
+An attached `multipart/*` is serialized as one MIME entity, including its
+headers, delimiters, preamble and epilogue (RFC 2046 section 5.1.1).
+An attached `message/rfc822` exports the enclosed message only (section
+5.2.1). Serialization can change line endings or re-encode child content.
+Hashes describe the exported files. Retain the source for wire-level analysis.
 
 Attached multipart containers and forwarded messages can repeat the same
 descendant payloads many times. Their optional textual representations share
