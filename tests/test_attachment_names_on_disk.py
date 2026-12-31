@@ -508,3 +508,28 @@ def test_attachments_may_be_any_iterable(tmp_path):
     write_attachments(iter(_attachments(["a.txt", "b.txt"])), str(tmp_path))
 
     assert _contents(tmp_path) == [b"payload-0", b"payload-1"]
+
+
+@pytest.mark.parametrize(
+    "media, ext", [("application/pdf", "bin"), ("text/csv", "txt")]
+)
+def test_declared_names_precede_generated_names(media, ext, tmp_path):
+    """Give declared names priority without changing MIME order."""
+    name = f"part-1.{ext}"
+    declared = name.upper()
+    raw = _message([declared, f"part-1_1.{ext}"]).replace(
+        b"--ZZ\r\n",
+        f"--ZZ\r\nContent-Type: {media}\r\n\r\nnew\r\n--ZZ\r\n".encode(),
+        1,
+    )
+    mail = mailparser.parse_from_bytes(raw)
+    assert not mail.has_defects
+    before = mail.attachments_json
+    assert type(mail.attachments[0]["filename"]) is str
+    assert [n["attachment"] for n in mail.mime_tree[1:]] == [0, 1, 2]
+    mail.write_attachments(tmp_path)
+    assert (tmp_path / declared).read_bytes() == b"payload-0"
+    assert (tmp_path / f"part-1_1.{ext}").read_bytes() == b"payload-1"
+    assert (tmp_path / f"part-1_2.{ext}").read_bytes() == b"new"
+    assert mail.attachments_json == before
+    assert mail.attachments[1]["filename"] == declared

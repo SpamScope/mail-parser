@@ -246,11 +246,48 @@ the offset is unknown (including `-0000`) or the first Date cannot be selected.
 
 ### Attachments
 
+**Breaking changes to extraction results since 4.19.0.** The parsing and
+saving calls are unchanged. When upgrading, check any code that depends on
+attachment positions, filenames, hashes or the exact contents of JSON output.
+See the [migration notes](docs/forensic-recovery.md#attachment-migration-from-4190).
+
+`mail.attachments` lists files available for forensic extraction. It includes
+named parts (even inline resources and named containers), explicit attachments,
+and parts with an unrecognized disposition. An unnamed non-text leaf such as
+`application/octet-stream` is a file even without a disposition or Content-ID.
+Its bytes stay out of `body` and `text_not_managed`, regardless of charset.
+An unknown transfer encoding also makes a leaf opaque. The parser keeps the
+encoded bytes in the file and the original declaration in the MIME tree.
+
+A body part such as `text/calendar`, `text/csv` or `text/vcard` also appears in
+`attachments` as `part-N.txt`. This applies to every `text/*` body subtype
+except `plain` and `html`. The file preserves the bytes after transfer decoding.
+The decoded text stays in `text_not_managed` and `body`, even when charset
+recovery replaces characters. Parts already treated as files, such as RTF
+and explicit attachments, keep their existing roles.
+
+When no filename, usable Content-ID or RTF name is available for an opaque
+leaf, the fallback name is `part-N.bin`. In both names, `N` is the zero-based
+MIME tree index. The tree keeps the declared filename (`None` if absent)
+and links to the file by `attachment`. An attached `message/rfc822` or
+`multipart/*` without a filename keeps its Content-ID as a fallback name
+when usable. A Content-ID with no usable basename produces a `MimeHeaderDefect` and a
+generated name. A Content-ID alone does not make a container a file.
+Use a separate output directory per message because names can repeat across
+messages. An incomplete multipart retains its diagnostic and fallback body.
+A named inline plain-text or HTML part can have both body and attachment roles.
+
+An attached `multipart/*` file includes the container headers, preamble,
+boundaries, children and epilogue. You can parse the saved entity on its own.
+For `message/rfc822`, the file contains the enclosed message. Serialization
+can change line endings and transfer encoding. Keep the original email for
+byte-for-byte comparison.
+
 Each entry of `mail.attachments` is a dict:
 
 | Key                         | Content                                                                                                                                                                                                                                            |
 | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `filename`                  | The decoded name as the sender wrote it. **Untrusted**: never use it to build a filesystem path.                                                                                                                                                   |
+| `filename`                  | The decoded name or a fallback name. **Untrusted**: never use it to build a filesystem path.                                                                                                                                                       |
 | `safe_filename`             | The name reduced to a basename that fits the filesystem limit, or `None` when no usable basename exists.                                                                                                                                           |
 | `payload`                   | For a file: base64 of the bytes the recipient received, whatever encoding it was sent with. For an attached container (`message/rfc822`, `multipart/*`): the flattened message text, or its base64 when that text holds octets that are not UTF-8. |
 | `binary`                    | `True` for a file (kept as bytes, text files included); `False` for an attached container published as text.                                                                                                                                       |
@@ -259,7 +296,9 @@ Each entry of `mail.attachments` is a dict:
 | `content-disposition`       | `attachment`, `inline`, or the declared value.                                                                                                                                                                                                     |
 | `content-id`, `charset`     | The declared `Content-ID` and charset.                                                                                                                                                                                                             |
 
-Comments between MIME tokens preserve the meaning of `Content-Type`. The MIME tree shows
+Comments between MIME tokens preserve the meaning of `Content-Type` and
+`Content-Disposition`. Repeated dispositions produce a `MimeHeaderDefect`.
+The first determines presentation and a file view preserves the payload. The MIME tree shows
 the effective type alongside the original declaration. See
 [media types](docs/forensic-recovery.md#media-types) for incomplete containers and diagnostics.
 
@@ -279,10 +318,15 @@ Missing markers and non-blank data outside the first block set `has_defects=True
 `PayloadEncodingDefect` even after recovery. See [UUEncode recovery](docs/forensic-recovery.md#uuencode-recovery)
 for the recognition rules, residual text and limits.
 
-Write attachments to disk with `mail.write_attachments(base_path)`. It validates containment, rejects
+Write attachments to disk with `mail.write_attachments(base_path)`. Declared
+filenames take precedence over names derived from Content-ID or generated by
+the parser, even when the declared file appears later. Each group keeps MIME
+order. The order of `mail.attachments` and the MIME tree indices stay intact.
+
+The writer validates containment, rejects
 symlink destinations and deduplicates names within the batch: case-insensitively, because APFS,
 exFAT and SMB collapse `Invoice.pdf` and `invoice.pdf`, and without their trailing dots and spaces,
-because Windows stores `evidence.pdf.` as `evidence.pdf`. The second of two such names gets a `_1`
+because Windows stores `evidence.pdf.` as `evidence.pdf`. The next file written under a matching name gets a `_1`
 suffix on every system, so the name on disk can differ from the declared filename. The two
 normalization forms of a name and names that differ by format characters (U+200C, U+FEFF) are one
 name too, as APFS and HFS+ read them. Names that only

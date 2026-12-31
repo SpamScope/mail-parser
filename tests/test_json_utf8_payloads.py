@@ -229,8 +229,10 @@ def test_container_text_shows_the_surrogate_as_an_escape():
     )
     (attachment,) = mail.attachments
     assert attachment["payload"] == (
+        'Content-Type: multipart/mixed; boundary="inner"\n'
+        'Content-Disposition: attachment; filename="f.bin"\n\n--inner\n'
         "Content-Type: text/plain; charset=\\udfff\n"
-        "Content-Transfer-Encoding: 7bit\n\nhidden \\udfff"
+        "Content-Transfer-Encoding: 7bit\n\nhidden \\udfff\n--inner--\n"
     )
     assert attachment["binary"] is False
     assert "PayloadEncodingDefect" in mail.mime_tree[2]["defects"]
@@ -244,7 +246,7 @@ def test_container_with_escaped_octets_is_published_as_their_base64():
     assert attachment["binary"] is True
     assert attachment["content_transfer_encoding"] == "base64"
     octets = base64.b64decode(attachment["payload"])
-    assert octets.endswith(b"hidden caf\xc3\xa9\xff")
+    assert octets.endswith(b"hidden caf\xc3\xa9\xff\n--inner--\n")
     assert "PayloadEncodingDefect" in mail.mime_tree[2]["defects"]
 
 
@@ -346,7 +348,7 @@ def test_forwarded_message_with_an_undecodable_sub_part(factory, tmp_path):
     assert attachment["binary"] is True
     assert attachment["content_transfer_encoding"] == "base64"
     octets = base64.b64decode(attachment["payload"])
-    assert octets.endswith(b"\n\ncaf\xe9")
+    assert octets.endswith(b"\n\ncaf\xe9\n--inner--\n")
     (entry,) = _defect_entries(mail)
     assert "1 surrogate code point(s)" in entry
     assert mail.message_as_string.encode("utf-8", "surrogateescape").endswith(
