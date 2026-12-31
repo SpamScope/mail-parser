@@ -254,9 +254,17 @@ Its bytes stay out of `body` and `text_not_managed`, regardless of charset.
 An unknown transfer encoding also makes a leaf opaque. The parser keeps the
 encoded bytes in the file and the original declaration in the MIME tree.
 
+A body part such as `text/calendar`, `text/csv` or `text/vcard` also appears in
+`attachments` as `part-N.txt`. This applies to every `text/*` body subtype
+except `plain` and `html`. The file preserves the bytes after transfer decoding.
+The decoded text stays in `text_not_managed` and `body`, even when charset
+recovery replaces characters. Parts already treated as files, such as RTF
+and explicit attachments, keep their existing roles.
+
 When no filename, usable Content-ID or RTF name is available for an opaque
-leaf, `part-N.bin` uses its zero-based MIME tree index. The tree keeps the
-declared filename (`None` if absent) and links to the file by `attachment`.
+leaf, the fallback name is `part-N.bin`. In both names, `N` is the zero-based
+MIME tree index. The tree keeps the declared filename (`None` if absent)
+and links to the file by `attachment`.
 Use a separate output directory per message because names can repeat across
 messages. An incomplete multipart retains its diagnostic and fallback body.
 A named inline plain-text or HTML part can have both body and attachment roles.

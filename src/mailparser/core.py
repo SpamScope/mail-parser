@@ -2228,14 +2228,24 @@ class MailParser:
             i, metadata, filename, content_id, opaque, container
         )
         if not container or filename:
-            is_inline_body = (
+            media_type = view.get_content_type()
+            plain_or_html = media_type in ("text/plain", "text/html")
+            # Decide body membership before adding a forensic file view.
+            is_body = not filename or (
                 not inside_attachment
                 and not container
                 and not opaque
                 and metadata.get_content_disposition() == "inline"
-                and view.get_content_type() in ("text/plain", "text/html")
+                and plain_or_html
             )
+            if (
+                not filename
+                and not plain_or_html
+                and media_type.startswith("text/")
+            ):
+                filename = f"part-{i}.txt"
 
+            octets = None
             if filename:
                 record.roles += ("attachment",)
                 log.debug(f"Email part {i!r} is an attachment")
@@ -2320,14 +2330,12 @@ class MailParser:
                     )
                 )
 
-            # Named inline text has both a body and an attachment view.
-            if not filename or is_inline_body:
+            if is_body:
                 log.debug(f"Decoding body text for email part {i!r}")
                 if not filename:
-                    self._check_wire_surrogates(
-                        view, view.get_content_type(), i
-                    )
-                octets = view.get_payload(decode=True)
+                    self._check_wire_surrogates(view, media_type, i)
+                if octets is None:
+                    octets = view.get_payload(decode=True)
                 record.size = len(octets or b"")
                 payload = self._decode_body_payload(view, octets, charset, i)
 
@@ -2339,7 +2347,8 @@ class MailParser:
                     elif subtype == "plain":
                         self._text_plain.append(payload)
                     else:
-                        log.warning(f"Email content {subtype!r} not handled")
+                        if media_type.startswith("multipart/"):
+                            log.warning("Incomplete multipart at part %d", i)
                         self._text_not_managed.append(payload)
 
             if not container and encoding.mechanism in _UU_ENCODINGS:

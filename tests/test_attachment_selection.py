@@ -229,3 +229,100 @@ def test_named_inline_multipart():
         2,
     ]
     assert not mail.has_defects
+
+
+@pytest.mark.parametrize("route", PARSE_ROUTES)
+@pytest.mark.parametrize(
+    "subtype",
+    ["calendar", "csv", "vcard", "xml", "javascript", "markdown", "x-example"],
+)
+def test_other_text_keeps_body_and_file(route, subtype, tmp_path):
+    """Retain the decoded body and expose the original file bytes."""
+    raw = _mixed(
+        f"Content-Type: text/{subtype}; charset=iso-8859-1\r\n"
+        "Content-Transfer-Encoding: quoted-printable",
+        "caf=E9",
+    )
+    mail = parse_route(raw, route, tmp_path / "input.eml")
+    assert mail.text_plain == ["Hi"]
+    assert mail.text_not_managed == ["café"]
+    assert mail.body == "Hi\n--- mail_boundary ---\ncafé"
+    assert not mail.has_defects
+    item, neighbour = mail.attachments
+    assert item["filename"] == item["safe_filename"] == "part-2.txt"
+    assert item["mail_content_type"] == f"text/{subtype}"
+    assert item["content-disposition"] == ""
+    assert neighbour["filename"] == "next.txt"
+    assert base64.b64decode(item["payload"]) == b"caf\xe9"
+    for output in (mail.mail_json, mail.mail_partial_json):
+        assert json.loads(output)["attachments"] == mail.attachments
+    node = mail.mime_tree[2]
+    assert node["roles"] == ["attachment", "body"]
+    assert node["attachment"] == 0
+    assert node["filename"] is None
+    assert node["size"] == 4
+    assert mail.mime_tree[3]["attachment"] == 1
+    mail.write_attachments(tmp_path)
+    assert (tmp_path / "part-2.txt").read_bytes() == b"caf\xe9"
+    assert (tmp_path / "next.txt").read_bytes() == b"next"
+
+
+def test_inline_other_text_charset_recovery(tmp_path):
+    """A lossy text view never supplies the bytes for extraction."""
+    raw = _mixed(
+        "Content-Type: text/CSV; charset=utf-8\r\n"
+        "Content-Disposition: (x)\r\n \r\n\tinline\r\n"
+        "Content-Transfer-Encoding: base64",
+        "Yf9i",
+    )
+    mail = mailparser.parse_from_bytes(raw.encode())
+    assert mail.text_not_managed == ["a\ufffdb"]
+    assert mail.has_defects
+    assert mail.defects_categories == {"CharsetDecodeDefect"}
+    assert mail.mime_tree[2]["content_disposition"] == "inline"
+    assert mail.mime_tree[2]["defects"] == ["CharsetDecodeDefect"]
+    assert mail.mime_tree[3]["defects"] == []
+    mail.write_attachments(tmp_path)
+    assert (tmp_path / "part-2.txt").read_bytes() == b"a\xffb"
+
+
+@pytest.mark.parametrize("subtype", ["plain", "html"])
+def test_ordinary_body_has_no_file(subtype):
+    """Keep the two ordinary body types out of the attachment list."""
+    mail = mailparser.parse_from_string(
+        _mixed(f"Content-Type: text/{subtype}")
+    )
+    assert [a["filename"] for a in mail.attachments] == ["next.txt"]
+    assert mail.mime_tree[2]["roles"] == ["body"]
+    assert not mail.has_defects
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        "Content-Disposition: attachment",
+        "Content-Disposition: attachment; filename=data.csv",
+        "Content-Transfer-Encoding: x-example",
+    ],
+)
+def test_file_only_text_stays_out_of_body(headers):
+    """Explicit attachments and unknown encodings stay file-only."""
+    mail = mailparser.parse_from_string(
+        _mixed(f"Content-Type: text/csv\r\n{headers}")
+    )
+    assert mail.body == "Hi"
+    assert mail.text_not_managed == []
+    assert mail.mime_tree[2]["roles"] == ["attachment"]
+    assert base64.b64decode(mail.attachments[0]["payload"]) == b"abc"
+
+
+def test_empty_other_text(tmp_path):
+    """Expose an empty file without adding an empty body fragment."""
+    raw = _HEADERS + "Content-Type: text/calendar\r\n\r\n"
+    mail = mailparser.parse_from_string(raw)
+    assert mail.text_not_managed == []
+    assert mail.mime_tree[0]["roles"] == ["attachment"]
+    assert mail.mime_tree[0]["size"] == 0
+    assert not mail.has_defects
+    mail.write_attachments(tmp_path)
+    assert (tmp_path / "part-0.txt").read_bytes() == b""

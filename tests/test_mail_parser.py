@@ -4307,11 +4307,13 @@ def test_from_file_msg_serialization_failure_leaves_no_temp_file(
 
 @pytest.mark.parametrize("subtype", [b"r", b"t", b"f", b"rt", b"tf"])
 def test_rtf_substrings_remain_body_text(subtype):
-    """Keep unknown text subtypes in the body without inventing a file."""
+    """A partial RTF match gets the generic text file and body views."""
     mail = mailparser.parse_from_bytes(
         b"Content-Type: text/" + subtype + b"; charset=utf-8\r\n\r\nhello\r\n"
     )
-    assert mail.attachments == []
+    (item,) = mail.attachments
+    assert item["filename"] == "part-0.txt"
+    assert base64.b64decode(item["payload"]) == b"hello\r\n"
     assert mail.body == "hello\r\n"
     assert not mail.has_defects
 
@@ -4326,7 +4328,9 @@ def test_empty_subtype_preserves_body_and_adjacent_attachments():
         b"Content-Disposition: attachment\r\n\r\nfile\r\n--b--\r\n"
     )
     assert mail.body == "hello"
-    rtf, explicit = mail.attachments
+    recovered, rtf, explicit = mail.attachments
+    assert recovered["filename"] == "part-1.txt"
+    assert base64.b64decode(recovered["payload"]) == b"hello"
     assert rtf["filename"].endswith(".rtf")
     assert explicit["filename"].endswith(".txt")
     assert mail.has_defects

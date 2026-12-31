@@ -208,6 +208,19 @@ explicit attachments and named inline parts inside an attached MIME
 container. HTML is returned as text: it is neither rendered nor are its
 referenced resources fetched.
 
+### Other text body parts
+
+A `text/*` leaf that would appear only in `text_not_managed` also gets an
+attachment. For example, an unnamed `text/calendar` at MIME tree index 2
+has a file named `part-2.txt`. The tree keeps `filename=None` and links to the
+file through `attachment`. A nonempty body has both roles. The generated
+extension is fixed regardless of the subtype supplied by the sender.
+
+This is a forensic extraction policy. The file preserves the transfer-decoded
+bytes even if the body needs charset recovery. An empty file is still
+extractable. A missing subtype (`text/`) keeps its `MimeHeaderDefect`.
+A valid unknown transfer encoding still yields only an opaque file.
+
 ### Body charsets
 
 Body decoding tries the declared charset against the original bytes. When
