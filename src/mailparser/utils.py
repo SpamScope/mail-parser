@@ -1039,6 +1039,24 @@ def _media_type(value: str) -> _MediaType:
     return _MediaType(value, effective, source, error)
 
 
+class _Disposition(NamedTuple):
+    """Keep the original disposition, token and parameter source together."""
+
+    declared: str
+    token: str
+    parameter_source: str
+    error: str | None
+
+
+def _disposition(value: str) -> _Disposition:
+    """Parse one disposition without joining tokens across comments."""
+    source, error = _parameter_comments(value)
+    token = source.partition(";")[0].strip(_FWS)
+    if not _MIME_TOKEN.fullmatch(token):
+        error = error or "invalid token"
+    return _Disposition(value, token.lower(), source, error)
+
+
 class _TransferEncoding(NamedTuple):
     """The declaration and its interpretation for one MIME part."""
 
@@ -1382,13 +1400,21 @@ class RecoveringMessage(Message):
             return self.get_default_type()
         return self._current_type(stored_text(value)).effective
 
+    _disposition_cache: _Disposition | None = None
+
+    def _current_disposition(self, value):
+        """Share the first field's scan until its text changes."""
+        cached = self._disposition_cache
+        if cached is None or cached.declared != value:
+            cached = self._disposition_cache = _disposition(value)
+        return cached
+
     def get_content_disposition(self):
         """Return the first disposition token without MIME comments."""
         value = self.get("content-disposition")
         if value is None:
             return None
-        source, _ = _parameter_comments(stored_text(value))
-        return source.partition(";")[0].strip(_FWS).lower()
+        return self._current_disposition(stored_text(value)).token
 
     def _get_params_preserve(self, failobj, header):
         # Not public, but the one method every parameter accessor of
@@ -1401,7 +1427,7 @@ class RecoveringMessage(Message):
         if header.lower() == "content-type":
             source = self._current_type(source).parameter_source
         elif header.lower() == "content-disposition":
-            source, _ = _parameter_comments(source)
+            source = self._current_disposition(source).parameter_source
         return list(_read_params(source)[0])
 
     def get_boundary(self, failobj=None):
@@ -1579,6 +1605,8 @@ class RecoveringMessage(Message):
     def _ascii_payload(self):
         """Read wire text without applying a sender-supplied charset."""
         text = self._payload  # type: ignore[attr-defined]
+        if text is None:
+            return ""
         if text.isascii():
             return text
         try:
@@ -1611,6 +1639,10 @@ class RecoveringMessage(Message):
         Returns:
             The payload, as ``Message.get_payload()`` returns it.
         """
+        # A caller-built leaf can lack a payload. Only that case
+        # denotes an empty file before transfer decoding.
+        if decode and i is None and self._payload is None:  # type: ignore[attr-defined]
+            return b""
         if not decode and i is None and self._ill_formed_charset():
             return self._ascii_payload()
         try:
@@ -1888,12 +1920,17 @@ def mime_header_view(part: Message) -> tuple[RecoveringMessage, list[str]]:
             if occurrence:
                 view.ambiguous_disposition = True
                 reasons.append("duplicate-content-disposition")
-            source, error = _parameter_comments(value)
-            if not _MIME_TOKEN.fullmatch(source.partition(";")[0].strip(_FWS)):
-                error = error or "invalid token"
-            if error:
+                disposition = _disposition(value)
+            else:
+                reader = part if isinstance(part, RecoveringMessage) else view
+                disposition = reader._current_disposition(value)
+                view._disposition_cache = disposition
+            source = disposition.parameter_source
+            if disposition.error:
                 view.ambiguous_disposition = True
-                reasons.append(f"invalid-content-disposition: {error}")
+                reasons.append(
+                    f"invalid-content-disposition: {disposition.error}"
+                )
         elif header == _CTE:
             if occurrence:
                 reasons.append("duplicate-transfer-encoding")

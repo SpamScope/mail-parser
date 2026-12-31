@@ -2893,7 +2893,9 @@ def test_parse_keeps_an_attachment_with_a_lone_surrogate_header():
     assert attachment["mail_content_type"] == "multipart/mixed"
     # The surrogate is shown as an escape: the payload encodes as UTF-8.
     assert attachment["payload"] == (
-        "Content-Type: text/plain\nX-H: \\ud800\nX-B: kept\n\ninner"
+        'Content-Type: multipart/mixed; boundary="I"\n'
+        'Content-Disposition: attachment; filename="a.bin"\n\n--I\n'
+        "Content-Type: text/plain\nX-H: \\ud800\nX-B: kept\n\ninner\n--I--\n"
     )
     assert "PayloadEncodingDefect" in mail.defects_categories
     assert mail.text_plain == ["body", "inner"]
@@ -2996,7 +2998,12 @@ def test_header_the_generator_refuses_is_written_as_it_was_parsed(attached):
 
     assert written in mail.message_as_string
     payloads = [attachment["payload"] for attachment in mail.attachments]
-    assert payloads == ([written] if attached else [])
+    entity = (
+        'Content-Type: multipart/mixed; boundary="B"\n'
+        'Content-Disposition: attachment; filename="c.eml"\n\n'
+        f"--B\n{written}\n--B--\n"
+    )
+    assert payloads == ([entity] if attached else [])
 
 
 @pytest.mark.skipif(
@@ -3233,8 +3240,10 @@ def test_parse_keeps_an_empty_boundary_below_an_attached_container():
     ]
     payloads = [attachment["payload"] for attachment in mail.attachments]
     assert payloads == [
+        'Content-Type: multipart/mixed; boundary="T"\n'
+        "Content-Disposition: attachment\n\n--T\n"
         "Content-Type: multipart/mixed; boundary*=utf-8''\n\n"
-        "--\nContent-Type: text/plain\n\ninside\n----\n"
+        "--\nContent-Type: text/plain\n\ninside\n----\n\n--T--\n"
     ]
     again = mailparser.parse_from_string(raw)
     assert [

@@ -146,26 +146,55 @@ def _declared_encoding(metadata):
     return ported_string(value).strip().lower()
 
 
-def _attachment_name(index, metadata, filename, content_id, opaque, container):
-    """Select a file view without changing the declared MIME metadata."""
-    if filename:
-        return filename
-    if not container:
-        subtype = metadata.get_content_subtype()
-        if content_id and subtype not in ("html", "plain"):
-            return content_id
-        if subtype == "rtf":
-            return f"{random_string()}.rtf"
-        # An incomplete multipart retains its diagnostic and body view.
-        maintype = metadata.get_content_maintype()
-        if opaque or maintype not in ("text", "multipart"):
-            return f"part-{index}.bin"
-    # RFC 2183 section 2.8 treats unknown dispositions as attachments.
-    # Preserve a file view for conflicting declarations as well.
+def _part_roles(metadata, *, named, container, inside_attachment, opaque):
+    """Return file and body membership before generating a filename."""
     disposition = metadata.get_content_disposition()
-    if disposition not in (None, "inline") or metadata.ambiguous_disposition:
+    explicit = disposition not in (None, "inline")
+    ambiguous = metadata.ambiguous_disposition
+    if container:
+        return named or explicit or ambiguous, False
+    # RFC 2183 section 2.8 treats unknown dispositions as attachments.
+    if explicit or opaque:
+        return True, False
+    primary = metadata.get_content_type() in ("text/plain", "text/html")
+    if named or metadata.get_content_subtype() == "rtf":
+        inline = disposition == "inline" and not inside_attachment
+        return True, inline and primary
+    maintype = metadata.get_content_maintype()
+    if maintype == "multipart":
+        # An incomplete multipart retains its diagnostic and body view.
+        return ambiguous, True
+    if maintype != "text":
+        return True, False
+    # A conflicting field adds a file view without changing the first
+    # field's presentation, including other text subtypes.
+    return ambiguous or not primary, True
+
+
+def _fallback_filename(index, metadata, opaque, container):
+    """Choose a safe fallback independently of the part's body role."""
+    if container:
         return f"{random_string()}.txt"
-    return None
+    if metadata.get_content_subtype() == "rtf":
+        return f"{random_string()}.rtf"
+    if opaque or metadata.get_content_maintype() not in ("text", "multipart"):
+        return f"part-{index}.bin"
+    if metadata.get_content_disposition() not in (None, "inline"):
+        return f"{random_string()}.txt"
+    return f"part-{index}.txt"
+
+
+def _container_payload(part, view, budget):
+    """Keep a whole multipart entity or the enclosed message content."""
+    budget.check(part)
+    if view.get_content_maintype() == "multipart":
+        return as_string_safe(part, budget=budget)
+    chunks = [
+        as_string_safe(child, budget=budget)
+        for child in part.get_payload(decode=False)
+    ]
+    budget.spend(characters=sum(len(chunk) for chunk in chunks))
+    return "".join(chunks)
 
 
 def _blocks_inline(view):
@@ -2224,29 +2253,24 @@ class MailParser:
             not encoding.error and encoding.mechanism not in _KNOWN_ENCODINGS
         )
         content_id = ported_string(metadata.get("content-id"))
-        filename = _attachment_name(
-            i, metadata, filename, content_id, opaque, container
+        if not container and metadata.get_content_subtype() not in (
+            "html",
+            "plain",
+        ):
+            filename = filename or content_id
+        is_file, is_body = _part_roles(
+            metadata,
+            named=bool(filename),
+            container=container,
+            inside_attachment=inside_attachment,
+            opaque=opaque,
         )
-        if not container or filename:
-            media_type = view.get_content_type()
-            plain_or_html = media_type in ("text/plain", "text/html")
-            # Decide body membership before adding a forensic file view.
-            is_body = not filename or (
-                not inside_attachment
-                and not container
-                and not opaque
-                and metadata.get_content_disposition() == "inline"
-                and plain_or_html
-            )
-            if (
-                not filename
-                and not plain_or_html
-                and media_type.startswith("text/")
-            ):
-                filename = f"part-{i}.txt"
-
+        if is_file or is_body:
             octets = None
-            if filename:
+            if is_file:
+                filename = filename or _fallback_filename(
+                    i, metadata, opaque, container
+                )
                 record.roles += ("attachment",)
                 log.debug(f"Email part {i!r} is an attachment")
                 log.debug(f"Filename {filename!r} part {i!r}")
@@ -2269,15 +2293,7 @@ class MailParser:
                 if container:
                     transfer_encoding = _declared_encoding(metadata)
                     try:
-                        budget.check(p)
-                        chunks = [
-                            as_string_safe(m, budget=budget)
-                            for m in p.get_payload(decode=False)
-                        ]
-                        budget.spend(
-                            characters=sum(len(chunk) for chunk in chunks),
-                        )
-                        payload = "".join(chunks)
+                        payload = _container_payload(p, view, budget)
                     except (SerializationLimitError, RecursionError):
                         self._record_container_limit(i, filename)
                         return
@@ -2332,7 +2348,8 @@ class MailParser:
 
             if is_body:
                 log.debug(f"Decoding body text for email part {i!r}")
-                if not filename:
+                media_type = view.get_content_type()
+                if not is_file:
                     self._check_wire_surrogates(view, media_type, i)
                 if octets is None:
                     octets = view.get_payload(decode=True)

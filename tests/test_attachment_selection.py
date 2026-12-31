@@ -3,11 +3,13 @@
 import base64
 import email
 import json
+from email.message import Message
 
 import pytest
 from parse_routes import PARSE_ROUTES, parse_route
 
 import mailparser
+from mailparser import utils
 
 _HEADERS = (
     "From: demo@sender.example\r\n"
@@ -164,7 +166,7 @@ def test_named_message():
     )
     item, neighbour = mail.attachments
     assert item["filename"] == "note.eml"
-    assert "abc" in item["payload"]
+    assert item["payload"] == _HEADERS.replace("\r\n", "\n") + "\nabc"
     assert neighbour["filename"] == "next.txt"
     assert mail.mime_tree[2]["roles"] == ["container", "attachment"]
     assert mail.mime_tree[3]["parent"] == 2
@@ -326,3 +328,96 @@ def test_empty_other_text(tmp_path):
     assert not mail.has_defects
     mail.write_attachments(tmp_path)
     assert (tmp_path / "part-0.txt").read_bytes() == b""
+
+
+@pytest.mark.parametrize("disposition", ["inline", "attachment"])
+@pytest.mark.parametrize("route", PARSE_ROUTES)
+def test_saved_multipart_is_self_contained(disposition, route, tmp_path):
+    """RFC 2046 section 5.1.1: preserve framing around both children."""
+    raw = _mixed(
+        "Content-Type: multipart/mixed; boundary=i\r\n"
+        f"Content-Disposition: {disposition}; filename=bundle.mime",
+        "preamble\r\n--i\r\nContent-Type: text/plain\r\n\r\none\r\n"
+        "--i\r\nContent-Type: text/plain\r\n\r\ntwo\r\n--i--\r\nepilogue",
+    )
+    mail = parse_route(raw, route, tmp_path / "input.eml")
+    assert not mail.has_defects
+    mail.write_attachments(tmp_path)
+    data = (tmp_path / "bundle.mime").read_bytes()
+    assert (tmp_path / "next.txt").read_bytes() == b"next"
+    saved = mailparser.parse_from_bytes(data)
+    assert not saved.has_defects
+    assert saved.message is not None
+    assert saved.message.get_boundary() == "i"
+    assert saved.message.preamble == "preamble"
+    assert saved.message.epilogue == "epilogue"
+    assert saved.text_plain == ["one", "two"]
+    assert [n["parent"] for n in saved.mime_tree] == [None, 0, 0]
+
+
+@pytest.mark.parametrize("second", ["inline", "attachment"])
+def test_duplicate_preserves_first_inline_csv(second):
+    """A second disposition cannot change the first field's body role."""
+    raw = _mixed(
+        "Content-Type: text/csv\r\nContent-Disposition: inline\r\n"
+        f"Content-Disposition: {second}"
+    )
+    mail = mailparser.parse_from_string(raw)
+    assert mail.text_not_managed == ["abc"]
+    assert mail.body == "Hi\n--- mail_boundary ---\nabc"
+    assert mail.mime_tree[2]["roles"] == ["attachment", "body"]
+    assert mail.mime_tree[2]["content_disposition"] == "inline"
+    assert mail.mime_tree[2]["defects"] == ["MimeHeaderDefect"]
+    assert mail.mime_tree[3]["defects"] == []
+    assert base64.b64decode(mail.attachments[0]["payload"]) == b"abc"
+    assert mail.attachments[1]["filename"] == "next.txt"
+    (detail,) = mail.defects[0]["mime-headers"]
+    assert f"duplicate-content-disposition; raw={second!r}" in detail
+
+
+@pytest.mark.parametrize("media", ["text/csv", "application/octet-stream"])
+@pytest.mark.parametrize("encoding", [None, "base64", "quoted-printable"])
+def test_caller_unset_payload(media, encoding, tmp_path):
+    """An unset caller leaf is empty and the caller retains None."""
+    part = Message()
+    part["Content-Type"] = media
+    if encoding:
+        part["Content-Transfer-Encoding"] = encoding
+    mail = mailparser.MailParser(part)
+    assert not mail.has_defects
+    (item,) = mail.attachments
+    assert item["payload"] == ""
+    assert mail.mime_tree[0]["size"] == 0
+    assert mail.mime_tree[0]["roles"] == ["attachment"]
+    assert not mail.body
+    mail.write_attachments(tmp_path)
+    assert (tmp_path / item["filename"]).read_bytes() == b""
+    assert part.get_payload() is None
+    assert part.defects == []
+
+
+def test_disposition_scan_follows_header_edits(monkeypatch):
+    """The first field is shared across the part and metadata views."""
+    original = 'inline (info); filename="note(1).txt"'
+    changed = "attachment (new); filename=copy.txt"
+    scan = utils._parameter_comments
+    calls = []
+
+    def counted(value):
+        if value in (original, changed):
+            calls.append(value)
+        return scan(value)
+
+    monkeypatch.setattr(utils, "_parameter_comments", counted)
+    raw = _HEADERS + f"Content-Disposition: {original}\r\n\r\nnote"
+    mail = mailparser.parse_from_string(raw)
+    assert mail.mime_tree[0]["content_disposition"] == "inline"
+    assert mail.message is not None
+    assert mail.message.get_filename() == "note(1).txt"
+    assert calls == [original]
+    mail.message.replace_header("Content-Disposition", changed)
+    mail.parse()
+    assert mail.mime_tree[0]["content_disposition"] == "attachment"
+    assert mail.attachments[0]["filename"] == "copy.txt"
+    assert mail.body == ""
+    assert calls == [original, changed]

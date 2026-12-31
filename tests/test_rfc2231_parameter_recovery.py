@@ -606,7 +606,7 @@ def test_rfc2231_charset_flattens_as_the_plain_charset(
     (attachment,) = mail.attachments
 
     assert attachment["payload"] == reference.attachments[0]["payload"]
-    assert attachment["payload"].endswith(f"\n\n{text}")
+    assert attachment["payload"].endswith(f"\n\n{text}\n--q--\n")
     assert attachment["filename"] == "c.bin"
     assert mail.mime_tree[1]["charset"] == reference.mime_tree[1]["charset"]
     assert mail.has_defects is False
@@ -675,15 +675,15 @@ def test_rfc2231_charset_that_names_no_codec_flattens_as_bytes(
 def test_rfc2231_charset_of_a_text_string_is_left_as_written():
     """The attachment is the text as written; the sub-part body is reported.
 
-    The container is published as the text of its sub-parts, whatever
-    they hold.  The body text of the sub-part is a str with a non-ASCII
+    The complete container is serialized, including its delimiters.
+    The body text of the sub-part is a str with a non-ASCII
     character, which the email package rewrites as an escape to decode.
     """
     child = "Content-Type: text/plain; charset*=us-ascii'en'utf-8"
     raw = _container(child[14:].encode(), "café".encode()).decode()
     mail = mailparser.parse_from_string(raw)
 
-    assert mail.attachments[0]["payload"] == f"{child}\n\ncafé"
+    assert mail.attachments[0]["payload"] == raw.replace("\r\n", "\n")
     assert mail.defects_categories == {"PayloadEncodingDefect"}
 
 

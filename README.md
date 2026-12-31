@@ -269,6 +269,12 @@ Use a separate output directory per message because names can repeat across
 messages. An incomplete multipart retains its diagnostic and fallback body.
 A named inline plain-text or HTML part can have both body and attachment roles.
 
+An attached `multipart/*` file includes the container headers, preamble,
+boundaries, children and epilogue. You can parse the saved entity on its own.
+For `message/rfc822`, the file contains the enclosed message. Serialization
+can change line endings and transfer encoding. Keep the original email for
+byte-for-byte comparison.
+
 Each entry of `mail.attachments` is a dict:
 
 | Key                         | Content                                                                                                                                                                                                                                            |
