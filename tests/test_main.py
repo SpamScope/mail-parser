@@ -195,6 +195,9 @@ class TestMain:
         """Test main function with successful execution"""
         import mailparser.__main__ as main_module
 
+        logger = main_module.log
+        before = logger.level, list(logger.handlers)
+
         # Create a test mail file
         test_mail = tmp_path / "test.eml"
         test_mail.write_text("From: test@example.com\nSubject: Test\n\nBody")
@@ -207,15 +210,20 @@ class TestMain:
                 main_module.main()
                 # Verify that safe_print was called (output was produced)
                 assert mock_print.called
+        assert (logger.level, logger.handlers) == before
 
     def test_main_with_exception(self):
         """Test main function when an exception occurs"""
         import mailparser.__main__ as main_module
 
+        logger = main_module.log
+        before = logger.level, list(logger.handlers)
+
         with patch("sys.argv", ["mail-parser", "--file", "nonexistent.eml"]):
             with pytest.raises(SystemExit) as exc_info:
                 main_module.main()
             assert exc_info.value.code == 1
+        assert (logger.level, logger.handlers) == before
 
     def test_get_parser_with_file(self, parser, tmp_path):
         """Test get_parser with file input"""

@@ -227,14 +227,19 @@ def main():
     Main function.
     """
     args = get_args().parse_args()
-    log = custom_log(level=args.log_level, name="mailparser")
-
+    previous_level = log.level
+    handler = logging.StreamHandler(sys.stderr)
     try:
+        custom_log(level=args.log_level, name=log.name, handler=handler)
         parser = get_parser(args)
         process_output(args, parser)
     except Exception as e:
         log.exception(f"An error occurred: {e}")
         sys.exit(1)
+    finally:
+        log.removeHandler(handler)
+        handler.close()
+        log.setLevel(previous_level)
 
 
 def get_parser(args):

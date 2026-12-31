@@ -320,7 +320,7 @@ def get_addresses(
     return parsed or [("", "")]
 
 
-def custom_log(level="WARNING", name=None):  # pragma: no cover
+def custom_log(level="WARNING", name=None, *, handler=None):
     """
     This function returns a custom logger that writes to standard error,
     so that standard output holds only what the caller asked to print.
@@ -328,6 +328,7 @@ def custom_log(level="WARNING", name=None):  # pragma: no cover
     :type level: str
     :param name: logger name
     :type name: str
+    :param handler: optional caller-owned handler, defaults to stderr
     :return: logger
     """
     if name:
@@ -335,7 +336,8 @@ def custom_log(level="WARNING", name=None):  # pragma: no cover
     else:
         log = logging.getLogger()
     log.setLevel(level)
-    ch = logging.StreamHandler(sys.stderr)
+    if handler is None:
+        handler = logging.StreamHandler(sys.stderr)
     formatter = logging.Formatter(
         "%(asctime)s | "
         "%(name)s | "
@@ -345,8 +347,8 @@ def custom_log(level="WARNING", name=None):  # pragma: no cover
         "%(levelname)s | "
         "%(message)s"
     )
-    ch.setFormatter(formatter)
-    log.addHandler(ch)
+    handler.setFormatter(formatter)
+    log.addHandler(handler)
     return log
 
 
