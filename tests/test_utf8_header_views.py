@@ -176,11 +176,16 @@ def test_indexed_raw_views_do_not_drive_attribution(monkeypatch):
     def forbidden(*args):
         pytest.fail("the header index was bypassed")
 
-    monkeypatch.setattr(mail.message, "raw_items", forbidden)
-    monkeypatch.setattr(mail.message, "get_all", forbidden)
+    ascii_mail = mailparser.parse_from_bytes(
+        raw.replace("Café.example", "mx.example").encode()
+    )
+    for parsed in (mail, ascii_mail):
+        monkeypatch.setattr(parsed.message, "raw_items", forbidden)
+        monkeypatch.setattr(parsed.message, "get_all", forbidden)
     for _ in range(2):
         assert mail.get_server_ipaddress("Café.example") is None
-        assert mail.get_server_ipaddress(".example") == "8.8.8.8"
+        assert mail.get_server_ipaddress(".example") is None
+        assert ascii_mail.get_server_ipaddress("mx.example") == "8.8.8.8"
         assert mail.from_ == [("Zoë", "a@example.org")]
         assert _raw_array(mail.from_raw) == [
             "Zoë <a@example.org>",

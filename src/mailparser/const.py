@@ -81,7 +81,13 @@ NAME_CHARS = string.ascii_letters + string.digits + "._-"
 # where no name character precedes it. The plain patterns try every
 # offset of a run like "ffff:ffff:ffff:" (0.5 s per megabyte) to find
 # matches inside names, which are no addresses.
-IPV4_TOKEN_RE = re.compile(rf"(?<![{re.escape(NAME_CHARS)}])" + REGXIP.pattern)
+# Keep a dotted tail with its IPv6 prefix (RFC 5321 §4.1.3).
+# Validate octets after tokenization to distinguish invalid from absent.
+IPV4_TOKEN_RE = re.compile(
+    rf"(?<![{re.escape(NAME_CHARS)}])"
+    r"(?:(?<!:)(?:[a-fA-F0-9]{0,4}:){2,7})?"
+    r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}"
+)
 IPV6_TOKEN_RE = re.compile(
     rf"(?<![{re.escape(NAME_CHARS)}:])" + REGXIP6.pattern
 )

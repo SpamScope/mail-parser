@@ -217,7 +217,8 @@ Attribute names beginning with an underscore are not headers and raise `Attribut
 | `headers`                                                                                                                                                                             | One key per header name as written, with its decoded value: address headers as `(name, address)` tuples (first occurrence), the others as a string, or a list when the header repeats. |
 | `attachments`                                                                                                                                                                         | One dict per attachment, see [Attachments](#attachments).                                                                                                                              |
 | `received`                                                                                                                                                                            | One dict per hop, see [Delivery path](#delivery-path).                                                                                                                                 |
-| `get_server_ipaddress(trust)`                                                                                                                                                         | The sender's IP as seen by the first `Received` header that contains `trust`, or `None`. Never falls back to older, forgeable hops.                                                    |
+| `get_server_ipaddress(trust)`                                                                                                                                                         | Public peer claimed by the newest Received field at the exact receiver, or None.                                                                                                       |
+| `get_sender_ip_evidence(trusted_server, *, observed_peer_ip=None)`                                                                                                                    | Compare one receiver's peer claim with an optional independent observation.                                                                                                            |
 | `to_domains`                                                                                                                                                                          | The recipient domains.                                                                                                                                                                 |
 | `timezone`                                                                                                                                                                            | The offset of `date` from UTC in hours, as text (`'+1.0'`); `0` without a date.                                                                                                        |
 | `mime_tree`                                                                                                                                                                           | One dict per MIME part, see [Message structure](#message-structure).                                                                                                                   |
@@ -350,24 +351,59 @@ clauses the header holds (`from`, `by`, `via`, `with`, `id`, `for`, `envelope_fr
 cannot be interpreted keeps `hop`, `delay` and `raw`, the header as written, and
 `received_header_defects` says why.
 
-`get_server_ipaddress(trust)` returns the IP of the sender as seen by the first `Received` header
-that contains the string `trust` (the name of your own mail server). Only the `from` clause of that
-hop is searched, the sender-supplied HELO name is excluded, and the result is `None` when the hop
-names no public IP. Attribution never falls back to older `Received` headers, which the sender is
-free to forge. It is also `None` when the hop does not say which address its server found. A server
-writes text the sender chose next to its own finding: the authenticated user
-(`(Authenticated sender: 8.8.8.8)`), the name of a client certificate, an ident reply, a HELO name
-with a comment in it. So the clause must name one address, however many times: with two different
-ones none is returned, neither the first nor the last. Every address of the clause counts, in a
-comment or outside. Inside a comment with a HELO marker
-only the first word and the one-word argument of the marker are read: an address elsewhere in it,
-such as the account CommuniGate writes (`(account 8.8.8.8@evil.example HELO x)`), makes the hop
-ambiguous too. An address inside a longer name
-(`static.4.3.2.1.example`, the reverse name many providers give) is part of the name and no address.
-The clause is read only when `by` follows it and comes once: a keyword inside a HELO name would end
-it before the address the server wrote. A hop that names no single address gets the `ambiguous-sender-address` entry in
-`received_header_defects`, whether or not it is the trusted one. A candidate that is no valid IP
-address ends the search too: only a private address sends it on to the next trusted hop.
+### Sender IP evidence
+
+Use the first `Received` field in wire order (the newest hop). Supply the
+complete ASCII hostname from its structural `by` clause. Comparison ignores
+case and one trailing root dot. The parser reads peer candidates from the
+`from` clause, excluding the sender's HELO identity. Older fields remain
+available for analysis through `mail.received`.
+
+```python
+import mailparser
+
+mail = mailparser.parse_from_string(
+    "Received: from relay.example.com ([10.0.0.5]) by mx.example.com; "
+    "Tue, 1 Jul 2025 10:00:00 +0000\r\n\r\n"
+)
+offline = mail.get_sender_ip_evidence("mx.example.com")
+assert offline["status"] == "unverified"
+assert offline["candidates"] == ["10.0.0.5"]
+assert mail.get_server_ipaddress("mx.example.com") is None
+
+# Obtained from the receiving socket for this delivery.
+result = mail.get_sender_ip_evidence(
+    "mx.example.com", observed_peer_ip="10.0.0.5"
+)
+assert result["status"] == "consistent"
+assert result["ip"] is None
+assert result["reasons"] == ["non-public-peer"]
+assert result["evidence"]["occurrence"] == 0
+```
+
+Only pass a bare IPv4 or IPv6 address observed independently at the same
+receiver for this transaction. Behind a proxy the socket may identify the
+proxy. Omit the observation if the association is uncertain. Equality
+describes one hop and cannot authenticate the chain. A mismatch alone
+does not establish tampering.
+
+Read `status` alongside `ip`. A unique public peer can be selected offline
+(`unverified`) or in agreement with the observation (`consistent`).
+Disagreement (`mismatch`), a missing or different receiver (`not-comparable`),
+uncertain evidence (`ambiguous`) and missing trace or peer (`missing`) yield
+`None` for `ip`. Keep raw evidence private. The
+[decision table](docs/features/sender-ip-evidence/spec.md#selection-and-comparison)
+lists reason codes. Invalid arguments raise `TypeError` or `ValueError`.
+
+**Migration for 4.21.0.** The existing method and `--senderip` expose the
+offline public IP only. Replace substring selectors such as `.example`
+with the receiver's full hostname. A private relay, unsupported selector
+or unmatched first receiver now yields no IP, even if an older field
+names a public peer. IPv6 text is canonicalized. Trace diagnostics now
+distinguish IPv4 from mapped IPv6 and recognize equivalent mapped IPv6
+spellings. Public address classification follows the installed Python
+`ipaddress` tables and can vary by version. Never grant access based
+on an offline claim alone.
 
 ## Message structure
 
@@ -946,7 +982,7 @@ still expose the tree.
 usage: mail-parser [-h] (-f FILE | -s STRING | -k)
                    [-l {CRITICAL,ERROR,WARNING,INFO,DEBUG,NOTSET}] [-j] [-b]
                    [-a] [-r] [-t] [-dt] [-m] [-u] [-c] [-d] [-o]
-                   [-i Trust mail server string] [-p] [-z] [-sa]
+                   [-i RECEIVER] [-p] [-z] [-sa]
                    [-ap ATTACHMENTS_PATH] [-st] [--mime-tree] [-v]
 
 Wrapper for email Python Standard Library
@@ -969,8 +1005,8 @@ options:
   -c, --receiveds       Print all receiveds of mail (default: False)
   -d, --defects         Print the defects of mail (default: False)
   -o, --outlook         Analyze Outlook msg (default: False)
-  -i, --senderip Trust mail server string
-                        Extract a reliable sender IP address heuristically
+  -i, --senderip RECEIVER
+                        Show the newest receiver's claimed public peer IP
                         (default: None)
   -p, --mail-hash       Print mail fingerprints without headers (default:
                         False)
