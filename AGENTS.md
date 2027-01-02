@@ -154,7 +154,7 @@ touches a Python attribute. Both halves matter:
   value of `Subject` while silently dropping its own.
 
 **Header indexes**: `_build_header_index()` maps lowercased names to policy-fetched values for
-Received and trust checks. `_stored_headers` retains stored text for address parsing and dynamic
+Received views. `_stored_headers` retains stored text for peer evidence, address parsing and dynamic
 `*_raw` JSON. Keep both indexed once per parse. `Message.get_all()` is a linear scan, so the one
 call per distinct name previously made by
 `_make_mail()` cost O(distinct × total) on attacker-chosen names. Look up via the index inside any
@@ -457,10 +457,11 @@ structural separators. `get_from_clause()` uses the same scanner. Output is
 ordered first-hop first. Unparseable headers retain their original `raw` value;
 ambiguous syntax also produces `received_header_defects` with occurrence context.
 
-**Sender-IP attribution fails closed**: `get_server_ipaddress()` walks trust-matching `Received`
-headers only while a hop names a *private* IP (an internal relay); a hop naming **no** IP ends the
-search with `None`. Never resume the walk on that case — older `Received` headers are written by
-the sender, so "extraction failed" would become "returns the sender's chosen IP".
+**Sender-IP attribution fails closed**: `get_server_ipaddress()` projects the offline
+`ip` of `get_sender_ip_evidence()`. Only the newest stored Received field is eligible.
+Match the configured receiver to one structural `by` hostname. Keep private peers as
+evidence and never follow older hops. Transport observations belong to one call and
+must never change the parsed message or its diagnostics.
 
 The threat that shapes every rule below: a server that records a HELO name of several words as it
 is. The sender then writes comments, quoted strings and clause keywords into the header, in front
@@ -521,9 +522,8 @@ What is read inside it (`utils.from_clause_addresses()`):
   ASCII letter, digit, `.`, `-` or `_`; `:` too for IPv6). Reverse names hold addresses, often
   reversed (`static.4.3.2.1.clients.example [1.2.3.4]`), and would make most such hops ambiguous.
   This is the one lexical test, and it only tells a name from an address written on its own, never
-  the server from the sender. Keep the characters ASCII: the attribution reads the header index and
-  the parse reads the stored text, and an octet outside ASCII is a letter in one and U+FFFD or an
-  escape in the other. `REGXIP` uses `[0-9]` for the same reason and because `\d` matches the digits
+  the server from the sender. Keep the characters ASCII: stored text may hold a character in one input
+  route and an octet escape in another. `REGXIP` uses `[0-9]` for the same reason and because `\d` matches the digits
   of every script;
 - IPv4 and IPv6 matches are merged **positionally**, never family-first: choosing IPv4 first let
   one private literal at EHLO suppress the IPv6 scan and hide the real sender.
@@ -545,15 +545,15 @@ do not reintroduce regex lookbehind patches for each new HELO layout.
 
 The parse and the attribution read the same clauses the same way: `parse_received()` gives the
 clauses it split to `clause_sender_addresses()` for every hop (no pre-filter on the text: any
-clause can be ambiguous), and `get_server_ipaddress()` gives it the header as stored. Only the
-trust string is compared with the NFC text, never the structure: NFC joins `=` or `>` with U+0338
-into another character, and `helo=` stopped being a marker for the attribution alone. A candidate
-that `ipaddress` refuses (`01.2.3.4`) ends the walk like a missing one; only a private address is
-an internal relay. The words the scanner knows are ASCII: `received._KEYWORD`,
+clause can be ambiguous), and the evidence reader uses the stored field. Never apply NFC before
+structural parsing. It joins `=` or `>` with U+0338 into another character and can
+change HELO marker recognition. An invalid peer token prevents selection.
+The words the scanner knows are ASCII: `received._KEYWORD`,
 `const._IPV6_TAG_RE` and `const._SENDGRID_DATE_RE` use `re.ASCII`, or `wıth` and `ıPv6:` (U+0131)
 are a keyword and the tag for a str and not for the same octets, which the header index holds as
 U+FFFD.
 
+Both views keep a dotted IPv4 tail with its IPv6 prefix before validating the address.
 The clause is scanned with `const.IPV4_TOKEN_RE` and `IPV6_TOKEN_RE`, the two address patterns
 behind a lookbehind for a name character: the plain `REGXIP6` tries every offset of
 `ffff:ffff:ffff:` (0.5 s per megabyte) for matches the name test drops, and the scan runs on every

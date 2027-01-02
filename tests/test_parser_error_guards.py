@@ -576,10 +576,10 @@ class TestOuterNet:
     def test_get_server_ipaddress(self, monkeypatch):
         mail = mailparser.parse_from_string(RAW)
 
-        def explode(self, header):
+        def explode(header):
             raise ZeroDivisionError("boom")
 
-        monkeypatch.setattr(MailParser, "_sender_ip_candidates", explode)
+        monkeypatch.setattr(core, "sender_hop_evidence", explode)
         with pytest.raises(MailParserUnexpectedError):
             mail.get_server_ipaddress("mx.example")
 

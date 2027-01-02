@@ -662,9 +662,10 @@ Y29udGVudA==
         mail = mailparser.parse_from_file(mail_test_2)
         trust = "smtp.customers.net"
 
-        ip = "217.76.210.112"
-        result = mail.get_server_ipaddress(trust)
-        self.assertEqual(result, ip)
+        # The newest qmail trace has no receiver. The older evidence
+        # remains available but cannot be attributed at this hop.
+        self.assertIn("217.76.210.112", mail.received_raw[1])
+        self.assertIsNone(mail.get_server_ipaddress(trust))
 
         trust = ""
         result = mail.get_server_ipaddress(trust)
@@ -757,9 +758,8 @@ Y29udGVudA==
         self.assertTrue(mail.has_defects)
         self.assertIn("CharsetDecodeDefect", mail.defects_categories)
 
-        raw = "217.76.210.112"
-        result = mail.get_server_ipaddress(trust)
-        self.assertEqual(raw, result)
+        self.assertIn("217.76.210.112", mail.received_raw[1])
+        self.assertIsNone(mail.get_server_ipaddress(trust))
 
         raw = "<4516257BC5774408ADC1263EEBBBB73F@ad.regione.vda.it>"
         result = mail.message_id
@@ -807,8 +807,7 @@ Y29udGVudA==
         self.assertIn("defects", result)
         self.assertIn("has_defects", result)
 
-        result = mail.get_server_ipaddress(trust)
-        self.assertIsInstance(result, str)
+        self.assertIsNone(mail.get_server_ipaddress(trust))
 
         result = mail.mail_json
         self.assertIsInstance(result, str)
@@ -853,9 +852,10 @@ Y29udGVudA==
         mail = mailparser.parse_from_file(mail_malformed_1)
 
         self.assertTrue(mail.has_defects)
-        # The inner part reuses the boundary of the enclosing one.
-        self.assertEqual(2, len(mail.defects))
-        self.assertEqual(2, len(mail.defects_categories))
+        # Reused MIME boundary and multiple Return-Path fields.
+        self.assertEqual(3, len(mail.defects))
+        self.assertEqual(3, len(mail.defects_categories))
+        self.assertIn("ReturnPathHeaderDefect", mail.defects_categories)
         self.assertIn("MimeHeaderDefect", mail.defects_categories)
         self.assertIn("defects", mail.mail)
         self.assertIn("StartBoundaryNotFoundDefect", mail.defects_categories)
@@ -1192,8 +1192,7 @@ Y29udGVudA==
         self.assertNotIn("anomalies", result)
         self.assertIn("has_defects", result)
 
-        result = mail.get_server_ipaddress(trust)
-        self.assertIsInstance(result, str)
+        self.assertIsNone(mail.get_server_ipaddress(trust))
 
         result = mail.mail_json
         self.assertIsInstance(result, str)
@@ -1376,9 +1375,8 @@ Y29udGVudA==
             mail.defects,
         )
 
-        raw = "217.76.210.112"
-        result = mail.get_server_ipaddress(trust)
-        self.assertEqual(raw, result)
+        self.assertIn("217.76.210.112", mail.received_raw[1])
+        self.assertIsNone(mail.get_server_ipaddress(trust))
 
         raw = "<4516257BC5774408ADC1263EEBBBB73F@ad.regione.vda.it>"
         result = mail.message_id
@@ -1512,7 +1510,7 @@ Body"""
         mail = mailparser.parse_from_string(raw_mail)
 
         # Should return None for invalid IP
-        result = mail.get_server_ipaddress("trust")
+        result = mail.get_server_ipaddress("mail.example.com")
         # The IP validation should fail and return None
         self.assertIsNone(result)
 
@@ -1527,7 +1525,7 @@ Body"""
         mail = mailparser.parse_from_string(raw_mail)
 
         # Private IP should return None
-        result = mail.get_server_ipaddress("trust")
+        result = mail.get_server_ipaddress("mail.example.com")
         self.assertIsNone(result)
 
     def test_epilogue_parsing_typeerror(self):
@@ -1783,8 +1781,8 @@ This is plain text with 8bit encoding."""
         result = mail.get_server_ipaddress("anything")
         self.assertIsNone(result)
 
-    def test_extract_ip_ipv6_fallback(self):
-        """Test _extract_ip uses IPv6 when IPv4 not found"""
+    def test_sender_ip_ipv6(self):
+        """Return the full IPv6 peer for the exact receiver."""
         # 2001:db8::/32 is the documentation range, which Python reports as
         # private, so it cannot stand in for a routable sender here.  This
         # test used to use it and passed only because REGXIP6 matched inside
@@ -1796,20 +1794,13 @@ This is plain text with 8bit encoding."""
             "Subject: IPv6 test\n\nBody"
         )
         mail = mailparser.parse_from_string(raw_mail)
-        result = mail.get_server_ipaddress("trusted.net")
+        self.assertIsNone(mail.get_server_ipaddress("trusted.net"))
+        result = mail.get_server_ipaddress("mail.trusted.net")
         # the whole address, and not a fragment of the tag before it
         self.assertEqual(result, "2a00:1450:4864:20::32")
 
-    def test_public_ip_returns_none_for_unparsable_candidate(self):
-        """_public_ip returns None when the candidate is not an IP address"""
-        parser = mailparser.parse_from_string(
-            "From: t@example.com\nSubject: x\n\nBody"
-        )
-        self.assertIsNone(parser._public_ip(["not_a_valid_ip"]))
-        self.assertIsNone(parser._public_ip([]))
-
-    def test_extract_ip_private_ip_returns_none(self):
-        """Test core.py:544 — _extract_ip returns None when IP is private"""
+    def test_sender_ip_private_peer(self):
+        """Keep private peers out of public attribution."""
         raw_mail = (
             "Received: from internal.corp (10.0.0.1)\n"
             " by mail.trusted.org; Mon, 01 Jan 2024 12:00:00 +0000\n"
@@ -1817,18 +1808,16 @@ This is plain text with 8bit encoding."""
             "Subject: Private IP\n\nBody"
         )
         mail = mailparser.parse_from_string(raw_mail)
-        result = mail.get_server_ipaddress("trusted.org")
+        result = mail.get_server_ipaddress("mail.trusted.org")
         self.assertIsNone(result)
 
-    def test_extract_ip_no_ip_found_returns_none(self):
-        """Test core.py:533->544 — _extract_ip returns None when no IP
-        found at all"""
-        mail = mailparser.parse_from_string(
-            "From: t@example.com\nSubject: x\n\nBody"
+    def test_sender_ip_no_peer(self):
+        """A receiver alone does not identify a peer address."""
+        parser = mailparser.parse_from_string(
+            "Received: from host.example by mx.example; "
+            "Mon, 1 Jan 2024 12:00:00 +0000\r\n\r\n"
         )
-        # A received header with no IP addresses at all
-        result = mail._extract_ip("from hostname by other-hostname")
-        self.assertIsNone(result)
+        self.assertIsNone(parser.get_server_ipaddress("mx.example"))
 
     def test_unicode_decode_error_in_payload(self):
         """Test core.py:447-448 — UnicodeDecodeError fallback when
@@ -4057,13 +4046,8 @@ def test_helo_strip_keeps_a_sender_whose_helo_is_the_word_helo():
         )
 
 
-def test_sender_ip_walks_past_a_private_internal_relay():
-    """
-    A trusted hop naming a private IP is an internal relay, so the documented
-    walk continues down the chain.  Only a hop naming *no* IP ends the
-    search — that is the case where falling through would hand the answer to
-    whoever wrote the older headers.
-    """
+def test_sender_ip_stops_at_a_private_internal_relay():
+    """Only the newest hop is available for attribution."""
     internal = (
         "Received: from relay.internal (relay.internal [10.0.0.5])\r\n"
         "\tby mx.victim.com (Postfix) id A; Mon, 1 Jan 2024 00:00:00 +0000\r\n"
@@ -4072,7 +4056,9 @@ def test_sender_ip_walks_past_a_private_internal_relay():
         "Received: from real.sender (real.sender [45.33.32.156])\r\n"
         "\tby mx.victim.com (Postfix) id B; Mon, 1 Jan 2024 00:00:00 +0000\r\n"
     )
-    assert _sender_ip(internal, public) == "45.33.32.156"
+    assert _sender_ip(public) == "45.33.32.156"
+    assert _sender_ip(internal) is None
+    assert _sender_ip(internal, public) is None
 
 
 def test_group_spans_tracks_nesting_and_unclosed_groups():

@@ -7,6 +7,7 @@ attributed only when every address it names is the same one.
 """
 
 import sys
+from ipaddress import ip_address
 
 import pytest
 from work_budget import bounded_text_work
@@ -14,7 +15,6 @@ from work_budget import bounded_text_work
 import mailparser
 from mailparser import received, utils
 from mailparser.const import IPV4_TOKEN_RE, IPV6_TOKEN_RE, REGXIP
-from mailparser.core import MailParser
 from mailparser.utils import SenderAddresses, from_clause_addresses
 
 DATE = "Thu, 01 Oct 2026 12:00:00 +0000"
@@ -125,12 +125,15 @@ def test_identity_text_before_the_server_address_is_ambiguous(origin):
         (f"helo.example ({SERVER}) (rdns.example [{SERVER}])", SERVER),
         (f"unknown (HELO [{SERVER}]) ({SERVER})", SERVER),
         (f"helo.example ([{SERVER}] ident={SERVER})", SERVER),
-        # two spellings of one address: the last is returned as written
+        # Equivalent addresses project to one canonical value.
         (
             "helo.example ([IPv6:2600:3c01::1]) ([2600:3C01:0::1])",
-            "2600:3C01:0::1",
+            "2600:3c01::1",
         ),
-        ("helo.example (softdnserr [::ffff:45.33.32.156])", SERVER),
+        (
+            "helo.example (softdnserr [::ffff:45.33.32.156])",
+            str(ip_address("::ffff:45.33.32.156")),
+        ),
         (f"helo.example (HELO helo.example) (user@{SERVER})", SERVER),
         ("helo.example (Authenticated sender: user@sender.example)", None),
     ],
@@ -231,29 +234,45 @@ def test_digits_of_another_script_are_no_address(parse, digits):
     reason="ipaddress accepts a leading zero before Python 3.9.5",
 )
 def test_candidate_that_is_no_address_ends_the_walk():
-    """Only a private address sends the walk on to an older hop."""
+    """An invalid address never authorizes selecting another hop."""
     mail = _mail("helo.example (rdns.example [01.2.3.4])")
 
     assert mail.get_server_ipaddress("mx.example") is None
     assert mail.received_header_defects == []
 
 
-def test_unparsable_candidate_is_not_read_as_private(monkeypatch):
-    """Whatever the candidate is, the forged hop below is not reached."""
-    answers = iter([["no-address"], ["9.9.9.9"]])
-    monkeypatch.setattr(
-        MailParser, "_sender_ip_candidates", lambda self, header: next(answers)
-    )
+@pytest.mark.parametrize("receiver", ["mx.example", "MX.Example."])
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("", None),
+        (f"from relay.example ([{SERVER}]) by mx.example; {DATE}", SERVER),
+    ],
+)
+def test_legacy_projection_repeated_reads(receiver, header, expected):
+    """Both argument styles return the selected offline peer."""
+    mail = mailparser.parse_from_string(_wire(header) if header else _wire())
+    for _ in range(2):
+        evidence = mail.get_sender_ip_evidence(receiver)
+        assert evidence["ip"] == expected
+        assert mail.get_server_ipaddress(receiver) == evidence["ip"]
+        assert mail.get_server_ipaddress(trust=receiver) == evidence["ip"]
 
+
+def test_missing_candidate_stops_at_the_first_hop():
+    """The older address cannot replace a missing peer."""
     assert _mail("helo.example").get_server_ipaddress("mx.example") is None
 
 
-def test_private_address_still_follows_the_chain():
-    """An internal relay is no sender: the next trusted hop is read."""
+def test_private_address_stops_at_the_first_hop():
+    """Keep the internal peer available without public attribution."""
     older = f"from helo.example ([{SERVER}]) by mx.example; {DATE}"
     mail = _mail("relay.internal (relay.internal [10.0.0.5])", older=older)
 
-    assert mail.get_server_ipaddress("mx.example") == SERVER
+    assert mail.get_server_ipaddress("mx.example") is None
+    evidence = mail.get_sender_ip_evidence("mx.example")
+    assert evidence["candidates"] == ["10.0.0.5"]
+    assert evidence["ip"] is None
 
 
 def test_attribution_reads_the_text_the_parse_read():
@@ -287,12 +306,12 @@ def test_octet_outside_ascii_is_no_name_character(parse):
     ]
 
 
-def test_trust_string_is_still_compared_after_normalisation():
-    """The caller's string matches a hop whose name is written decomposed."""
+def test_receiver_requires_ascii_dns_name():
+    """Unicode normalization cannot make a selector an ASCII hostname."""
     hop = f"from helo.example ([{SERVER}]) by mx.cafe\u0301.example; {DATE}"
     mail = mailparser.parse_from_string(_wire(hop))
 
-    assert mail.get_server_ipaddress("mx.caf\u00e9.example") == SERVER
+    assert mail.get_server_ipaddress("mx.caf\u00e9.example") is None
 
 
 @pytest.mark.parametrize(
@@ -466,7 +485,7 @@ def test_runs_of_address_text_start_one_match_per_token(unit):
         (f"user@{SERVER}", [SERVER]),
         (f"ident={SERVER}", [SERVER]),
         # the caller drops the second: a name character follows it
-        (f"::ffff:{SERVER}", [SERVER, "::ffff:45"]),
+        (f"::ffff:{SERVER}", [f"::ffff:{SERVER}", "::ffff:45"]),
         (f"x{SERVER}", []),
         (f"host-{SERVER}", []),
         (f"4.3.2.1.{SERVER}", ["4.3.2.1"]),

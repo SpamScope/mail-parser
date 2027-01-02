@@ -162,8 +162,8 @@ def get_args():
         "-i",
         "--senderip",
         dest="senderip",
-        metavar="Trust mail server string",
-        help="Extract a reliable sender IP address heuristically",
+        metavar="RECEIVER",
+        help="Show the newest receiver's claimed public peer IP",
     )
 
     parser.add_argument(

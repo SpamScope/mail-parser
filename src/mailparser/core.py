@@ -77,7 +77,8 @@ from mailparser.utils import (
     ported_string,
     random_string,
     receiveds_parsing,
-    sender_ip_candidates,
+    receiver_hostname,
+    sender_hop_evidence,
     spurious_encoding_defect,
     stored_text,
     text_items,
@@ -350,6 +351,36 @@ def _forgets_parameters(function):
     return wrapper
 
 
+def _compare_peer(candidate, observed):
+    """Compare canonical peers and select only global unicast claims."""
+    if observed is None:
+        status, reasons = "unverified", ["no-observation"]
+    elif candidate != observed:
+        status, reasons = "mismatch", ["peer-mismatch"]
+    else:
+        status, reasons = "consistent", []
+
+    address = ipaddress.ip_address(candidate)
+    if isinstance(address, ipaddress.IPv6Address):
+        address = address.ipv4_mapped or address
+    if (
+        not address.is_global
+        or (
+            isinstance(address, ipaddress.IPv6Address)
+            and address.is_site_local
+        )
+        or address.is_multicast
+        or address.is_reserved
+        or address.is_link_local
+        or address.is_loopback
+        or address.is_unspecified
+        or address.is_private
+    ):
+        reasons.append("non-public-peer")
+        return status, reasons, None
+    return status, reasons, None if status == "mismatch" else candidate
+
+
 def _unexpected_errors_guarded(function):
     """Keep every failure of a computed value inside ``MailParserError``.
 
@@ -554,6 +585,7 @@ _RESERVED_MAIL_KEYS = frozenset(
         "address_header_defects",
         "received_header_defects",
         "date_header_defects",
+        "return_path_header_defects",
         "header_decoding_defects",
         "payload_encoding_defects",
         "resource_limit_defects",
@@ -892,6 +924,7 @@ class MailParser:
         self._listed_subparts = set()
         self._part_defects = {}
         self._header_index, self._stored_headers = self._build_header_index()
+        self._record_return_path_defects()
         self._address_header_defects = []
         self._address_headers = {}
         for header in sorted(ADDRESSES_HEADERS):
@@ -987,6 +1020,46 @@ class MailParser:
                 }
             )
 
+    def _record_return_path_defects(self):
+        """Record observable Return-Path anomalies without attribution.
+
+        RFC 5321 section 4.4 recommends one field on delivery; RFC 5322
+        sections 3.6.7 and 4.5.7 require angle brackets, including for
+        a null path. Detect missing delimiters, not full mailbox syntax.
+        The stored header index remains the source of all raw evidence.
+        """
+        values = self._stored_headers.get("return-path", [])
+        self._return_path_header_defects = []
+        summaries = []
+        if len(values) > 1:
+            self._return_path_header_defects.append(
+                {
+                    "header": "return-path",
+                    "reason": "multiple-return-path",
+                    "occurrences": len(values),
+                }
+            )
+            summaries.append("ReturnPathHeaderDefect: multiple-return-path")
+        for occurrence, value in enumerate(values):
+            if "<" in value and ">" in value:
+                continue
+            self._return_path_header_defects.append(
+                {
+                    "header": "return-path",
+                    "reason": "invalid-return-path",
+                    "detail": "missing-angle-brackets",
+                    "occurrence": occurrence,
+                }
+            )
+            summaries.append(
+                f"ReturnPathHeaderDefect: return-path[{occurrence}]: "
+                "missing-angle-brackets"
+            )
+        if summaries:
+            self._has_defects = True
+            self._defects_categories.add("ReturnPathHeaderDefect")
+            self._defects.append({"return-path-headers": summaries})
+
     def _record_parser_error(self, defect):
         """Record a unit that failed unexpectedly, as a defect.
 
@@ -1057,8 +1130,8 @@ class MailParser:
         reader of the index raises.
 
         A policy may unfold, decode or replace octets. Keep stored
-        text for raw JSON and address parsing separate from the
-        policy values used for Received trust checks.
+        text for raw JSON, address parsing and peer evidence separate
+        from policy values used for the Received display view.
 
         Returns:
             tuple: mappings to policy values and to stored text
@@ -1298,6 +1371,10 @@ class MailParser:
             mail["received_header_defects"] = self.received_header_defects
         if self.date_header_defects:
             mail["date_header_defects"] = self.date_header_defects
+        if self.return_path_header_defects:
+            mail["return_path_header_defects"] = (
+                self.return_path_header_defects
+            )
         if self.header_decoding_defects:
             mail["header_decoding_defects"] = self.header_decoding_defects
         if self.payload_encoding_defects:
@@ -2391,124 +2468,94 @@ class MailParser:
 
     @_unexpected_errors_guarded
     def get_server_ipaddress(self, trust):
-        """
-        Return the ip address of sender
-
-        Overview:
-        Extract a reliable sender IP address heuristically for each message.
-        Although the message format dictates a chain of relaying IP
-        addresses in each message, a malicious relay can easily alter that.
-        Therefore we cannot simply take the first IP in
-        the chain. Instead, our method is as follows.
-        First we trust the sender IP reported by our mail server in the
-        Received headers, and if the previous relay IP address is on our trust
-        list (e.g. other well-known mail services), we continue to
-        follow the previous Received line, till we reach the first unrecognized
-        IP address in the email header.
-
-        From article Characterizing Botnets from Email Spam Records:
-            Li Zhuang, J. D. Tygar
-
-        In our case we trust only our mail server with the trust string.
-
-        The walk continues only while a trusted hop names a *private* IP,
-        which marks an internal relay.  A trusted hop naming no IP at all
-        ends the search with ``None``: extraction failing there used to
-        drop the loop into older Received headers, which the sender wrote,
-        so every trick that defeats extraction on the genuine hop returned
-        an attacker-chosen IP instead of nothing (CWE-345).
+        """Return the newest receiver's public peer claim or None.
 
         Args:
-            trust (string): String that identify our mail server
+            trust (str): exact receiving hostname.
 
         Returns:
-            string with the ip address, or None when no trusted hop names
-            a public sender IP
+            str or None: the offline selection, without authentication.
+                Unsupported selectors and non-public peers yield None.
+
+        Raises:
+            MailParserUnexpectedError: unexpected message reading error.
         """
-        log.debug(f"Trust string is {trust!r}")
+        try:
+            return self.get_sender_ip_evidence(trusted_server=trust)["ip"]
+        except ValueError:
+            return None
 
-        if not trust.strip():
-            return
+    def get_sender_ip_evidence(self, trusted_server, *, observed_peer_ip=None):
+        """Compare the newest Received field with an optional TCP peer.
 
-        if not self.message:
-            return
+        Args:
+            trusted_server (str): exact ASCII receiving hostname.
+            observed_peer_ip (str or None): bare IP observed independently
+                for this delivery at this receiver. Omit if unknown.
 
-        for i in self._header_index.get("received", []):
-            if trust not in ported_string(i):
-                continue
+        Returns:
+            dict: public ip, status, observed_peer_ip, evidence,
+                candidates and reasons. Agreement covers one hop only.
 
-            log.debug(f"Trust string {trust!r} is in {i!r}")
-            # The text as stored, which the parse reads too: NFC joins
-            # "=" or ">" with a combining mark into another character,
-            # and the clause would be split in two ways.
-            candidates = self._sender_ip_candidates(i)
-            if not candidates:
-                # Nothing to read on an authoritative hop: stop, never fall
-                # through to a header the sender controls.
-                log.debug("Trusted hop names no sender IP, stopping")
-                return None
-
+        Raises:
+            TypeError: an argument has the wrong type.
+            ValueError: invalid hostname or peer address.
+            MailParserUnexpectedError: unexpected message reading error.
+        """
+        if not isinstance(trusted_server, str):
+            raise TypeError("trusted_server must be a string")
+        server = receiver_hostname(trusted_server)
+        if server is None:
+            raise ValueError("Expected an ASCII receiver hostname")
+        if observed_peer_ip is not None:
+            if not isinstance(observed_peer_ip, str):
+                raise TypeError("observed_peer_ip must be a string")
+            if "%" in observed_peer_ip:
+                raise ValueError("Expected a peer IP without a zone")
             try:
-                ip = ipaddress.ip_address(candidates[-1])
+                observed_peer_ip = str(ipaddress.ip_address(observed_peer_ip))
             except ValueError:
-                # No address either ("01.2.3.4"): only a private one
-                # marks an internal relay.
-                log.debug("Trusted hop names no valid sender IP, stopping")
-                return None
-            if not ip.is_private:
-                log.debug(f"Found sender IP {candidates[-1]!r}")
-                return candidates[-1]
-            # Private IP: an internal relay, keep following the chain.
+                raise ValueError("Expected a bare peer IP") from None
+        return self._sender_evidence(server, observed_peer_ip)
 
-    def _sender_ip_candidates(self, received_header):
-        """
-        Return the IP addresses named in the ``from`` clause of a header.
-
-        Args:
-            received_header (string): The received header string
-
-        Returns:
-            list of IP address strings, in the order they appear; empty
-            when the clause names none or names one ambiguously, see
-            ``utils.sender_ip_candidates()``
-        """
-        return sender_ip_candidates(received_header).addresses
-
-    def _public_ip(self, check):
-        """
-        Return the last candidate address, if it parses and is public.
-
-        Args:
-            check (list): IP address strings from a ``from`` clause
-
-        Returns:
-            string with the ip address or None
-        """
-        if check:
-            try:
-                ip_str = str(check[-1])
-                log.debug(f"Found sender IP {ip_str!r}")
-                ip = ipaddress.ip_address(ip_str)
-            except ValueError:
-                return None
+    @_unexpected_errors_guarded
+    def _sender_evidence(self, server, observed):
+        """Read stored trace text without caching transport metadata."""
+        fields = self._stored_headers.get("received")
+        evidence = None
+        candidates = []
+        selected = None
+        if not fields:
+            status, reasons = "missing", ["no-received"]
+        else:
+            raw = fields[0]
+            receiver, candidates, reason, clause = sender_hop_evidence(raw)
+            evidence = {
+                "header": "received",
+                "occurrence": 0,
+                "clause": clause,
+                "receiving_server": receiver,
+                "raw": literal_text(raw),
+            }
+            if receiver is None:
+                status, reasons = "not-comparable", ["unresolved-receiver"]
+            elif receiver != server:
+                status, reasons = "not-comparable", ["different-receiver"]
+            elif reason:
+                status = "missing" if reason == "no-peer" else "ambiguous"
+                reasons = [reason]
             else:
-                if not ip.is_private:
-                    log.debug(f"IP {ip_str!r} not private")
-                    return ip_str
-        return None
-
-    def _extract_ip(self, received_header):
-        """
-        Extract the sender IP from a received header if it is not private.
-        Supports both IPv4 (RFC 791) and IPv6 (RFC 5952) addresses.
-
-        Args:
-            received_header (string): The received header string
-
-        Returns:
-            string with the ip address or None
-        """
-        return self._public_ip(self._sender_ip_candidates(received_header))
+                status, reasons, selected = _compare_peer(
+                    candidates[0], observed
+                )
+        return {
+            "ip": selected,
+            "status": status,
+            "observed_peer_ip": observed,
+            "evidence": evidence,
+            "candidates": candidates,
+            "reasons": reasons,
+        }
 
     def _attachments_for_disk(self):
         """Offer declared names first without reordering public views."""
@@ -2800,6 +2847,15 @@ class MailParser:
         trace clauses for Received dates.
         """
         return self._date_header_defects
+
+    @property
+    def return_path_header_defects(self):
+        """Return multiplicity and missing-delimiter diagnostics.
+
+        These are observations, not authentication results. Values and
+        their occurrence order remain available in ``return_path_raw``.
+        """
+        return self._return_path_header_defects
 
     @property
     def header_decoding_defects(self):
