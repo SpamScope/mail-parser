@@ -554,6 +554,7 @@ _RESERVED_MAIL_KEYS = frozenset(
         "address_header_defects",
         "received_header_defects",
         "date_header_defects",
+        "return_path_header_defects",
         "header_decoding_defects",
         "payload_encoding_defects",
         "resource_limit_defects",
@@ -892,6 +893,7 @@ class MailParser:
         self._listed_subparts = set()
         self._part_defects = {}
         self._header_index, self._stored_headers = self._build_header_index()
+        self._record_return_path_defects()
         self._address_header_defects = []
         self._address_headers = {}
         for header in sorted(ADDRESSES_HEADERS):
@@ -986,6 +988,46 @@ class MailParser:
                     ]
                 }
             )
+
+    def _record_return_path_defects(self):
+        """Record observable Return-Path anomalies without attribution.
+
+        RFC 5321 section 4.4 recommends one field on delivery; RFC 5322
+        sections 3.6.7 and 4.5.7 require angle brackets, including for
+        a null path. Detect missing delimiters, not full mailbox syntax.
+        The stored header index remains the source of all raw evidence.
+        """
+        values = self._stored_headers.get("return-path", [])
+        self._return_path_header_defects = []
+        summaries = []
+        if len(values) > 1:
+            self._return_path_header_defects.append(
+                {
+                    "header": "return-path",
+                    "reason": "multiple-return-path",
+                    "occurrences": len(values),
+                }
+            )
+            summaries.append("ReturnPathHeaderDefect: multiple-return-path")
+        for occurrence, value in enumerate(values):
+            if "<" in value and ">" in value:
+                continue
+            self._return_path_header_defects.append(
+                {
+                    "header": "return-path",
+                    "reason": "invalid-return-path",
+                    "detail": "missing-angle-brackets",
+                    "occurrence": occurrence,
+                }
+            )
+            summaries.append(
+                f"ReturnPathHeaderDefect: return-path[{occurrence}]: "
+                "missing-angle-brackets"
+            )
+        if summaries:
+            self._has_defects = True
+            self._defects_categories.add("ReturnPathHeaderDefect")
+            self._defects.append({"return-path-headers": summaries})
 
     def _record_parser_error(self, defect):
         """Record a unit that failed unexpectedly, as a defect.
@@ -1298,6 +1340,10 @@ class MailParser:
             mail["received_header_defects"] = self.received_header_defects
         if self.date_header_defects:
             mail["date_header_defects"] = self.date_header_defects
+        if self.return_path_header_defects:
+            mail["return_path_header_defects"] = (
+                self.return_path_header_defects
+            )
         if self.header_decoding_defects:
             mail["header_decoding_defects"] = self.header_decoding_defects
         if self.payload_encoding_defects:
@@ -2800,6 +2846,15 @@ class MailParser:
         trace clauses for Received dates.
         """
         return self._date_header_defects
+
+    @property
+    def return_path_header_defects(self):
+        """Return multiplicity and missing-delimiter diagnostics.
+
+        These are observations, not authentication results. Values and
+        their occurrence order remain available in ``return_path_raw``.
+        """
+        return self._return_path_header_defects
 
     @property
     def header_decoding_defects(self):

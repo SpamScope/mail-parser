@@ -853,9 +853,10 @@ Y29udGVudA==
         mail = mailparser.parse_from_file(mail_malformed_1)
 
         self.assertTrue(mail.has_defects)
-        # The inner part reuses the boundary of the enclosing one.
-        self.assertEqual(2, len(mail.defects))
-        self.assertEqual(2, len(mail.defects_categories))
+        # Reused MIME boundary and multiple Return-Path fields.
+        self.assertEqual(3, len(mail.defects))
+        self.assertEqual(3, len(mail.defects_categories))
+        self.assertIn("ReturnPathHeaderDefect", mail.defects_categories)
         self.assertIn("MimeHeaderDefect", mail.defects_categories)
         self.assertIn("defects", mail.mail)
         self.assertIn("StartBoundaryNotFoundDefect", mail.defects_categories)
