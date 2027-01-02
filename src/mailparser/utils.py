@@ -44,7 +44,6 @@ import subprocess
 import sys
 import tempfile
 import traceback
-from bisect import bisect_right
 from collections import Counter, namedtuple
 from email.errors import HeaderParseError, MessageError
 from email.generator import Generator
@@ -2428,28 +2427,6 @@ def in_spans(position, spans):
     return any(start <= position < end for start, end in spans)
 
 
-def _span_index(position, spans):
-    """
-    Return the index of the span that holds ``position``, or -1.
-
-    The spans are ordered and disjoint, so the last one that starts at or
-    before the position is the only one that can hold it: no rescan of
-    every preceding group. HELO exclusions may share an end within one
-    comment; the latest start still identifies membership.
-
-    Args:
-        position (int): offset to test
-        spans (list): ordered, disjoint (start, end) tuples
-
-    Returns:
-        int: the index in ``spans``, or -1 when no span holds the position
-    """
-    index = bisect_right(spans, (position, float("inf"))) - 1
-    if index >= 0 and position < spans[index][1]:
-        return index
-    return -1
-
-
 class SenderAddresses(NamedTuple):
     """
     What the ``from`` clause of one trace header says of the sender.
@@ -2556,7 +2533,7 @@ def _address_key(text):
     Return a value equal for two spellings of one IP address.
 
     Args:
-        text (string): a match of ``REGXIP`` or ``REGXIP6``
+        text (string): a candidate IP address or receiver name
 
     Returns:
         the parsed address, or the text when it is no valid address
@@ -2633,8 +2610,16 @@ def from_clause_addresses(clause):
         SenderAddresses: the addresses, and whether the clause is
         ambiguous
     """
+    candidates, uncertain = _from_clause_tokens(clause)
+    if uncertain or len({_address_key(a) for a in candidates}) > 1:
+        return SenderAddresses([], True)
+    return SenderAddresses(candidates, False)
+
+
+def _from_clause_tokens(clause):
+    """Return candidate spellings and any unresolved HELO context."""
     if not clause:
-        return SenderAddresses([], False)
+        return [], False
     # Blank the "IPv6:" tag with a non-space filler of the same width:
     # offsets stay aligned, and no new token boundary is created
     # inside the sender's own token.
@@ -2666,12 +2651,18 @@ def from_clause_addresses(clause):
         key=lambda m: m.start(),
     )
     kept = []
+    index = 0
+    uncertain = False
     for match in matches:
-        index = _span_index(match.start(), helo_spans)
-        if index < 0:
-            kept.append(match)
-        elif not arguments[index][0] <= match.start() < arguments[index][1]:
-            return SenderAddresses([], True)
+        pos = match.start()
+        while index < len(helo_spans) and helo_spans[index][1] <= pos:
+            index += 1
+        if index < len(helo_spans) and helo_spans[index][0] <= pos:
+            start, end = arguments[index]
+            if start <= pos < end:
+                continue
+            uncertain = True
+        kept.append(match)
 
     candidates = [m.group() for m in kept if m.start() >= first_token_end]
     if (
@@ -2688,9 +2679,7 @@ def from_clause_addresses(clause):
             if m.start() < first_token_end
             and _is_literal_token(first_token, m, tag_ends)
         ]
-    if len({_address_key(address) for address in candidates}) > 1:
-        return SenderAddresses([], True)
-    return SenderAddresses(candidates, False)
+    return candidates, uncertain
 
 
 # The word "by" where the scanner would read a keyword if nothing
@@ -2728,18 +2717,88 @@ def clause_sender_addresses(clauses):
         SenderAddresses: the addresses, and whether the clause is
         ambiguous
     """
-    keywords = [keyword for keyword, _ in clauses]
-    if "from" not in keywords:
-        return SenderAddresses([], False)
-    index = keywords.index("from")
-    found = from_clause_addresses(clauses[index][1])
-    if (
-        keywords[index + 1 : index + 2] != ["by"]
-        or keywords.count("by") != 1
-        or _BY_WORD_RE.search(clauses[index + 1][1])
-    ):
+    clause, uncertain = _sender_clause(clauses)
+    found = from_clause_addresses(clause)
+    if uncertain:
         return SenderAddresses([], bool(found.addresses) or found.ambiguous)
     return found
+
+
+def _sender_clause(clauses):
+    """Return the first from value and whether its end is uncertain."""
+    keywords = [keyword for keyword, _ in clauses]
+    if "from" not in keywords:
+        return None, False
+    index = keywords.index("from")
+    uncertain = (
+        keywords[index + 1 : index + 2] != ["by"]
+        or keywords.count("by") != 1
+        or _BY_WORD_RE.search(clauses[index + 1][1]) is not None
+    )
+    return clauses[index][1], uncertain
+
+
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def receiver_hostname(name: str) -> str | None:
+    """Return the canonical ASCII DNS name of a receiver or None.
+
+    Args:
+        name: complete hostname without surrounding whitespace.
+
+    Returns:
+        Lowercase hostname without a final root dot, or None for
+        malformed labels, address literals and non-ASCII input.
+    """
+    if len(name) > 254 or not name.isascii():
+        return None
+    host = name.removesuffix(".").lower()
+    if len(host) > 253 or not all(
+        _DNS_LABEL.fullmatch(label) for label in host.split(".")
+    ):
+        return None
+    return host if isinstance(_address_key(host), str) else None
+
+
+def sender_hop_evidence(value: str):
+    """Read the receiver and peer candidates of one stored trace field.
+
+    Args:
+        value: original Received field body, in wire order.
+
+    Returns:
+        Tuple of normalized receiver, distinct canonical IPs in order,
+        selection problem or None, and clause name or None. Invalid
+        spellings remain available in the original field.
+    """
+    clauses = _trace_clauses(value)
+    receivers = [v for k, v in clauses if k == "by"]
+    receiver = None
+    if len(receivers) == 1:
+        host = receivers[0].partition(" ")[0].partition("(")[0]
+        receiver = receiver_hostname(host)
+
+    clause, uncertain = _sender_clause(clauses)
+    if clause is None:
+        return receiver, [], "no-peer", None
+    tokens, helo_uncertain = _from_clause_tokens(clause)
+    peers = {}
+    invalid = False
+    for token in tokens:
+        address = _address_key(token)
+        if isinstance(address, str):
+            invalid = True
+        else:
+            peers[str(address)] = None
+    reason = None
+    if uncertain or helo_uncertain or len(peers) > 1:
+        reason = "ambiguous-peer"
+    elif invalid:
+        reason = "invalid-peer"
+    elif not peers:
+        reason = "no-peer"
+    return receiver, list(peers), reason, "from"
 
 
 def sender_ip_candidates(received_header):
